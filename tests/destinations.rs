@@ -5,6 +5,9 @@ use rune_macos_glass::{
     },
 };
 
+#[path = "support/tear.rs"]
+mod tear;
+
 const HEART: Icon = Icon {
     name: "destination-test-heart",
     view: 16.0,
@@ -356,6 +359,181 @@ fn keyboard_traversal_skips_disabled_and_does_not_wrap() {
 
     key(&mut rt, Key::Tab);
     assert_eq!(rt.presented_focus_key(), Some("cafe"));
+}
+
+#[test]
+fn navigation_sequences() {
+    tear::run(
+        "navigation_sequences",
+        || {
+            let mut rt = app(
+                basic_view,
+                Model {
+                    selected: 2,
+                    ..Default::default()
+                },
+                (360.0, 420.0),
+            );
+            key(&mut rt, Key::Tab);
+            key(&mut rt, Key::Tab);
+            rt
+        },
+        |rt| {
+            if rt.state.query.text.is_empty() {
+                vec!["down", "up", "filter", "roundtrip", "first", "last"]
+            } else {
+                vec!["clear", "activate", "down", "up"]
+            }
+        },
+        |rt, action| {
+            let before = rt.state.selected;
+            let calls = rt.state.calls.len();
+            let focused = rt.presented_focus_key().unwrap().to_owned();
+            let filtered = !rt.state.query.text.is_empty();
+            let order = [
+                "general",
+                "mail",
+                "favorites",
+                "beta",
+                "long",
+                "cafe",
+                "plain",
+            ];
+            match action {
+                "down" | "up" => {
+                    let forward = action == "down";
+                    key(rt, if forward { Key::Down } else { Key::Up });
+                    if filtered {
+                        // Rune's focus_follows activates the sole match on an
+                        // arrow even when Tab has already focused that row.
+                        assert_eq!(
+                            rt.presented_focus_key(),
+                            Some("mail"),
+                            "only match stays focused"
+                        );
+                        assert_eq!(rt.state.selected, 1, "arrow selects the only match");
+                        assert_eq!(
+                            rt.state.calls.len(),
+                            calls + usize::from(before != 1),
+                            "select once"
+                        );
+                        return if before == 1 {
+                            "single-repeat"
+                        } else {
+                            "single"
+                        };
+                    }
+                    if (forward && before == 6) || (!forward && before == 0) {
+                        assert_eq!(rt.presented_focus_key(), Some(focused.as_str()), "no wrap");
+                        assert_eq!(rt.state.calls.len(), calls, "boundary is inert");
+                        return if forward { "last-stop" } else { "first-stop" };
+                    }
+                    let expected = match (before, forward) {
+                        (2, true) => 4,
+                        (4, false) => 2,
+                        (_, true) => before + 1,
+                        (_, false) => before - 1,
+                    };
+                    assert_eq!(
+                        &rt.state.calls[calls..],
+                        &[expected],
+                        "select adjacent enabled row once"
+                    );
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some(order[expected]),
+                        "focus follows navigation"
+                    );
+                    return if expected.abs_diff(before) == 2 {
+                        "skip-disabled"
+                    } else {
+                        action
+                    };
+                }
+                "filter" => {
+                    shift_tab(rt);
+                    text(rt, "mail");
+                    assert_eq!(rt.state.query.text, "mail", "filter entered");
+                    assert!(rt.find("general").is_none(), "nonmatch removed");
+                    key(rt, Key::Tab);
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some("mail"),
+                        "first visible match"
+                    );
+                }
+                "clear" => {
+                    shift_tab(rt);
+                    key(rt, Key::Escape);
+                    assert!(rt.state.query.text.is_empty(), "filter cleared");
+                    assert!(rt.find("general").is_some(), "unfiltered rows restored");
+                    key(rt, Key::Tab);
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some(order[before]),
+                        "restored selection"
+                    );
+                }
+                "roundtrip" => {
+                    key(rt, Key::Tab);
+                    assert_eq!(rt.presented_focus_key(), Some("after"), "one list stop");
+                    shift_tab(rt);
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some(order[before]),
+                        "reverse entry"
+                    );
+                }
+                "first" | "last" => {
+                    let target = if action == "first" { 0 } else { 6 };
+                    rt.click(order[target]);
+                    rt.frame(0.016);
+                    assert_eq!(rt.state.selected, target, "pointer selection");
+                    assert_eq!(
+                        rt.state.calls.len(),
+                        calls + usize::from(before != target),
+                        "pointer callback count"
+                    );
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some(order[target]),
+                        "pointer focus"
+                    );
+                    return action;
+                }
+                "activate" => {
+                    key(rt, Key::Enter);
+                    assert_eq!(rt.state.selected, 1, "original index");
+                    assert_eq!(
+                        rt.state.calls.len(),
+                        calls + usize::from(before != 1),
+                        "no duplicate activation"
+                    );
+                    return action;
+                }
+                _ => panic!("unknown navigation action: {action}"),
+            }
+            assert_eq!(
+                rt.state.calls.len(),
+                calls,
+                "filter and focus preserve detail"
+            );
+            action
+        },
+        &[
+            "down",
+            "up",
+            "skip-disabled",
+            "first-stop",
+            "last-stop",
+            "single",
+            "single-repeat",
+            "activate",
+            "filter",
+            "clear",
+            "roundtrip",
+        ],
+    );
 }
 
 #[test]

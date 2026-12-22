@@ -176,7 +176,12 @@ See [native reference measurements](docs/native-reference.md) and
 [UI research](docs/research/ui/README.md) for geometry, appearance sources
 and the verification procedure.
 
-### Filtered navigation property
+### Generated interaction tests
+
+[Tear tests](docs/tear.md) drive real Rune runtimes through keyboard,
+pointer, IME, menu, accessibility and simulated preference changes.
+Run `cargo test --locked --tests _sequences -- --nocapture` for per-action
+counts. The normal all-targets command includes the models and properties.
 
 The [destination tests](tests/destinations.rs) use Tear to generate 100
 destination indices. Each case opens a Rune runtime with one matching row,
@@ -192,7 +197,7 @@ the token Tear prints. Keep `.tear-failures/` local.
 
 ## License
 
-The kit and its AppKit helper are available under the [MIT License](LICENSE).
+The kit and its AppKit helper are available under the [MIT License](https://github.com/tobiasfoerg/rune-macos-glass-kit/blob/main/LICENSE).
 Copyright © 2026 Tobias Foerg. Both crates have registry
 publishing disabled. The Git checkout includes the `appkit` helper needed
 on macOS. No Apple artwork or third-party screenshots are distributed.

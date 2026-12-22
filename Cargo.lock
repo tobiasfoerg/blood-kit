@@ -21,6 +21,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -47,6 +59,22 @@ dependencies = [
 [[package]]
 name = "glass-appkit"
 version = "0.1.0"
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown",
+]
 
 [[package]]
 name = "itoa"
@@ -411,6 +439,8 @@ version = "0.1.0"
 dependencies = [
  "glass-appkit",
  "rune",
+ "serde_json",
+ "tear-mbt-core",
  "tear-pbt",
 ]
 
@@ -921,6 +951,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -943,6 +975,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tear-mbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?tag=v0.4.0#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tear-pbt-core",
+ "tear-protocol",
 ]
 
 [[package]]
@@ -972,6 +1015,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tear-protocol"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?tag=v0.4.0#5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

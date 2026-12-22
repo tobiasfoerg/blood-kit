@@ -3,6 +3,9 @@ use rune_macos_glass::{
     rune::{Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit, col},
 };
 
+#[path = "support/tear.rs"]
+mod tear;
+
 #[derive(Default)]
 struct Model {
     query: TextEdit,
@@ -358,4 +361,241 @@ fn decorative_glyphs_are_hidden_from_accessibility() {
         "decorative glyph leaked into accessibility: {labels:?}"
     );
     assert!(rt.a11y_audit().is_empty());
+}
+
+#[test]
+fn search_sequences() {
+    tear::run(
+        "search_sequences",
+        || setup(""),
+        |rt| {
+            let mut actions = Vec::new();
+            if !rt.state.query.focused {
+                actions.push("focus-search");
+            }
+            if rt.state.query.focused {
+                actions.push("escape");
+                if rt.state.query.is_composing() {
+                    actions.push("commit");
+                    actions.push("cancel-composition");
+                    if !rt.state.query.text.is_empty() {
+                        actions.push("press-during-composition");
+                    }
+                } else {
+                    actions.push("type");
+                    actions.push("preedit");
+                    if !rt.state.query.text.is_empty() {
+                        actions.push("clear");
+                    }
+                }
+            }
+            match rt.presented_focus_key() {
+                Some("search") if !rt.state.query.is_composing() => actions.push("tab-forward"),
+                Some("after") => actions.push("tab-back"),
+                _ => {}
+            }
+            actions
+        },
+        |rt, action| match action {
+            "focus-search" => {
+                tap(rt, "search");
+                assert!(
+                    rt.state.query.focused,
+                    "tapping the search field should focus its editor"
+                );
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("search"),
+                    "the search field should own presented keyboard focus after tap"
+                );
+                "focus-search"
+            }
+            "type" | "commit" | "press-during-composition" => {
+                let query = &rt.state.query;
+                let mut expected = query.text.clone();
+                let range = query.anchor.min(query.focus)..query.anchor.max(query.focus);
+                let label = if action == "press-during-composition" {
+                    expected.replace_range(range, "にほん");
+                    let (x, y) = rt.find("search-clear-preedit").expect("composition clear");
+                    rt.pointer_down(x, y);
+                    rt.frame(0.016);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.016);
+                    assert_eq!(rt.presented_focus_key(), Some("search"), "retain IME focus");
+                    "protected-commit"
+                } else if action == "commit" {
+                    expected.replace_range(range, "日本");
+                    rt.ime(Ime::Commit("日本".into()));
+                    rt.frame(0.016);
+                    "composition-committed"
+                } else {
+                    expected.replace_range(range, "x");
+                    type_text(rt, "x");
+                    "typed"
+                };
+                assert_eq!(
+                    rt.state.query.text, expected,
+                    "replace only the selected text"
+                );
+                assert!(!rt.state.query.is_composing(), "input committed");
+                label
+            }
+            "clear" => {
+                assert!(
+                    !rt.state.query.is_composing(),
+                    "clear requires committed text"
+                );
+                assert!(
+                    !rt.state.query.text.is_empty(),
+                    "clear requires a nonempty query"
+                );
+                tap(rt, "search-clear");
+                assert_eq!(
+                    rt.state.query.text, "",
+                    "Clear should empty the search query"
+                );
+                assert!(
+                    rt.state.query.focused,
+                    "clearing should keep the search editor focused"
+                );
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("search"),
+                    "clearing should preserve presented search focus"
+                );
+                "cleared"
+            }
+            "escape" => {
+                assert!(rt.state.query.focused, "Escape requires focused search");
+                let was_composing = rt.state.query.is_composing();
+                let previous = rt.state.query.text.clone();
+                key(rt, Key::Escape);
+                if was_composing {
+                    assert!(
+                        rt.state.query.is_composing(),
+                        "Escape should be left to the active input-method composition"
+                    );
+                    assert_eq!(
+                        rt.presented_focus_key(),
+                        Some("search"),
+                        "IME-owned Escape should keep search focus"
+                    );
+                    assert_eq!(
+                        rt.state.query.text, previous,
+                        "IME Escape preserves committed text"
+                    );
+                    "ime-escape"
+                } else if !previous.is_empty() {
+                    assert_eq!(
+                        rt.state.query.text, "",
+                        "Escape should clear a nonempty search query"
+                    );
+                    assert!(
+                        rt.state.query.focused,
+                        "clearing with Escape should keep the editor focused"
+                    );
+                    "escape-clear"
+                } else {
+                    assert!(
+                        !rt.state.query.focused,
+                        "Escape on an empty search should blur the editor"
+                    );
+                    assert_ne!(
+                        rt.presented_focus_key(),
+                        Some("search"),
+                        "Escape on an empty search should move presented focus away"
+                    );
+                    "escape-blur"
+                }
+            }
+            "preedit" => {
+                assert!(
+                    rt.state.query.focused,
+                    "IME preedit requires focused search"
+                );
+                assert!(
+                    !rt.state.query.is_composing(),
+                    "a new IME preedit requires no active composition"
+                );
+                let committed_text = rt.state.query.text.clone();
+                rt.ime(Ime::Preedit("にほん".into(), None, Vec::new()));
+                rt.frame(0.016);
+                assert_eq!(
+                    rt.state.query.text, committed_text,
+                    "marked text should not enter the committed search query"
+                );
+                assert!(
+                    rt.state.query.is_composing(),
+                    "IME preedit should start a marked-text composition"
+                );
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("search"),
+                    "starting composition should preserve search focus"
+                );
+                "preedit-started"
+            }
+            "cancel-composition" => {
+                assert!(
+                    rt.state.query.is_composing(),
+                    "composition cancellation requires an active composition"
+                );
+                let committed_text = rt.state.query.text.clone();
+                rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+                rt.frame(0.016);
+                assert!(
+                    !rt.state.query.is_composing(),
+                    "an empty IME preedit should cancel the active composition"
+                );
+                assert_eq!(
+                    rt.state.query.text, committed_text,
+                    "cancelling composition should preserve committed search text"
+                );
+                "composition-cancelled"
+            }
+            "tab-forward" => {
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("search"),
+                    "forward Tab should start from the focused search field"
+                );
+                key(rt, Key::Tab);
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("after"),
+                    "forward Tab should move focus from search to the next control"
+                );
+                "focus-tab-forward"
+            }
+            "tab-back" => {
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("after"),
+                    "reverse Tab should start from the next control"
+                );
+                shift_tab(rt);
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("search"),
+                    "reverse Tab should return focus to search"
+                );
+                "focus-tab-back"
+            }
+            _ => panic!("unknown search sequence action: {action}"),
+        },
+        &[
+            "focus-search",
+            "typed",
+            "cleared",
+            "ime-escape",
+            "escape-clear",
+            "escape-blur",
+            "preedit-started",
+            "composition-committed",
+            "protected-commit",
+            "composition-cancelled",
+            "focus-tab-forward",
+            "focus-tab-back",
+        ],
+    );
 }

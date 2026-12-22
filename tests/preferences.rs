@@ -12,6 +12,9 @@ use std::{
     },
 };
 
+#[path = "support/tear.rs"]
+mod tear;
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 struct Sample {
     dark: bool,
@@ -107,9 +110,21 @@ fn compare(plain: &Runtime<Probe>, kit: &Runtime<Probe>) {
             Color::srgb(0x19191d)
         };
     }
-    assert_eq!(expected, kit.state.sample.get().unwrap());
-    assert_eq!(kit.system_materials().len(), usize::from(!expected.solid));
-    assert_eq!(plain.state.calls.get(), kit.state.calls.get());
+    assert_eq!(
+        expected,
+        kit.state.sample.get().unwrap(),
+        "host values and accessibility overrides"
+    );
+    assert_eq!(
+        kit.system_materials().len(),
+        usize::from(!expected.solid),
+        "one backing unless solid"
+    );
+    assert_eq!(
+        plain.state.calls.get(),
+        kit.state.calls.get(),
+        "same view count"
+    );
 }
 
 fn redraw(rt: &mut Runtime<Probe>) {
@@ -232,4 +247,89 @@ fn rune_settings_event_wakes_and_resamples_without_input() {
             );
         }
     }
+}
+
+#[test]
+fn preference_sequences() {
+    const ACTIONS: &[&str] = &[
+        "motion",
+        "motion-unchanged",
+        "contrast",
+        "contrast-unchanged",
+        "transparency",
+        "transparency-unchanged",
+        "differentiate",
+        "differentiate-unchanged",
+        "dark",
+        "dark-unchanged",
+    ];
+    tear::run(
+        "preference_sequences",
+        || (open(false), open(true)),
+        |_| ACTIONS.to_vec(),
+        |(plain, kit), action| {
+            let change = !action.ends_with("-unchanged");
+            let preference = action.strip_suffix("-unchanged").unwrap_or(action);
+            let before = plain.state.sample.get().unwrap();
+            let set = |rt: &mut Runtime<Probe>| match preference {
+                "motion" => rt.set_system_reduced_motion(before.motion ^ change),
+                "contrast" => rt.set_system_increased_contrast(before.contrast ^ change),
+                "transparency" => rt.set_system_reduced_transparency(before.solid ^ change),
+                "differentiate" => {
+                    rt.set_differentiate_without_color(before.differentiate ^ change)
+                }
+                "dark" => rt.set_system_dark(before.dark ^ change),
+                _ => panic!("unknown preference action: {action}"),
+            };
+            for rt in [&mut *plain, &mut *kit] {
+                set(rt);
+                if change {
+                    redraw(rt);
+                } else {
+                    assert!(
+                        !rt.needs_commit(),
+                        "unchanged preference notification caused a rebuild"
+                    );
+                }
+            }
+            compare(plain, kit);
+            action
+        },
+        ACTIONS,
+    );
+}
+
+#[tear_pbt::test(runs = 100)]
+fn independent_host_colors() {
+    use tear_pbt::prelude::{gens, property};
+
+    let rgb = || gens::u32_range(0..=0xffffff);
+    property(
+        (rgb(), rgb(), rgb(), gens::bool(), gens::bool()),
+        |_, (a, f, s, dark, retina)| {
+            let [accent, focus, selection] = [a, f, s].map(Color::srgb);
+            let scale = if retina { 2.0 } else { 1.0 };
+            let mut rt = open(true);
+            rt.set_viewport((360.0, 300.0), scale);
+            rt.set_system_dark(dark);
+            rt.set_system_accent(
+                SystemAccent::new(accent, accent)
+                    .with_focus(focus, focus)
+                    .with_selection(selection, selection),
+            );
+            rt.frame(0.016);
+            let actual = rt.state.sample.get().unwrap();
+            assert_eq!(
+                (actual.dark, actual.scale),
+                (dark, scale),
+                "appearance and scale"
+            );
+            assert_eq!(
+                (actual.accent, actual.focus, actual.selection),
+                (accent, focus, selection),
+                "independent host colors"
+            );
+        },
+    )
+    .check();
 }

@@ -1,3 +1,6 @@
+#[path = "support/tear.rs"]
+mod tear;
+
 use rune_macos_glass::rune::a11y::{Role, Toggled};
 use rune_macos_glass::{
     ButtonStyle, Glass,
@@ -236,6 +239,127 @@ fn choice_space_opens_and_cancel_keeps_value_and_focus() {
     assert_eq!(
         rt.state.option_changes, 2,
         "choosing again reports the pick once"
+    );
+}
+
+#[test]
+fn picker_sequences() {
+    tear::run(
+        "picker_sequences",
+        app,
+        |rt| {
+            if rt.popup_menu().is_some() {
+                vec!["cancel", "commit-0", "commit-1", "commit-2"]
+            } else {
+                vec!["open-pointer", "open-keyboard", "focus", "repeat"]
+            }
+        },
+        |rt, action| match action {
+            "open-pointer" | "open-keyboard" => {
+                let changes = rt.state.option_changes;
+                let selected = rt.state.options;
+                let label = if action == "open-pointer" {
+                    tap(rt, "choice");
+                    "pointer-open"
+                } else {
+                    focus(rt, "choice");
+                    press(rt, Key::Text(" ".into()));
+                    "keyboard-open"
+                };
+                let menu = rt.popup_menu().expect("picker opens");
+                assert_eq!(
+                    menu.selected_id(),
+                    Some(["0", "1", "2"][selected]),
+                    "selected anchor"
+                );
+                for (i, id) in ["0", "1", "2"].iter().enumerate() {
+                    assert_eq!(
+                        menu.find(id).unwrap().is_checked(),
+                        i == selected,
+                        "exactly one checkmark"
+                    );
+                }
+                assert_eq!(rt.state.option_changes, changes, "opening does not commit");
+                label
+            }
+            "focus" => {
+                focus(rt, "choice");
+                assert_eq!(rt.presented_focus_key(), Some("choice"), "choice focus");
+                "focus"
+            }
+            "cancel" => {
+                let selected = rt.state.options;
+                let changes = rt.state.option_changes;
+                rt.resolve_popup(None).unwrap();
+                rt.frame(0.016);
+                assert_eq!(rt.state.options, selected, "cancel keeps selection");
+                assert_eq!(
+                    rt.state.option_changes, changes,
+                    "cancel does not call back"
+                );
+                assert_eq!(rt.popup_menu(), None, "cancel closes picker");
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("choice"),
+                    "cancel keeps focus"
+                );
+                "cancel"
+            }
+            "commit-0" | "commit-1" | "commit-2" => {
+                let id = match action {
+                    "commit-0" => "0",
+                    "commit-1" => "1",
+                    _ => "2",
+                };
+                let selected = id.parse::<usize>().unwrap();
+                let changes = rt.state.option_changes;
+                rt.resolve_popup(Some(id)).unwrap();
+                rt.frame(0.016);
+                assert_eq!(rt.state.options, selected, "host commit updates selection");
+                assert_eq!(
+                    rt.state.option_changes,
+                    changes + 1,
+                    "commit calls back once"
+                );
+                assert_eq!(rt.popup_menu(), None, "commit closes picker");
+                assert_eq!(
+                    rt.presented_focus_key(),
+                    Some("choice"),
+                    "commit keeps focus"
+                );
+                "commit"
+            }
+            "repeat" => {
+                let selected = rt.state.options;
+                let changes = rt.state.option_changes;
+                tap(rt, "choice");
+                assert!(rt.popup_menu().is_some(), "repeat opens picker");
+                rt.resolve_popup(Some(match selected {
+                    0 => "0",
+                    1 => "1",
+                    _ => "2",
+                }))
+                .unwrap();
+                rt.frame(0.016);
+                assert_eq!(rt.state.options, selected, "repeat keeps selection");
+                assert_eq!(
+                    rt.state.option_changes,
+                    changes + 1,
+                    "repeat calls back once"
+                );
+                assert_eq!(rt.popup_menu(), None, "repeat closes picker");
+                "repeat"
+            }
+            _ => panic!("unknown picker action: {action}"),
+        },
+        &[
+            "pointer-open",
+            "keyboard-open",
+            "focus",
+            "commit",
+            "cancel",
+            "repeat",
+        ],
     );
 }
 

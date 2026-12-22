@@ -14,6 +14,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "be70cf723229dabfcb0d3
 glass-appkit = { path = "appkit" }
 
 [dev-dependencies]
+serde_json = { version = "1", features = ["raw_value"] }
+tear-mbt-core = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }
 tear-pbt = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "be70cf723229dabfcb0d3dbc78a7a8feebeec783", features = ["tooling"] }
 
