@@ -3,6 +3,7 @@ name = "rune-macos-glass"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 repository = "https://github.com/tobiasfoerg/rune-macos-glass-kit"
 description = "Composable macOS materials and controls for Rune"
 

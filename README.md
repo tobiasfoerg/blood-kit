@@ -190,9 +190,10 @@ PBT_SEED=42 cargo test --locked --test destinations filtered_destination_keeps_o
 To replay a failure, replace `PBT_SEED=42` with `PBT_REPLAY=<token>` using
 the token Tear prints. Keep `.tear-failures/` local.
 
-## Licensing and distribution
+## License
 
-This repository specifies no license for the kit. Both crates have registry
+The kit and its AppKit helper are available under the [MIT License](LICENSE).
+Copyright © 2026 Tobias Foerg. Both crates have registry
 publishing disabled. The Git checkout includes the `appkit` helper needed
 on macOS. No Apple artwork or third-party screenshots are distributed.
 
