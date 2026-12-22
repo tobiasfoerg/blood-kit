@@ -1,0 +1,45 @@
+name: Kit checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  message:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - name: Validate squash message using base branch rules
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -o pipefail
+          [[ "$TITLE" =~ [^[:space:]] && "$TITLE" != *$'\n'* && "$TITLE" != *$'\r'* ]]
+          printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm exec commitlint
+          printf '%s (#%s)\n\n%s\n' "$TITLE" "$NUMBER" "$BODY" | pnpm exec commitlint
+      - name: Validate main commit
+        if: github.event_name == 'push'
+        run: git log -1 --format=%B | pnpm exec commitlint
+  kit:
+    if: github.event.action != 'edited'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - run: pnpm exec vp run format:check
+      - run: pnpm exec vp run lint
+      - run: pnpm exec vp run test
+      - run: pnpm exec vp run build

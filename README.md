@@ -156,6 +156,9 @@ These percentages do not describe AppKit blur, refraction or a system value.
 
 ## Verify
 
+See [Contributing](CONTRIBUTING.md) for Vite+ setup, hooks, and release checks.
+The [changelog](CHANGELOG.md) tracks source releases.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

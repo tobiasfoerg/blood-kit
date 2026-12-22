@@ -4,3 +4,6 @@
 .tear-failures/
 *.log
 .DS_Store
+/node_modules/
+/.vite-hooks/_/
+/.vite/

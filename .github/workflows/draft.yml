@@ -1,0 +1,56 @@
+name: Draft source release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version including v, matching both crates and the committed changelog
+        required: true
+        type: string
+permissions: {}
+concurrency: draft-source-release
+jobs:
+  prepare:
+    if: github.repository == 'tobiasfoerg/rune-macos-glass-kit' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      notes: ${{ steps.notes.outputs.encoded }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - run: pnpm exec vp run test:tools
+      - id: notes
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          pnpm exec vp run release:check "$VERSION"
+          node scripts/notes.mjs "$VERSION" > "$RUNNER_TEMP/notes.md"
+          echo "encoded=$(base64 -w0 "$RUNNER_TEMP/notes.md")" >> "$GITHUB_OUTPUT"
+  draft:
+    needs: prepare
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create only an unpublished draft at the checked main SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          set -eo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && -n "$NOTES" ]]
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name' > releases
+          gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name' > tags
+          if grep -Fxq "$VERSION" tags releases; then exit 1; fi
+          printf '%s' "$NOTES" | base64 -d > notes.md
+          test -s notes.md
+          gh release create "$VERSION" --draft --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md

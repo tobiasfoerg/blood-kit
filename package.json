@@ -1,0 +1,27 @@
+{
+  "name": "rune-macos-glass-kit",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "hooks": "vp hooks enable",
+    "format": "vp fmt && cargo fmt && cargo fmt --manifest-path appkit/Cargo.toml",
+    "format:check": "vp fmt --check && cargo fmt --check && cargo fmt --manifest-path appkit/Cargo.toml --check",
+    "lint:tools": "vp lint scripts vite.config.ts commitlint.config.mjs",
+    "lint": "vp run lint:tools && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --manifest-path appkit/Cargo.toml --all-targets -- -D warnings",
+    "test:tools": "node --test scripts/*.test.mjs",
+    "test": "vp run test:tools && cargo test --locked --all-targets && cargo test --locked --doc",
+    "build": "cargo build --locked --lib --examples",
+    "notes": "node scripts/notes.mjs",
+    "release:check": "node scripts/release-check.mjs",
+    "commitlint": "commitlint"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "vite-plus": "1.11.1"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "packageManager": "pnpm@12.5.1"
+}
