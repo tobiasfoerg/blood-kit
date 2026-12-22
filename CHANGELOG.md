@@ -13,3 +13,7 @@ Entries are proposed until published on [GitHub Releases](https://github.com/tob
 ### CI
 
 - **kit:** add Vite\+ hooks, commitlint, OpenCode review and draft source releases ([e4d212a](https://github.com/tobiasfoerg/rune-macos-glass-kit/commit/e4d212ac9dc63f06d22007e16bf7ccefbfa879f2))
+
+### Documentation
+
+- **agents:** link the usage guide and preference lifecycle ([4dd2034](https://github.com/tobiasfoerg/rune-macos-glass-kit/commit/4dd2034e69f30cdd28a9acd518c55e94217b8ed9))
