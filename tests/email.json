@@ -1,0 +1,5 @@
+[
+  {"t":0.1,"type":"tap","key":"Email"},
+  {"t":0.2,"type":"tap","key":"weekly"},
+  {"t":0.3,"type":"key","name":"Tab"}
+]

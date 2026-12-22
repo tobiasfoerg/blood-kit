@@ -1,0 +1,9 @@
+[
+  {"t":0.1,"type":"tap","key":"Settings"},
+  {"t":0.2,"type":"tap","key":"codes"},
+  {"t":0.3,"type":"tap","key":"Favorites"},
+  {"t":0.4,"type":"tap","key":"All palettes"},
+  {"t":0.5,"type":"tap","key":"query"},
+  {"t":0.6,"type":"type","text":"zzz","every":0.04},
+  {"t":0.8,"type":"tap","key":"query-clear"}
+]
