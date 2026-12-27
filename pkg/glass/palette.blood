@@ -19,6 +19,10 @@ pub struct Prefs {
     /// A native snapshot must not substitute a preview accent for missing colors.
     pub system_colors: bool = false
     pub tint_percent: Option<u8> = .None
+    /// Effective macOS sidebar size: small (0), medium (1), large (2).
+    pub sidebar_size: u8 = 1
+    /// Effective scroller style, including automatic input-device selection.
+    pub always_show_scrollbars: bool = false
     /// Enable for unified toolbars: 210 pt for workspace, SETTINGS_SIDEBAR for settings_page.
     pub unified: bool = false
 }
@@ -47,8 +51,9 @@ pub fn surface(p: Prefs) -> u32 {
 }
 
 pub fn focus(p: Prefs) -> u32 {
+    if p.focus_rgb is .Some(rgb) { return rgb }
     if p.high_contrast && !p.system_colors { return ink(p) }
-    p.focus_rgb ?? accent(p)
+    accent(p)
 }
 
 pub fn selection(p: Prefs) -> u32 {

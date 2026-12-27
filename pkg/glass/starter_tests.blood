@@ -16,7 +16,7 @@ test "search preedit protects committed text, commits and clears" (seed: u64) {
     scene.input_with(mut s, .Commit { text: "App", composed: false }, draw, update)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     assert s.query.value == "App"
-    assert scene.slab.shown.find(search.child("clear")).is_some()
+    assert scene.slab.shown.find(glass.search_clear_id(search)).is_some()
     scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     // View.text_field keeps preedit in the scene until the host commits.
@@ -33,10 +33,10 @@ test "search preedit protects committed text, commits and clears" (seed: u64) {
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     assert scene.eph.preedit.is_none()
     if seed % 3 == 0 {
-        scene.input_with(mut s, .Focus { id: search.child("clear") }, draw, update)
+        scene.input_with(mut s, .Focus { id: glass.search_clear_id(search) }, draw, update)
         scene.input_with(mut s, .Key { key: .Space }, draw, update)
     } else {
-        scene.input_with(mut s, .Activate { id: search.child("clear") }, draw, update)
+        scene.input_with(mut s, .Activate { id: glass.search_clear_id(search) }, draw, update)
     }
     assert s.query.value.is_empty() && !s.appearance
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
@@ -55,7 +55,7 @@ test "Clear press only suppresses its immediate IME echo" (seed: u64) {
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     scene.input_with(mut s, .Preedit { text: "かん", cursor_start: 6, cursor_end: 6 }, draw, update)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
-    let .Some(rect) = scene.rect_of(search.child("clear")) else { assert false; return }
+    let .Some(rect) = scene.rect_of(glass.search_clear_id(search)) else { assert false; return }
     let x = rect.x + rect.w * 0.5
     let y = rect.y + rect.h * 0.5
     scene.input_with(mut s, .Down { x, y }, draw, update)
@@ -70,7 +70,7 @@ test "Clear press only suppresses its immediate IME echo" (seed: u64) {
         assert s.query.value == "tideかん"
         scene.input_with(mut s, .Commit { text: "かん", composed: false }, draw, update)
     } else {
-        scene.input_with(mut s, .Focus { id: search.child("clear") }, draw, update)
+        scene.input_with(mut s, .Focus { id: glass.search_clear_id(search) }, draw, update)
         scene.input_with(mut s, .Focus { id: field }, draw, update)
         scene.input_with(mut s, .Commit { text: "かん", composed: true }, draw, update)
     }
@@ -238,7 +238,10 @@ test "open settings resamples semantic colors without losing focus, query or mar
         let .Some(fx) = scene.slab.shown.find(field) else { assert false; return }
         assert scene.slab.shown.style[ix].bg == .Some(ui.Color.from_rgb(selected, 1.0))
         assert scene.slab.shown.style[ix].color == .Some(ui.Color.from_rgb(foreground, 1.0))
+        let .Some(capsule) = scene.slab.shown.find(nav.child("search-row")) else { assert false; return }
         assert scene.slab.shown.style[fx].pressed_border == .Some(ui.Color.from_rgb(0x777777, 1.0))
+        assert scene.slab.shown.presented[fx] == scene.slab.shown.presented[capsule]
+        assert scene.slab.shown.focus_anchor == ui.NO_NODE
         assert scene.slab.shown.find(root.child("backing")).is_some() == !dark
         assert scene.focused() == field && s.query.value == "Gen"
         assert scene.eph.preedit_text().len() == 3 && !s.appearance

@@ -1,6 +1,6 @@
 namespace settings_mock
 
-priv const NAMES: [str; 9] = ["Multicolor", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"]
+priv const NAMES: [str; 9] = ["System", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"]
 priv fn swatch_rgb(i: u64, dark: bool) -> u32 {
     let colors: [u32; 9] = [0x087aff, 0x087aff, 0x984394, 0xf44b96, 0xdf383d, 0xf77e15, 0xffc329, 0x68b843, 0x969696]
     if dark && i < 2 { 0x2995ff } else { colors[i] }
@@ -54,7 +54,7 @@ priv fn modes(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
                 b.col("copy", ui.Box { gap: 2.0 }) { mut c =>
                     let outline = ring(mut c, p, active, 8.0)
                     c.stack("frame", ui.Box { style: outline, pad: ui.Insets.all(3.0), ..ui.Box.fixed(74.0, 50.0) }) { mut frame =>
-                        miniature(mut frame, choices[i])
+                        miniature(mut frame, choices[i], glass.selection(p))
                     }
                     caption(mut c, p, names[i], active)
                 }
@@ -84,9 +84,9 @@ priv fn liquid(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn swatches(s: State, p: glass.Prefs, mut v: ui.View<Msg>, folder: bool) {
-    let active = if folder { s.folder } else { s.accent }
-    let title = if folder { "Folder color" } else { "Color" }
+priv fn swatches(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
+    let active = s.accent
+    let title = "Color"
     let compact = v.width() < 685.0
     if compact { label(mut v, "title", p, "$title: ${NAMES[active]}") }
     v.row("strip", ui.Box { gap: if compact { 1.0 } else { 4.0 }, pad: ui.Insets { top: 7.0, bottom: if compact { 7.0 } else { 1.0 } } }) { mut r =>
@@ -95,12 +95,13 @@ priv fn swatches(s: State, p: glass.Prefs, mut v: ui.View<Msg>, folder: bool) {
             let size: f32 = if compact { 28.0 } else { 32.0 }
             let name = NAMES[i]
             r.stack("swatch-$i", ui.Box.fixed(size, size)) { mut b =>
-                option(mut b, p, "$title: $name", active == i, if folder { Msg.Folder(i) } else { Msg.Accent(i) })
+                option(mut b, p, "$title: $name", active == i, Msg.Accent(i))
                 let border = ring(mut b, p, active == i, size * 0.5)
                 b.stack("ring", ui.Box { style: border, pad: ui.Insets.all(4.0), ..ui.Box.fill() }) { mut inside =>
-                    if i == 0 { rainbow(mut inside, size - 8.0) }
+                    if i == 0 && !s.host.system_colors { rainbow(mut inside, size - 8.0) }
                     else {
-                        let fill = inside.style(ui.Style { corners: .Circle, bg: .Some(color(swatch_rgb(i, p.dark))) })
+                        let rgb = if i == 0 { glass.accent(s.host) } else { swatch_rgb(i, p.dark) }
+                        let fill = inside.style(ui.Style { corners: .Circle, bg: .Some(color(rgb)) })
                         inside.rect("color", ui.Box { style: fill, ..ui.Box.fill() })
                     }
                 }
@@ -123,7 +124,8 @@ priv fn swatches(s: State, p: glass.Prefs, mut v: ui.View<Msg>, folder: bool) {
 priv fn styles(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
     let narrow = v.width() < 650.0
     let names = ["Default", "Dark", "Clear", "Tinted"]
-    let colors: [u32; 4] = [0x168afa, 0x131318, 0xaaaab0, glass.accent(p)]
+    let colors: [u32; 4] = [0x168afa, 0x131318, 0xaaaab0, 0x1c1c20]
+    let tint = folder_color(s, p)
     if narrow { label(mut v, "label", p, "Icon & widget style") }
     v.row("styles", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut r =>
         if !narrow { label(mut r, "label", p, "Icon & widget style") }
@@ -135,11 +137,19 @@ priv fn styles(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
                 b.col("copy", ui.Box { align: .Center, gap: 2.0 }) { mut c =>
                     let outline = ring(mut c, p, active, 11.0)
                     c.stack("ring", ui.Box { style: outline, pad: ui.Insets.all(4.0), ..ui.Box.fixed(38.0, 38.0) }) { mut f =>
-                        let st = f.style(ui.Style { radius: 8.0, gradient: .Some(ui.Gradient {
-                            from: color(colors[i]), to: color(colors[i]).mix_srgb(color(if i == 2 { 0x303036 } else { 0xc3ebff }), 0.38)
-                        }) })
+                        let st = f.style(ui.Style {
+                            radius: 8.0
+                            glass: if i == 2 && !glass.solid(p) { .Surface } else { .Flat }
+                            bg: .Some(color(colors[i]).with_alpha(if i == 2 && !glass.solid(p) { 0.48 } else { 1.0 }))
+                        })
                         f.stack("weather", ui.Box { style: st, ..ui.Box.fill() }) { mut tile =>
-                            tile.system_symbol("icon", "cloud.sun.fill", 30.0, 19.0, 1, .Color { color: color(0xffffff) })
+                            let glyph = match i {
+                                1 => color(0xffcc66)
+                                2 => color(glass.ink(p))
+                                3 => color(tint).mix_srgb(color(0xffffff), 0.35)
+                                _ => color(0xffffff)
+                            }
+                            tile.system_symbol("icon", "cloud.sun.fill", 30.0, 19.0, 1, .Color { color: glyph })
                         }
                     }
                     caption(mut c, p, names[i], active)
@@ -150,29 +160,45 @@ priv fn styles(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn folder_color(s: State, p: glass.Prefs) -> u32 {
+    if s.folder.selected == 0 { glass.accent(p) } else { swatch_rgb(s.folder.selected, p.dark) }
+}
+
 priv fn appearance(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
     glass.section(mut v, "look", p, "", 2) { mut row, i =>
         if i == 0 { modes(s, p, mut row) } else { liquid(s, p, mut row) }
     }
     v.spacer("between", .Fill, .Fixed { pt: 1.0 })
     glass.section(mut v, "theme", p, "Theme", 2) { mut row, i =>
-        if i == 0 { swatches(s, p, mut row, false) }
+        if i == 0 { swatches(s, p, mut row) }
         else {
-            glass.picker(mut row, "highlight", p, "Text highlight color",
-                ["Automatic", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"],
-                s.highlight, true, |a| Msg.Pick(.Highlight, a))
+            glass.picker(mut row, "highlight", p, "Text highlight color", NAMES, s.highlight, true, |a| Msg.Pick(.Highlight, a))
         }
-    }
-    glass.section(mut v, "icons", p, "", 2) { mut row, i =>
-        if i == 0 { styles(s, p, mut row) } else { swatches(s, p, mut row, true) }
     }
     let compact = v.width() < 660.0
-    glass.section(mut v, "windows", p, "", 2) { mut row, i =>
-        if i == 0 {
-            glass.picker(mut row, "size", p, "Sidebar icon size", ["Small", "Medium", "Large"], s.size, true, |a| Msg.Pick(.Size, a))
-        } else {
-            glass.toggle(mut row, "wallpaper", p, if compact { "Tint window with wallpaper" } else { "Tint window background with wallpaper color" }, s.wallpaper, true, .Wallpaper)
+    glass.section(mut v, "icons", p, "Icon preview", 2) { mut row, i =>
+        if i == 0 { styles(s, p, mut row) } else {
+            let title = if s.icons != 3 { "Folder color" } else if compact { "Tint color" } else { "Icon, widget, & folder color" }
+            row.row("sample", ui.Box { gap: 6.0, align: .Center }) { mut sample =>
+                sample.system_symbol("glyph", "folder.fill", 18.0, 15.0, 1, .Color { color: color(folder_color(s, p)) })
+                sample.decorative()
+                glass.picker(mut sample, "folder", p, title, ["Automatic", "Blue", "Purple", "Pink", "Red", "Orange", "Yellow", "Green", "Graphite"],
+                    s.folder, true, |a| Msg.Pick(.Folder, a))
+            }
         }
+    }
+    glass.section(mut v, "windows", p, "Windows", 2) { mut row, i =>
+        if i == 0 {
+            let size = match s.host.sidebar_size { 0 => "Small", 2 => "Large", _ => "Medium" }
+            glass.picker(mut row, "size", p, "Sidebar icon size", ["System: $size", "Small", "Medium", "Large"], s.size, true, |a| Msg.Pick(.Size, a))
+        } else {
+            glass.toggle_row(mut row, "wallpaper", p, if compact { "Tint window with wallpaper" } else { "Tint window background with wallpaper color" },
+                "Preview sidebar material", s.wallpaper, true, .Wallpaper)
+        }
+    }
+    glass.section(mut v, "scrolling", p, "", 1) { mut row, _ =>
+        let system = if s.host.always_show_scrollbars { "System: Always" } else { "System: Overlay" }
+        glass.picker(mut row, "bars", p, "Show scroll bars", [system, "Automatic", "When scrolling", "Always"], s.scroll, true, |a| Msg.Pick(.Scroll, a))
     }
     glass.setting(mut v, "sample", p, "Text highlight", "") { mut sample =>
         glass.highlighted_text(mut sample, "text", p, "Sample text")

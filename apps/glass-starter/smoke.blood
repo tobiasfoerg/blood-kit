@@ -1,6 +1,4 @@
-/// Headless read-only smoke. Prints the live macOS snapshot read through the
-/// AppKit bridge and exercises watcher setup/drain/stop without opening a window,
-/// changing settings, or running the desktop event loop.
+/// Check the host and the first navigation without opening a window.
 namespace glass_starter
 
 priv fn smoke_write(text: str) needs { std.sys.Stdio } {
@@ -34,13 +32,35 @@ priv fn smoke() -> u8 needs { std.sys.Stdio, glass.GlassMac } {
         smoke_write("glass: watch_start failed\n")
         return 2u8
     }
+    defer glass.watch_stop()
     let drained = glass.watch_drain()
     if drained < 0i32 {
-        glass.watch_stop()
         smoke_write("glass: watch_drain failed\n")
         return 3u8
     }
-    glass.watch_stop()
     smoke_write("glass: watch_fd=$fd drained=$drained\n")
+
+    let s = DesktopState { app: glass.starter.State { prefs: glass.Prefs { unified: true, ..p } } }
+    let scene = ui.Scene.open<DesktopMsg>(512, 560.0, 360.0)
+    let win = ui.Window.headless(if p.dark { .Dark } else { .Light })
+    let root = ui.key("window").child("starter").child("root")
+    let action = root.child("material").child("sidebar").child("nav").child("list").child("nav-row-1").child("action")
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, smoke_draw)
+    if scene.rect_of(action).is_none() { return 4u8 }
+    scene.input_with(mut s, .Activate { id: action }, smoke_draw, smoke_update)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, smoke_draw)
+    if !s.app.appearance || scene.focused() != action { return 5u8 }
+    if scene.rect_of(root.child("content").child("detail").child("form")).is_none() { return 6u8 }
+    smoke_write("glass: General -> Appearance at 560x360\n")
     0u8
+}
+
+priv fn smoke_draw(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    desktop_draw(ui.app.MAIN, s, mut v)
+}
+
+priv fn smoke_update(mut s: DesktopState, move msg: DesktopMsg, move cmds: ui.Cmds<DesktopMsg>) -> ui.Cmds<DesktopMsg>
+    needs { glass.GlassMac } {
+    desktop_on(mut s, move msg, mut cmds)
+    cmds
 }

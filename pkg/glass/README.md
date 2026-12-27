@@ -1,48 +1,39 @@
 # Glass for Blood 0.0.24
 
-`glass` is the macOS-only Blood Glass package. It builds native Blood `ui`
-views and reads macOS appearance, accessibility display options and system
-colors in one package with one public `glass` namespace. The caller owns the
-model, handles messages and supplies a `glass.Prefs` snapshot on each draw.
-Nothing in this package writes user defaults, changes system settings or stores
-preferences globally.
+Glass builds macOS settings windows with Blood `ui`. Your app handles messages
+and supplies `glass.Prefs` on each draw. Glass reads system preferences and
+never changes them.
 
 ## Run from the repository root
 
 ```sh
-mkdir -p target
 blood pkg fetch
-blood check
-blood test
-blood lint
-blood build glass_starter.main -o target/glass-starter
-./target/glass-starter --smoke
-# ./target/glass-starter       # live macOS starter window
+blood run glass_starter.main
 ```
 
-Use `blood pkg fetch --offline` with cached dependencies. Run these commands
-sequentially within each workspace. `glass_starter.main` with no arguments opens the
-live starter: it snapshots macOS appearance, accessibility and system colors,
-refreshes on AppKit change notifications through a self-pipe, and sets a
-unified window with a 560 × 360 pt minimum. `--smoke` prints the live snapshot
-and exercises watcher start/drain/stop without opening a window or changing any
-preference. The starter's local preview controls are demonstration state; it
-adds no app-wide appearance override.
+Choose **Appearance**. Changes stay in the preview. For an offscreen check,
+run `blood run glass_starter.main -- --smoke`. With cached dependencies use
+`blood pkg fetch --offline`. See [all workspace checks](../../README.md#check-the-kit).
 
 ## Use in another app
 
-Pin the reviewed commit in place of `REV`. The root `workspace.blood` is:
+For a working example, copy the `.blood` sources from
+[glass-starter](../../apps/glass-starter/) into `app/` and use the manifests
+below. In an existing app, keep your own name, entry and workspace members.
+Use the full reviewed commit in place of `REV`.
+
+Root `workspace.blood`:
 
 ```blood
-Workspace { toolchain: "0.0.24", members: ["consumer"] }
+Workspace { toolchain: "0.0.24", members: ["app"] }
 ```
 
-In `consumer/package.blood`:
+`app/package.blood`:
 
 ```blood
 Package {
-    name: "consumer"
-    entry: "consumer.main"
+    name: "glass-starter"
+    entry: "glass_starter.main"
     deps: [
         Dep {
             name: "glass"
@@ -61,25 +52,16 @@ Package {
 }
 ```
 
-Run `blood pkg lock` from the workspace root. Glass binds AppKit directly
-in Blood. The callbacks cover drawing, exception handling and notifications.
-Provide `glass.GlassMac` at a root that calls the snapshot or watch helpers:
+Run `blood pkg lock` at the workspace root, review `package.lock`, then run
+the two commands above. Keep the callbacks for drawing, exception handling
+and notifications. [main.blood](../../apps/glass-starter/main.blood) provides
+`glass.GlassMac` and `ui.WindowHost` on the main thread.
 
-```blood
-provide { glass.GlassMac, ui.WindowHost } {
-    let p = glass.snapshot()
-    ui.app.run("Preferences", 760.0, 480.0,
-        glass.starter.State { prefs: p },
-        glass.starter.draw, glass.starter.on)
-}
-```
-
-This minimal standard window samples once. For unified chrome, live theme
-changes and a matching material width, use the [Runner example](../../apps/glass-starter/desktop.blood).
-See [main.blood](../../apps/glass-starter/main.blood) for the `ui.WindowHost` wiring and
-[starter.blood](starter.blood) for the reusable pure starter preview `draw` and
-`on`. Use `on_in` with the scoped root ID if embedding the starter under
-`View.scope`.
+- **Just need colors?** Read `glass.snapshot()` and pass it to `glass.ink`,
+  `glass.surface` or `glass.accent`. Sample again to pick up changes.
+- **Live window?** Keep the [window and subscription](../../apps/glass-starter/desktop.blood).
+  Replace the [preview](starter.blood) with your own model, `draw` and `on`.
+  The preview uses `on_in` with the scoped root ID under `View.scope`.
 
 | Need               | API and ownership                                                                                                                                                                                                                       |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -95,10 +77,15 @@ See [main.blood](../../apps/glass-starter/main.blood) for the `ui.WindowHost` wi
 
 Use `settings_page(mut v, key, p, title, page, can_back, can_forward, back_msg,
 forward_msg, nav, body)` with a stable page key and a per-window `History`.
-For a unified toolbar set `p.unified` and use `glass.SETTINGS_SIDEBAR` (216 pt)
-as the material width, or zero when `glass.solid(p)`. The sidebar reserves
-the titlebar area itself. The starter opens at 724 × 628 pt; the macOS
-starter and showcase set a 560 × 360 pt minimum.
+Set `p.unified` before opening. Pass the same `p` to the page and window:
+
+```blood
+let spec = glass.settings_window(p, glass.SettingsLayout {}, ui.app.Size.new(724.0, 628.0))
+sh.window_with(ui.app.MAIN, "Settings", spec)
+```
+
+The window follows theme and motion, has a 560 × 360 pt minimum and removes
+sidebar material when `glass.solid(p)`. The sidebar reserves the titlebar area.
 
 `settings_navigation(mut v, key, p, items, symbols, selected, query, composition,
 query_msg, clear_msg, select_msg)` takes system symbol names in item order.
@@ -108,8 +95,8 @@ and focus IDs. With symbols the host can focus `sidebar/nav/search-row/nav-searc
 Prefix these paths with `material/` under unified chrome. Keep shortcuts
 and window visibility in the app.
 
-`settings_page_with` accepts a `SettingsLayout` for a custom sidebar width
-and material. Match that width in your toolbar. `grouped_navigation` adds a
+For a custom sidebar width or material, pass the same `SettingsLayout` to
+`settings_page_with` and `settings_window`. `grouped_navigation` adds a
 scrolling header, section breaks and custom tiles while keeping the same IDs.
 
 For keyboard access below the fold, see [the live example](../../apps/glass-starter/desktop.blood).
@@ -123,6 +110,22 @@ They do not change Blood’s default traversal or virtual lists globally.
 If Tab needs to scroll, wait for the focus ring before pressing Space.
 Blood can deliver both keys in one event batch, before the newly
 revealed button accepts activation.
+
+For scrollbars, keep one `glass.Scrollbars.new()` per window. In a full-window
+stack, draw your content first, then `s.bars.overlay(p, mut v, |e| Msg.Scroll(e))`.
+Route `.Scroll(e)` to `s.bars.event(e, mut cmds, |next| Msg.Scroll(next))`.
+After traversal, call `s.bars.after_turn(p, mut runner, id)`. If it returns
+`.Some(delay_ns)`, send `.Scroll(.Arm { delay_ns })` to that window via
+`runner.send`. See [desktop.blood](../../apps/glass-starter/desktop.blood).
+Account for the stack in scoped IDs. This is opt-in: the preference alone
+cannot add input handlers or timers to a consumer's scene.
+
+The overlay tracks overflowing vertical `View.scroll` regions. It reserves no
+layout width. Legacy scrollers stay visible; transient ones appear on scroll or
+track hover and hide after 900 ms of inactivity. Wheel input reaches the
+viewport. Press the track to move the thumb or drag it to scroll. A drag
+requests restoration of the previous control's focus; during IME preedit the
+overlay omits drag targets. Use Glass traversal to skip the pointer-only bars.
 
 Use `toggle_row(mut v, key, p, label, detail, checked, enabled, msg)` directly
 inside a section. For repeated labels, `toggle_row_named` takes an additional
@@ -146,6 +149,8 @@ for a standalone track or `intensity_control` for a track with a System reset.
 | `reduced_motion`           | `NSWorkspace.accessibilityDisplayShouldReduceMotion`                                                                              |
 | `opaque`                   | `NSWorkspace.accessibilityDisplayShouldReduceTransparency` (pure `glass.solid(p)` also treats `high_contrast` as solid)           |
 | `differentiate`            | `NSWorkspace.accessibilityDisplayShouldDifferentiateWithoutColor`                                                                 |
+| `sidebar_size`             | `NSTableView.effectiveRowSizeStyle` on an unattached table using the default row style |
+| `always_show_scrollbars`   | `NSScroller.preferredScrollerStyle == .legacy` |
 | `accent_rgb`               | `NSColor.controlAccentColor`                                                                                                      |
 | `focus_rgb`                | `NSColor.keyboardFocusIndicatorColor`                                                                                             |
 | `selection_rgb`            | `NSColor.selectedContentBackgroundColor`                                                                                          |
@@ -161,6 +166,16 @@ selected content, focus indicator and text highlight are independent.
 `selection_foreground` and `highlight_foreground` prefer the resolved foreground
 and fall back to black or white if contrast is low. `system_colors` disables the
 preview accent fallback when AppKit can't resolve a color.
+
+`sidebar_metrics(p)` maps small/medium/large (0/1/2) to 16/20/24 pt tiles,
+12/13/14 pt labels and 28/32/36 pt rows. The sidebar width stays fixed.
+An unavailable size falls back to medium. Scroller style includes the effect
+of the input device; the snapshot cannot distinguish every underlying choice.
+The adapter reads neither an icon style nor a wallpaper-tint switch. AppKit
+owns native sidebar material. The mock's icon, folder and widget illustrations
+and material switch are local previews. Enabled Glass buttons use Blood's
+lit pill shader; disabled and solid surfaces use flat fills. This treatment
+does not read a system glass intensity value.
 
 For a native window, replace the complete `Prefs` value on each host wakeup.
 Set only `unified` for the window layout. The live starter and showcase keep
@@ -192,9 +207,12 @@ calling these helpers:
 
 `glass.watch_start()` observes
 `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` on the workspace
-notification center, `NSSystemColorsDidChangeNotification` on the default
-center, and `AppleInterfaceThemeChangedNotification` on the distributed center,
-plus KVO on `NSApp.effectiveAppearance` and `NSApp.appearance`. A change writes
+notification center, and `NSSystemColorsDidChangeNotification`,
+`NSPreferredScrollerStyleDidChangeNotification` and
+`NSApplicationDidBecomeActiveNotification` on the default center,
+plus KVO on `NSApp.effectiveAppearance` and `NSApp.appearance`. Activation
+resamples sidebar size when returning to the app. There is no dedicated
+sidebar-size observer. A change writes
 one byte to the self-pipe. Give the app one owner for this process-wide watch.
 Start with `fd = -1i32`. Before the first draw and on every change message call
 `glass.refresh(mut fd, previous)`; declare `glass.subscribe(mut sh, fd, msg)`
@@ -228,11 +246,19 @@ use `glass.starter` for a pure preview. Handle `Pick.Preview(index)` in
 exhaustive matches. `Picker.apply` returns true only for a committed change.
 
 `highlighted_text` paints a static fragment. Blood 0.0.24 draws an editable
-field's selected range and IME clause itself (`ui/slab/field.blood`), and
-chooses the outer focus ring (`ui/gpu/encode.blood`). Glass supplies a
-semantic focus border; those two renderer effects still use Blood's colors.
+field's selected range and IME clause with a fixed blue fill
+(`ui/slab/field.blood`). Glass cannot apply `highlight_rgb` to those ranges
+through this version's field style.
 
 ### Migrating a search field
+
+The editor fills the 28 pt settings/grouped or 32 pt plain capsule. A single
+2 pt border uses `focus_rgb` for pointer and keyboard focus, including Increase
+Contrast. The magnifier is decorative. For a populated search, Tab reaches the
+24 pt **Clear Search** button, Shift-Tab returns to the editor, and Space or
+Return clears and refocuses it. Use `glass.search_clear_id(search_row)` to
+target the action; its former direct `clear` child path has changed. Text
+padding is constant when the action appears and disappears.
 
 Keep one `glass.Composition.new()` alongside each `ui.TextField` and pass
 it immediately after the field argument to `glass.navigation`. Route
@@ -261,8 +287,9 @@ restoration and material declarations. [Starter tests](starter_tests.blood)
 cover the pure starter preview's preedit, commit, Clear, history, slider reset
 and picker cancellation. [Host tests](macos_tests.blood) cover the pure
 flag/color mapping, `map_colors` and legacy `map`, fallback behavior, and real
-AppKit calls. `glass_starter.main --smoke` exercises the live snapshot
-and watcher lifecycle without opening a window. For example:
+AppKit calls. The starter smoke checks the live snapshot and watcher,
+then activates Appearance at 560 × 360 offscreen and checks focus and the form.
+For more interaction coverage:
 
 ```sh
 blood test -k 'generated pointer' --seeds 42:100
@@ -294,9 +321,5 @@ verify VoiceOver speech or delivery from a live input method.
   The [subscription fixture](../../tests/glass_subscription/fixture_tests.blood)
   drives local notifications and process-only appearance KVO through the pipe
   and a headless Runner. It substitutes accent, highlight and motion getters
-  in the test process and checks the redrawn preferences. Distributed delivery
-  and changes made from System Settings still require a manual check.
-- `AppleInterfaceThemeChangedNotification` is a distributed notification name
-  not exposed as a public AppKit constant; it is paired with KVO on
-  `NSApp.effectiveAppearance` and `NSApp.appearance`. No `NSUserDefaults`
-  appearance key is consulted.
+  in the test process and checks the redrawn preferences. Changes made from
+  System Settings still require a manual check.

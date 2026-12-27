@@ -1,6 +1,8 @@
 /// Read-only macOS host adapter mapping AppKit display preferences into
-/// `glass.Prefs`. All bridge operations are main-thread snapshots. Nothing
-/// writes user preferences or system settings.
+/// `glass.Prefs`: appearance and accessibility flags, effective sidebar row
+/// size, scroll bar preference, and six independent system colors. All bridge
+/// operations are main-thread snapshots. Nothing writes user preferences or
+/// system settings.
 ///
 /// The native implementation is a Blood service (`MacHost`) provided by
 /// `GlassMacLive` and grouped in the public `GlassMac` bundle. Roots keep
@@ -14,6 +16,17 @@ pub const FLAG_REDUCE_MOTION: u64 = 2u64
 pub const FLAG_REDUCE_TRANSPARENCY: u64 = 4u64
 pub const FLAG_INCREASE_CONTRAST: u64 = 8u64
 pub const FLAG_DIFFERENTIATE: u64 = 16u64
+/// `NSScroller.preferredScrollerStyle` is Legacy: the user chose always-visible
+/// scroll bars (or connected hardware requires them). Overlay leaves it clear.
+pub const FLAG_SCROLLBARS_ALWAYS: u64 = 32u64
+/// Bits 6-7 encode the effective row size style sampled from a scratch table
+/// view set to the public `NSTableViewRowSizeStyleDefault`: 1 small, 2 medium,
+/// 3 large. Code 0 means unavailable/unspecified and maps to the medium default.
+pub const FLAG_SIDEBAR_SIZE_MASK: u64 = 192u64
+pub const FLAG_SIDEBAR_SMALL: u64 = 64u64
+pub const FLAG_SIDEBAR_MEDIUM: u64 = 128u64
+pub const FLAG_SIDEBAR_LARGE: u64 = 192u64
+/// Bits 8-62 are reserved and must stay zero. Bit 63 marks availability.
 pub const FLAG_AVAILABLE: u64 = 0x80000000_00000000u64
 
 /// Returned by the native bridge when a color cannot be resolved.
@@ -58,8 +71,22 @@ priv fn option_rgb(rgb: u32) -> Option<u32> {
     if rgb == RGB_UNAVAILABLE { .None } else { .Some(rgb & 0x00ff_ffffu32) }
 }
 
+/// Decode the effective sidebar row size code. An unavailable/unspecified code
+/// falls back to medium (1), matching `Prefs.sidebar_size`.
+priv fn decode_sidebar_size(flags: u64) -> u8 {
+    let code = (flags & FLAG_SIDEBAR_SIZE_MASK) >> 6u64
+    if code == 1u64 {
+        0u8
+    } else if code == 3u64 {
+        2u8
+    } else {
+        1u8
+    }
+}
+
 /// Map the legacy four arguments into `glass.Prefs` without touching
 /// any global. The six-color fields and `system_colors` stay at their defaults.
+/// Sidebar size and scroll bar preference come from their flag bits.
 ///
 /// An unavailable snapshot (off-main-thread or failed AppKit read) returns the
 /// pure `Prefs` defaults. Individual unresolved colors become `.None` so the
@@ -74,6 +101,8 @@ pub fn map(flags: u64, accent_rgb: u32, focus_rgb: u32, selection_rgb: u32) -> P
         reduced_motion: (flags & FLAG_REDUCE_MOTION) != 0u64
         differentiate: (flags & FLAG_DIFFERENTIATE) != 0u64
         opaque: (flags & FLAG_REDUCE_TRANSPARENCY) != 0u64
+        sidebar_size: decode_sidebar_size(flags)
+        always_show_scrollbars: (flags & FLAG_SCROLLBARS_ALWAYS) != 0u64
         accent_rgb: option_rgb(accent_rgb)
         focus_rgb: option_rgb(focus_rgb)
         selection_rgb: option_rgb(selection_rgb)
@@ -111,11 +140,12 @@ pub fn available() -> bool needs { GlassMac } {
     (mac_flags() & FLAG_AVAILABLE) != 0u64
 }
 
-/// Read the current macOS appearance, accessibility display options, and six
-/// independent system colors as one snapshot. All colors are resolved under the
-/// same dynamic effective appearance (Auto when no app-wide override exists),
-/// without defaults overrides. Call on the main thread; off-main-thread calls
-/// return `glass.Prefs {}`.
+/// Read the current macOS appearance, accessibility display options, effective
+/// sidebar row size, preferred scroll bar style, and six independent system
+/// colors as one snapshot. All colors are resolved under the same dynamic
+/// effective appearance (Auto when no app-wide override exists), without
+/// defaults overrides. Call on the main thread; off-main-thread calls return
+/// `glass.Prefs {}`.
 pub fn snapshot() -> Prefs needs { GlassMac } {
     let colors: [u32; 6] = [RGB_UNAVAILABLE; 6]
     let flags = mac_snapshot(mut colors)

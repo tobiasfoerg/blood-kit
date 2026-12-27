@@ -20,11 +20,12 @@ priv const SYMBOLS: [str; 23] = [
 @derive(Copy, Eq)
 priv enum Mode { Light, Dark, Auto }
 @derive(Copy, Eq)
-priv enum Menu { Highlight, Size, Hide, Recent }
+priv enum Menu { Highlight, Size, Folder, Scroll, Hide, Recent }
 
 priv enum Msg {
+    Scroll(glass.ScrollbarEvent),
     Refresh, Find, Clear, Edit(ui.FieldChange), Go(u64), Back, Forward, Tab(bool),
-    Theme(Mode), Tint(glass.Intensity), Accent(u64), Folder(u64), Icons(u64),
+    Theme(Mode), Tint(glass.Intensity), Accent(u64), Icons(u64),
     Pick(Menu, glass.Pick), Wallpaper, Contrast, Solid, Marks, Motion,
     Background, Suggestions, Library, Clock, TimeFormat, Extra(u64), Additional(u64), Local(u64),
 }
@@ -33,6 +34,7 @@ priv struct State {
     host: glass.Prefs = glass.Prefs {}
     fd: i32 = -1i32
     traversal: glass.Traversal = glass.Traversal.new()
+    bars: glass.Scrollbars = glass.Scrollbars.new()
     sidebar_width: f32 = 232.0
     page: u64 = APPEARANCE
     history: glass.History = glass.History {}
@@ -40,11 +42,12 @@ priv struct State {
     guard: glass.Composition = glass.Composition.new()
     mode: Mode = .Auto
     accent: u64 = 0
-    folder: u64 = 0
-    icons: u64 = 2
+    folder: glass.Picker = glass.Picker {}
+    icons: u64 = 0
     tint: glass.Intensity = .Tint(50)
     highlight: glass.Picker = glass.Picker {}
-    size: glass.Picker = glass.Picker { selected: 1 }
+    size: glass.Picker = glass.Picker {}
+    scroll: glass.Picker = glass.Picker {}
     hide: glass.Picker = glass.Picker {}
     recent: glass.Picker = glass.Picker {}
     wallpaper: bool = true
@@ -73,12 +76,18 @@ priv fn initial() -> State {
 priv fn palette(s: State) -> glass.Prefs {
     let dark = match s.mode { .Light => false, .Dark => true, .Auto => s.host.dark }
     let accent: Option<u32> = if s.accent == 0 { s.host.accent_rgb } else { .Some(swatch_rgb(s.accent, dark)) }
-    let selection = if s.accent == 0 {
-        if s.host.system_colors { s.host.selection_rgb } else { Option.Some(0x006be6u32) }
-    } else { accent }
-    let highlight: Option<u32> = if s.highlight.selected == 0 { s.host.highlight_rgb } else { .Some(swatch_rgb(s.highlight.selected, dark)) }
+    let selection = if s.accent == 0 { s.host.selection_rgb } else { accent }
+    let highlight = if s.highlight.selected == 0 {
+        glass.highlight(glass.Prefs { dark, ..s.host })
+    } else { swatch_rgb(s.highlight.selected, dark) }
     let p = glass.Prefs {
-        unified: true, dark, accent_rgb: accent, selection_rgb: selection, highlight_rgb: highlight
+        unified: true, dark, accent_rgb: accent, selection_rgb: selection, highlight_rgb: .Some(highlight)
+        sidebar_size: if s.size.selected == 0 { s.host.sidebar_size } else { (s.size.selected - 1).to_u8() }
+        always_show_scrollbars: match s.scroll.selected {
+            2 => false
+            3 => true
+            _ => s.host.always_show_scrollbars
+        }
         high_contrast: s.contrast || s.host.high_contrast
         reduced_motion: s.motion || s.host.reduced_motion
         opaque: s.solid || s.host.opaque
@@ -89,9 +98,10 @@ priv fn palette(s: State) -> glass.Prefs {
     p
 }
 
-priv fn nav_id() -> ui.Id { ui.key("root").child("material").child("sidebar").child("nav") }
+priv fn root_id() -> ui.Id { ui.key("window").child("root") }
+priv fn nav_id() -> ui.Id { root_id().child("material").child("sidebar").child("nav") }
 priv fn field_id() -> ui.Id { nav_id().child("search-row").child("nav-search") }
-priv fn body_id(page: u64) -> ui.Id { ui.key("root").child("content").child("page-$page") }
+priv fn body_id(page: u64) -> ui.Id { root_id().child("content").child("page-$page") }
 
 priv fn focus_page(mut s: State, page: u64, mut c: ui.Cmds<Msg>) {
     s.page = page
@@ -108,8 +118,16 @@ priv fn pick(mut s: State, menu: Menu, action: glass.Pick, mut c: ui.Cmds<Msg>) 
             form.child("theme").child("highlight")
         }
         .Size => {
-            let _ = s.size.apply(action, 3, true)
+            let _ = s.size.apply(action, 4, true)
             form.child("windows").child("size")
+        }
+        .Folder => {
+            let _ = s.folder.apply(action, 9, true)
+            form.child("icons").child("sample").child("folder")
+        }
+        .Scroll => {
+            let _ = s.scroll.apply(action, 4, true)
+            form.child("scrolling").child("bars")
         }
         .Hide => {
             let _ = s.hide.apply(action, 3, true)
@@ -124,13 +142,16 @@ priv fn pick(mut s: State, menu: Menu, action: glass.Pick, mut c: ui.Cmds<Msg>) 
 }
 
 priv fn apply(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
-    if !(msg is .Refresh) && !(msg is .Tab(_)) {
+    if !(msg is .Refresh) && !(msg is .Tab(_)) && !(msg is .Scroll(_)) {
         if !(msg is .Pick(.Highlight, _)) { s.highlight.open = false }
         if !(msg is .Pick(.Size, _)) { s.size.open = false }
+        if !(msg is .Pick(.Folder, _)) { s.folder.open = false }
+        if !(msg is .Pick(.Scroll, _)) { s.scroll.open = false }
         if !(msg is .Pick(.Hide, _)) { s.hide.open = false }
         if !(msg is .Pick(.Recent, _)) { s.recent.open = false }
     }
     match move msg {
+        .Scroll(event) => s.bars.event(event, mut c, |e| Msg.Scroll(e))
         .Refresh => {}
         .Tab(reverse) => s.traversal.tab(reverse, mut c)
         .Find => s.traversal.focus(field_id(), mut c)
@@ -144,7 +165,6 @@ priv fn apply(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .Forward => if glass.forward(mut s.history) is .Some(i) { focus_page(mut s, i, mut c) }
         .Theme(mode) => s.mode = mode
         .Accent(i) => s.accent = i
-        .Folder(i) => s.folder = i
         .Icons(i) => s.icons = i
         .Tint(value) => s.tint = value
         .Pick(menu, action) => pick(mut s, menu, action, mut c)
@@ -171,7 +191,7 @@ priv fn sidebar(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
     }
     glass.grouped_navigation(mut v, "nav", p, items, s.page, s.query, s.guard,
         |move edit| Msg.Edit(move edit), Msg.Clear, |i| Msg.Go(i), [5, 14, 18],
-        |mut head| profile(mut head, p), |mut row, pos| category_icon(mut row, s, p, pos))
+        |mut head| profile(mut head, p), |mut row, pos| category_icon(mut row, p, pos))
 }
 
 priv fn layout(s: State) -> glass.SettingsLayout {
@@ -179,6 +199,13 @@ priv fn layout(s: State) -> glass.SettingsLayout {
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let window = v.open_stack("window", ui.Box.fill())
+    draw_settings(s, mut v)
+    s.bars.overlay(palette(s), mut v, |e| Msg.Scroll(e))
+    v.end(move window)
+}
+
+priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
     let p = palette(s)
     glass.tab_keys(mut v, |reverse| Msg.Tab(reverse))
     v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Find)
@@ -195,17 +222,8 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn spec(s: State) -> ui.app.WindowSpec {
-    let p = palette(s)
-    ui.app.WindowSpec {
-        kind: .Standard {
-            initial_size: ui.app.Size.new(740.0, 624.0)
-            min: .Some(ui.app.Size.new(560.0, 360.0))
-            toolbar: .Unified { sidebar_w: if glass.solid(p) || !s.wallpaper { 0.0 } else { layout(s).sidebar } }
-        }
-        capacity: 1024
-        theme: if p.dark { .Dark } else { .Light }
-        motion: if p.reduced_motion { .Reduced } else { .Full }
-    }
+    let window = glass.settings_window(palette(s), layout(s), ui.app.Size.new(740.0, 624.0))
+    ui.app.WindowSpec { capacity: 1024, ..window }
 }
 
 priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -221,6 +239,14 @@ priv fn update(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { glass.G
     }
 }
 
+priv fn after_turn(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    s.traversal.after_turn(mut runner, ui.app.MAIN)
+    let p = palette(s)
+    if s.bars.after_turn(p, mut runner, ui.app.MAIN) is .Some(delay_ns) {
+        let _ = runner.send(mut s, ui.app.MAIN, .Scroll(.Arm { delay_ns }), apply)
+    }
+}
+
 priv fn live() -> u8 needs { glass.GlassMac, ui.WindowHost } {
     let s = initial()
     s.host = glass.refresh(mut s.fd, s.host)
@@ -228,7 +254,7 @@ priv fn live() -> u8 needs { glass.GlassMac, ui.WindowHost } {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     while runner.next(mut s, shell, |_id, state, mut v| draw(state, mut v), update) {
-        s.traversal.after_turn(mut runner, ui.app.MAIN)
+        after_turn(mut runner, mut s)
     }
     if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
 }
@@ -238,7 +264,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.is_empty() { return live() }
         if args.len() == 3 && args[0] == "--render" { return render(args[1], args[2]) }
-        std.sys.Stdio.write_out("Usage: settings-mock [--render light|dark|menu|compact|display|tinted output.png]\n") ?? ()
+        std.sys.Stdio.write_out("Usage: settings-mock [--render SCENE output.png] (see apps/settings-mock/render.blood)\n") ?? ()
         2u8
     }
 }

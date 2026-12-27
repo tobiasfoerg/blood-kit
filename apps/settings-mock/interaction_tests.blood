@@ -5,6 +5,75 @@ priv fn reduce(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<
     cmds
 }
 
+test "the live initial model follows independent host colors, size and scroll style until a local override" {
+    let s = initial()
+    assert s.mode == .Auto && s.icons == 0 && s.folder.selected == 0
+    let sample = glass.highlight(palette(s))
+    s.accent = 7
+    assert glass.highlight(palette(s)) == sample
+    s.accent = 0
+    s.host = glass.Prefs {
+        system_colors: true, accent_rgb: .Some(0x989898), selection_rgb: .Some(0x808080)
+        focus_rgb: .Some(0x99999e), highlight_rgb: .Some(0xe0e0e0)
+    }
+    let first = palette(s)
+    assert glass.accent(first) == 0x989898 && glass.selection(first) == 0x808080
+    assert glass.focus(first) == 0x99999e && glass.highlight(first) == 0xe0e0e0
+    assert !first.always_show_scrollbars && first.sidebar_size == 1
+    s.host = glass.Prefs { dark: true, sidebar_size: 2, always_show_scrollbars: true,
+        accent_rgb: .Some(0x9745ba), highlight_rgb: .Some(0xffcc66), ..s.host }
+    let second = palette(s)
+    assert second.dark && second.sidebar_size == 2 && second.always_show_scrollbars
+    assert glass.highlight(second) == 0xffcc66 && glass.accent(second) == 0x9745ba
+    s.icons = 3
+    s.folder.selected = 2
+    s.size.selected = 1
+    s.scroll.selected = 2
+    let local = palette(s)
+    assert local.sidebar_size == 0 && !local.always_show_scrollbars
+    assert glass.accent(local) == 0x9745ba && folder_color(s, local) == swatch_rgb(2, true)
+    s.scroll.selected = 3
+    assert palette(s).always_show_scrollbars
+    s.scroll.selected = 1
+    s.host.always_show_scrollbars = false
+    assert !palette(s).always_show_scrollbars
+}
+
+test "sidebar size changes label and tile together while scroller changes preserve geometry and editor focus" {
+    let s = initial()
+    let win = ui.Window.headless(.Light)
+    let scene = ui.Scene.open<Msg>(1024, 560.0, 360.0)
+    scene.prefer(.Instant)
+    let list = nav_id().child("list")
+    let row = list.child("nav-row-0")
+    let body = body_id(APPEARANCE)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+    send(mut scene, mut s, mut win, .Focus { id: field_id() })
+    let editor = scene.rect_of(field_id())
+    let detail = scene.rect_of(body)
+    for size in [0u8, 1, 2, 0] {
+        s.host.sidebar_size = size
+        let metrics = glass.sidebar_metrics(palette(s))
+        for always in [true, false] {
+            s.host.always_show_scrollbars = always
+            scene.invalidate()
+            let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+            if s.bars.sync(palette(s), mut scene) { scene.invalidate() }
+            let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+            assert s.bars.is_visible(palette(s), list) == always && s.bars.is_visible(palette(s), body) == always
+            assert scene.focused() == field_id() && scene.rect_of(field_id()) == editor
+            assert scene.rect_of(body) == detail
+            let .Some(tile) = scene.rect_of(row.child("tile").child("background")) else { assert false; return }
+            let .Some(action) = scene.rect_of(row.child("action")) else { assert false; return }
+            assert tile.w == metrics.tile && tile.h == metrics.tile && action.h == metrics.row
+            let .Some(ix) = scene.slab.shown.find(row.child("action")) else { assert false; return }
+            let style = scene.slab.shown.style[ix]
+            assert style.font == ui.Font.aligned(metrics.label, ui.FACE_REGULAR, .Left)
+            assert style.focus_for.is_none() && action.x + style.pad.left > tile.right()
+        }
+    }
+}
+
 priv fn send(mut scene: ui.Scene<Msg>, mut s: State, mut win: ui.Window, move ev: ui.Input) {
     scene.input_with(mut s, ev, draw, reduce)
     if s.traversal.finish(mut scene) { scene.invalidate() }
@@ -22,6 +91,68 @@ priv fn click(mut scene: ui.Scene<Msg>, mut s: State, mut win: ui.Window, id: ui
     assert x > 0.0 && x < scene.vp().w && y > 0.0 && y < scene.vp().h
     send(mut scene, mut s, mut win, .Down { x, y })
     send(mut scene, mut s, mut win, .Up { x, y })
+}
+
+test "magnifier focuses the whole editor; Tab, Shift-Tab and Space operate Clear Search" {
+    for dark in [false, true] {
+        let s = initial()
+        s.host = glass.Prefs { dark, system_colors: true, focus_rgb: .Some(0xb24ad3) }
+        let scene = ui.Scene.open<Msg>(1024, 560.0, 360.0)
+        scene.prefer(.Instant)
+        let win = ui.Window.headless(spec(s).theme)
+        let row = nav_id().child("search-row")
+        let field = field_id()
+        let clear = glass.search_clear_id(row)
+        let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+        let _ = s.traversal.finish(mut scene)
+        assert scene.rect_of(clear).is_none()
+        let .Some(empty) = scene.slab.shown.find(field) else { assert false; return }
+        let padding = scene.slab.shown.style[empty].pad
+        click(mut scene, mut s, mut win, row.child("accessories").child("find"))
+        assert scene.focused() == field && scene.focus_visible()
+        send(mut scene, mut s, mut win, .Commit { text: "cal" })
+        let .Some(node) = scene.a11y.node(clear) else { assert false; return }
+        assert node.role is .Button && scene.a11y.speak(clear).starts_with("Clear Search, ")
+        send(mut scene, mut s, mut win, .Key { key: .Tab })
+        assert scene.focused() == clear
+        let .Some(hit) = scene.rect_of(clear) else { assert false; return }
+        let .Some(pill) = scene.rect_of(field) else { assert false; return }
+        assert pill.h == 28.0 && hit.w >= 24.0 && hit.h == hit.w
+        assert hit.x + hit.w * 0.5 == pill.right() - pill.h * 0.5
+        assert hit.y + hit.h * 0.5 == pill.y + pill.h * 0.5
+        let slot = row.child("accessories").child("clear")
+        assert scene.rect_of(slot.child("icon")) == .Some(hit)
+        assert scene.rect_of(slot.child("inset").child("disk")) == .Some(hit.inset(3.0))
+        send(mut scene, mut s, mut win, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+        assert scene.focused() == field
+        for contrast in [false, true] {
+            s.host.high_contrast = contrast
+            s.host.focus_rgb = if contrast { .Some(0x99999e) } else { .Some(0xb24ad3) }
+            scene.invalidate()
+            let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+            let .Some(ix) = scene.slab.shown.find(field) else { assert false; return }
+            let style = scene.slab.shown.style[ix]
+            assert scene.rect_of(clear) == .Some(hit) && style.pad == padding
+            assert hit.x - (pill.right() - style.pad.right) >= 3.0
+            let .Some(cx) = scene.slab.shown.find(clear) else { assert false; return }
+            let circle = scene.slab.shown.style[cx]
+            assert circle.corners == .Circle && circle.pressed_bg == style.pressed_border
+            assert hit.right() - circle.border_w <= pill.right() - style.border_w - 1.5
+            assert scene.focused() == field && scene.slab.shown.focus_anchor == ui.NO_NODE
+            assert scene.rect_of(field) == scene.rect_of(row) && style.corners == .Capsule
+            assert style.pressed_border == .Some(ui.Color.from_rgb(glass.focus(s.host), 1.0))
+        }
+        send(mut scene, mut s, mut win, .Key { key: .Tab })
+        send(mut scene, mut s, mut win, .Key { key: .Space })
+        assert s.query.value.is_empty() && scene.focused() == field && scene.rect_of(clear).is_none()
+        send(mut scene, mut s, mut win, .Commit { text: "cal" })
+        send(mut scene, mut s, mut win, .Key { key: .Tab })
+        send(mut scene, mut s, mut win, .Key { key: .Enter })
+        assert s.query.value.is_empty() && scene.focused() == field
+        send(mut scene, mut s, mut win, .Commit { text: "cal" })
+        click(mut scene, mut s, mut win, clear)
+        assert s.query.value.is_empty() && scene.focused() == field && scene.a11y.node(clear).is_none()
+    }
 }
 
 test "appearance buttons, swatches and tint respond to pointer and keyboard" {
@@ -81,11 +212,42 @@ test "search, Menu Bar actions, browser history and scroll isolation" {
     assert s.hide.selected == 1 && !s.hide.open && scene.focused() == trigger
     click(mut scene, mut s, mut win, page.child("controls").child("item-1").child("check").child("action"))
     assert !s.extras[1]
-    let history = ui.key("root").child("content").child("toolbar").child("history")
+    let history = root_id().child("content").child("toolbar").child("history")
     click(mut scene, mut s, mut win, history.child("back").child("action"))
     assert s.page == APPEARANCE && scene.scroll_of(body_id(APPEARANCE)) == before
     click(mut scene, mut s, mut win, history.child("forward").child("action"))
     assert s.page == MENU && s.background && s.hide.selected == 1
+}
+
+test "window material matches the sidebar as system restrictions and local choices change" {
+    let s = initial()
+    for width in [214.0f32, 232.0] {
+        s.sidebar_width = width
+        for flags in 0..32u64 {
+            s.wallpaper = (flags & 1) != 0
+            s.host = glass.Prefs {
+                dark: (flags & 2) != 0, reduced_motion: (flags & 4) != 0
+                opaque: (flags & 8) != 0, high_contrast: (flags & 16) != 0
+            }
+            let material = s.wallpaper && !s.host.opaque && !s.host.high_contrast
+            let expected = ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size.new(740.0, 624.0)
+                    min: .Some(ui.app.Size.new(560.0, 360.0))
+                    toolbar: .Unified { sidebar_w: if material { width } else { 0.0 } }
+                }
+                capacity: 1024
+                theme: if s.host.dark { .Dark } else { .Light }
+                motion: if s.host.reduced_motion { .Reduced } else { .Full }
+            }
+            assert spec(s) == expected
+            let scene = ui.Scene.open<Msg>(1024, 560.0, 360.0)
+            let win = ui.Window.headless(expected.theme)
+            let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+            let backing = root_id().child("material").child("backing")
+            assert scene.slab.shown.find(backing).is_some() == material
+        }
+    }
 }
 
 test "compact resize preserves local choices and host accessibility restrictions" {
@@ -196,7 +358,10 @@ test "sidebar focus keeps selection without a ring and both edges remain clickab
             let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
             let _ = s.traversal.finish(mut scene)
             send(mut scene, mut s, mut win, .Key { key: .Tab })
-            assert scene.focused() == field_id() && scene.slab.shown.focus_anchor != ui.NO_NODE
+            assert scene.focused() == field_id() && scene.focus_visible()
+            let .Some(editor) = scene.slab.shown.find(field_id()) else { assert false; return }
+            assert scene.slab.shown.style[editor].pressed_border == .Some(color(glass.focus(palette(s))))
+            assert scene.slab.shown.focus_anchor == ui.NO_NODE
             send(mut scene, mut s, mut win, .Key { key: .Tab })
             check_sidebar_focus(scene, s, 0)
             assert s.page == APPEARANCE
@@ -253,12 +418,12 @@ test "compact live bindings traverse the grouped sidebar and lower form with no 
     send(mut scene, mut s, mut win, .Key { key: .Char { ch: ']' }, mods: ui.Mods { cmd: true } })
     assert s.page == APPEARANCE
     let page = body_id(APPEARANCE)
-    let last = page.child("windows").child("wallpaper").child("action")
+    let last = page.child("scrolling").child("bars").child("select").child("trigger").child("action")
     send(mut scene, mut s, mut win, .Focus { id: field_id() })
     send(mut scene, mut s, mut win, .Key { key: .Tab, mods: ui.Mods { shift: true } })
     assert scene.focused() == last && scene.scroll_of(page) > 0.0
     send(mut scene, mut s, mut win, .Key { key: .Space })
-    assert !s.wallpaper
+    assert s.scroll.open
 }
 
 test "one Runner batch preserves Tab Tab Space order" {
@@ -304,14 +469,14 @@ test "a compact reverse wrap never activates Search and accepts Space after reve
         assert s.query.value.is_empty()
         let lease = r.take_slot(0)
         if move lease is .Some(slot) {
-            let target = body_id(APPEARANCE).child("windows").child("wallpaper").child("action")
+            let target = body_id(APPEARANCE).child("scrolling").child("bars").child("select").child("trigger").child("action")
             assert slot.session.scene.focused() == target && slot.session.scene.control(target).is_some()
             r.restore_slot(0, move slot)
         } else { assert false }
-        let before = s.wallpaper
+        let before = s.scroll.open
         assert ui.WindowHost.post_event(handle, key, 0, ui.engine.HOST_KEY_SPACE.to_i64(), 0) == 1
         turn(mut r, mut s)
-        assert s.wallpaper != before
+        assert s.scroll.open != before
     }
 }
 
@@ -366,7 +531,55 @@ priv fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.Wi
     assert r.next(mut s, |_state, mut sh| {
         sh.window(ui.app.MAIN, "Traversal", 560.0, 360.0)
     }, |_id, state, mut v| draw(state, mut v), apply)
-    s.traversal.after_turn(mut r, ui.app.MAIN)
+    after_turn(mut r, mut s)
+}
+
+test "Runner wheel reveals the bar, delivers its timer and routes a thumb drag" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let s = initial()
+        s.motion = true
+        turn(mut r, mut s)
+        let handle = r.window_handle(ui.app.MAIN)
+        let list = body_id(APPEARANCE)
+        let p = palette(s)
+        assert !s.bars.is_visible(p, list)
+        let .Some(top) = s.bars.thumb_rect(list) else { assert false; return }
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_MOVE.to_u64(), 0, 340 * 16, 170 * 16) == 1
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_SCROLL.to_u64(), 0, 0, -80 * 16) == 1
+        turn(mut r, mut s)
+        assert s.bars.is_visible(p, list)
+        let .Some(moved) = s.bars.thumb_rect(list) else { assert false; return }
+        assert moved.y > top.y
+        // Advance only this offscreen session. Let the Runner deliver the
+        // actual queued timer through the app reducer on its next turn.
+        if move r.take_slot(0) is .Some(slot) {
+            let .Some(due) = slot.session.scene.next_deadline_ns() else { assert false; return }
+            slot.session.sync_clock(due + 1)
+            r.restore_slot(0, move slot)
+        } else { assert false }
+        turn(mut r, mut s)
+        assert !s.bars.is_visible(p, list)
+        if move r.take_slot(0) is .Some(slot) {
+            assert slot.session.scene.next_deadline_ns().is_none()
+            r.restore_slot(0, move slot)
+        } else { assert false }
+        let x = ((moved.x + 3.0) * 16.0).to_i64()
+        let y = ((moved.y + 10.0) * 16.0).to_i64()
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_MOVE.to_u64(), 0, x, y) == 1
+        turn(mut r, mut s)
+        turn(mut r, mut s)
+        assert s.bars.is_visible(p, list)
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_DOWN.to_u64(), 0, x, y) == 1
+        turn(mut r, mut s)
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_MOVE.to_u64(), 0, x, y + 60 * 16) == 1
+        turn(mut r, mut s)
+        assert ui.WindowHost.post_event(handle, ui.engine.EV_UP.to_u64(), 0, x, y + 60 * 16) == 1
+        turn(mut r, mut s)
+        let .Some(dragged) = s.bars.thumb_rect(list) else { assert false; return }
+        assert (dragged.y - moved.y - 60.0).abs() < 0.1
+    }
 }
 
 test "headless Runner accepts targeted Tab and Down through the last sidebar destination" {

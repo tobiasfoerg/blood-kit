@@ -7,6 +7,21 @@ successful upgrade of a signed product.
 
 ## Application contract
 
+Use one worker in the app and one separate helper executable. To try the
+[offline client](../../tests/updater_consumer/main.blood) from the Kit root:
+
+```sh
+blood pkg fetch
+state="$(mktemp -d)"
+blood run consumer.main -- "$(cd "$state" && pwd -P)"
+```
+
+Exit 0 means the worker refused an unsigned app and skipped a scheduled
+check without opt-in. The fixture continues after refusal to test these
+independently. A real app must stop on startup failure.
+
+### Dependencies
+
 Replace `REV` with a reviewed full commit. Add this dependency to the app
 and to the separate helper executable:
 
@@ -19,13 +34,14 @@ Dep {
 }
 ```
 
-In the root `workspace.blood`, grant the client access to the three macOS
-packages and the TLS dependencies:
+Use these grants in the root `workspace.blood`. For a shared workspace,
+include both `"app"` and `"helper"` in `members`. For separate workspaces,
+use the grants in each and name only its own member.
 
 ```blood
 Workspace {
     toolchain: "0.0.24"
-    members: ["app", "helper"]
+    members: ["app"]
     grants: [
         Grant { via: ["updater", "macidentity"], allow_ffi: true }
         Grant { via: ["updater", "macarchive"], allow_ffi: true }
@@ -47,6 +63,8 @@ Dep {
     caps: [.Clock, .Fs, .Net, .Random]
 }
 ```
+
+### App and worker
 
 Run `blood pkg lock` at the workspace root. Read environment values
 and build `App` before the fork. Provide `updater.Mac` alongside `std.sys.Host`
@@ -70,6 +88,13 @@ under `Contents/MacOS` and `service_lock` to an existing private lock file
 when coordinating a separate service. Default expansion is 1 GiB and health
 timeout is 60 seconds. Require a writable installation; no privilege escalation.
 
+### Update flow
+
+`configure`, `poll`, `fetch` and `install` acquire the store lock. Use these
+entry points together. The lower-level scheduling writers require the caller
+to hold the lock. Calling `begin_check` before `poll` would record the attempt
+twice or make a scheduled check return `NotDue`.
+
 1. On every launch call `startup(app, lifecycle)` once the UI, data migrations
    and bundled components are ready. Keep the service fenced until it
    returns. A health launch uses `--blood-update-health` and inherited fd 3;
@@ -81,9 +106,12 @@ timeout is 60 seconds. Require a writable installation; no privilege escalation.
 2. Call `configure(trust, .Launch, now)` once. `now` is Unix seconds.
    `settings(trust)` reports durable preferences. Use `.Automatic(bool)`
    and `.ChannelChoice(channel, confirmed)` for explicit changes. Default
-   is Stable and automatic checks off. Send `.Scheduled` timer events after
-   10 seconds, hourly on Stable and every 10 minutes on Dev. Send `.Focus`
-   for Dev activation (60-second throttle). `.Manual` works after opt-out.
+   is Stable and automatic checks off. Launch, opt-in and channel changes
+   restart the `STARTUP_DELAY` (10 seconds). Send `.Scheduled` on the timer
+   (`STABLE_INTERVAL`: one hour, `DEV_INTERVAL`: ten minutes), `.Focus` on
+   Dev activation (`FOCUS_GAP`: 60 seconds). `.Manual` works after opt-out.
+   A due `poll` records the attempt before verification or network access.
+   Manual attempts also reset the interval.
 3. `poll(app, trigger, .Check, now, timeout_ms)` returns `NotDue`, `Current`,
    `Suppressed` or `Available(offer)`. Display signed `version()`, `build()`,
    `channel()` and `size()`. Use `configure` with `.SkipBuild(offer)` or

@@ -18,10 +18,11 @@ pub fn description<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, text: str) {
 }
 
 pub fn destination<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, selected: bool, enabled: bool, move msg: Msg) {
+    let m = sidebar_metrics(p)
     let fg = color(if selected { selection_foreground(p) } else { ink(p) })
     let bg = ui.Color.from_rgb(selection(p), if selected { 1.0 } else { 0.0 })
     let st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(m.label, ui.FACE_MEDIUM)
         pad: ui.Insets.xy(10.0, 5.0)
         radius: 7.0
         bg: .Some(bg)
@@ -30,10 +31,9 @@ pub fn destination<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, sel
         border: .Some(fg)
         border_w: if selected && (p.differentiate || p.high_contrast) { 1.0 } else { 0.0 }
         opacity: if enabled { 1.0 } else { 0.5 }
-        focus_for: v.scope_id().child(key)
     })
     let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
-    v.button_box(key, label, .Fill, .Fixed { pt: 30.0 }, st, move msg)
+    v.button_box(key, label, .Fill, .Fixed { pt: m.row - 2.0 }, st, move msg)
     v.describe(if enabled { flags } else { flags | ui.DISABLED }, "")
 }
 

@@ -139,33 +139,26 @@ pub fn scroll_focused_page<Msg>(mut w: ui.Scene<Msg>, forward: bool) -> bool {
     false
 }
 
-/// Whether a node is a keyboard Tab stop, including controls currently
-/// clipped outside a scroll viewport.
-priv fn tab_candidate(decl: ui.engine.Decl, i: u64) -> bool {
-    let k = decl.kind[i]
-    if k is .Scroll { return false }
-    if k is .Button { return true }
-    if decl.msg[i] is .Some(_) { return true }
-    for m in decl.marks {
-        if m.node.to_u64() == i && (m.draggable || m.input_handler) { return true }
-    }
-    false
-}
-
+/// Include controls currently clipped outside a scroll viewport. Decorative
+/// drag targets, including scrollbars, never join the traversal order.
 priv fn logical_tabs(decl: ui.engine.Decl, authority: ui.authority.ControlRegistry) -> Vec<ui.Id> {
     let out = Vec.new<ui.Id>()
     let n = decl.len()
     let disabled_until: u64 = 0
     let mark_ix: u64 = 0
     for i in 0..n {
+        let candidate = decl.kind[i] is .Button || decl.msg[i].is_some()
+        let decorative = false
         while mark_ix < decl.marks.len() && decl.marks[mark_ix].node.to_u64() == i {
             let m = decl.marks[mark_ix]
+            if m.draggable || m.input_handler { candidate = true }
+            if m.decorative { decorative = true }
             if i >= disabled_until && (m.flags & ui.DISABLED) != 0 {
                 disabled_until = decl.end[i].to_u64()
             }
             mark_ix += 1
         }
-        if i < disabled_until || !tab_candidate(decl, i) { continue }
+        if i < disabled_until || decorative || !candidate || decl.kind[i] is .Scroll { continue }
         let id = decl.id[i]
         let ok = match authority.right(id.bits) {
             .Some(r) => r.enabled

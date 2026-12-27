@@ -23,7 +23,7 @@ priv fn rainbow(mut v: ui.View<Msg>, width: f32) {
     }
 }
 
-priv fn miniature(mut v: ui.View<Msg>, mode: Mode) {
+priv fn miniature(mut v: ui.View<Msg>, mode: Mode, selection: u32) {
     v.stack("picture", ui.Box { style: v.style(ui.Style { clip_children: true, radius: 5.0 }), ..ui.Box.fill() }) { mut b =>
         b.canvas_static("desktop", ui.Size { w: 68.0, h: 44.0 }) { mut c =>
             for i in 0..2u64 {
@@ -44,7 +44,7 @@ priv fn miniature(mut v: ui.View<Msg>, mode: Mode) {
         let floating = b.style(ui.Style { radius: 3.0, bg: .Some(color(if mode == .Dark { 0x141638 } else { 0xe7f0f8 })), shadow_blur: 3.0, shadow_alpha: 0.28 })
         b.col("sample", ui.Box { pad: ui.Insets { left: 3.0, top: 6.0 } }) { mut layer =>
             layer.col("palette", ui.Box { style: floating, pad: ui.Insets.all(2.0), ..ui.Box.fixed(37.0, 14.0) }) { mut panel =>
-                let st = panel.style(ui.Style { bg: .Some(color(0x087aff)), radius: 1.0 })
+                let st = panel.style(ui.Style { bg: .Some(color(selection)), radius: 1.0 })
                 panel.rect("selection", ui.Box { h: .Fixed { pt: 5.0 }, style: st })
             }
         }
@@ -109,6 +109,7 @@ priv fn chip(mut v: ui.View<Msg>, p: glass.Prefs, key: str, width: f32, icons: [
     let amount = if glass.solid(p) { 1.0 } else { 0.2 + (p.tint_percent ?? 0u8).to_f32() * 0.008 }
     let style = v.style(ui.Style {
         corners: .Capsule, bg: .Some(color(glass.surface(p)).with_alpha(amount))
+        glass: if glass.solid(p) { .Flat } else { .Pill }
         border: .Some(color(0xffffff).with_alpha(0.58)), border_w: 0.75
         shadow_alpha: 0.15, shadow_blur: 3.0
     })

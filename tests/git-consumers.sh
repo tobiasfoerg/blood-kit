@@ -20,6 +20,25 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/kit-consumers.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 echo "Testing $url at $rev"
 
+# Keep example code and package API at the same revision even on a dirty tree.
+git archive "$rev" apps/glass-starter tests/updater_consumer apps/update-helper >"$tmp/examples.tar"
+tar -xf "$tmp/examples.tar" -C "$tmp"
+
+# Compile the manifest blocks readers copy. Stop if a guide loses its block.
+manifest() {
+  awk -v kind="$2" -v url="$url" -v rev="$rev" '
+    $1 == kind && $2 == "{" { active = 1 }
+    active && $0 == "```" { found = 1; exit }
+    active {
+      sub(/"REV"/, "\"" rev "\"")
+      if (match($0, /https:\/\/github\.com\/tobiasfoerg\/blood-kit\.git/))
+        $0 = substr($0, 1, RSTART-1) url substr($0, RSTART+RLENGTH)
+      print
+    }
+    END { if (!found) exit 1 }
+  ' "$root/pkg/$1/README.md"
+}
+
 # Keep separate roots: the helper must never supply missing authority or
 # native symbols to the client, and Glass must work without the updater.
 for app in glass-starter updater_consumer update-helper; do
@@ -31,46 +50,12 @@ for app in glass-starter updater_consumer update-helper; do
   mkdir -p "$tmp/$app/app"
   (
     cd "$tmp/$app"
-    cp "$root/$src/"*.blood app/
+    cp "$tmp/$src/"*.blood app/
     if [ "$app" = glass-starter ]; then
-      cat >workspace.blood <<'EOF'
-Workspace { toolchain: "0.0.24", members: ["app"] }
-EOF
-      cat >app/package.blood <<EOF
-Package {
-    name: "glass-starter"
-    entry: "$entry"
-    deps: [
-        Dep {
-            name: "glass"
-            source: .Git { url: "$url", rev: "$rev", path: "pkg/glass" }
-            allow_ffi: true
-            allow_callbacks: [
-                "glass_guard_appearance_imp", "glass_guard_color_imp", "glass_guard_flags_imp",
-                "glass_guard_drawing_imp", "glass_drawing_block_imp",
-                "glass_guard_remove_imp", "glass_guard_watch_start_imp",
-                "glass_watcher_observe_imp", "glass_watcher_signal_imp"
-            ]
-        }
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-    ]
-}
-EOF
+      manifest glass Workspace >workspace.blood
+      manifest glass Package >app/package.blood
     else
-      cat >workspace.blood <<'EOF'
-Workspace {
-    toolchain: "0.0.24"
-    members: ["app"]
-    grants: [
-        Grant { via: ["updater", "macidentity"], allow_ffi: true }
-        Grant { via: ["updater", "macarchive"], allow_ffi: true }
-        Grant { via: ["updater", "macprocess"], allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
-        Grant { via: ["updater", "tls"], caps: [.Fs] }
-        Grant { via: ["updater", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-EOF
+      manifest updater Workspace >workspace.blood
       # Retain the example's direct permissions; change only the source.
       awk -v url="$url" -v rev="$rev" '
         /Dep { name: "update(helper|r)"/ {
@@ -79,7 +64,7 @@ EOF
           sub(/allow_ffi:/, "source: .Git { url: \"" url "\", rev: \"" rev "\", path: \"pkg/" name "\" }, allow_ffi:")
         }
         { print }
-      ' "$root/$src/package.blood" >app/package.blood
+      ' "$tmp/$src/package.blood" >app/package.blood
     fi
     blood pkg lock
     blood pkg fetch --offline

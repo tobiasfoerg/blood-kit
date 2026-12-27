@@ -213,25 +213,17 @@ pub fn choose_channel(t: Trust, channel: Channel, confirmed: bool, now: u64) -> 
 }
 
 priv fn is_due(s: Settings, trigger: Trigger, now: u64) -> bool {
-    match trigger {
-        .Manual => true
-        .Scheduled => {
-            if !s.automatic || s.started == 0 { return false }
-            if s.last_check == 0 {
-                if now < s.started { return true }
-                return now - s.started >= STARTUP_DELAY
-            }
-            if now < s.last_check { return true }
-            let interval = if s.channel == .Dev { DEV_INTERVAL } else { STABLE_INTERVAL }
-            now - s.last_check >= interval
-        }
+    let interval = match trigger {
+        .Manual => return true
+        .Scheduled => if s.channel == .Dev { DEV_INTERVAL } else { STABLE_INTERVAL }
         .Focus => {
-            if !s.automatic || s.channel != .Dev || s.started == 0 { return false }
-            if s.last_check == 0 { return now < s.started || now - s.started >= STARTUP_DELAY }
-            if now < s.last_check { return true }
-            now - s.last_check >= FOCUS_GAP
+            if s.channel != .Dev { return false }
+            FOCUS_GAP
         }
     }
+    if !s.automatic || s.started == 0 { return false }
+    let (since, delay) = if s.last_check == 0 { (s.started, STARTUP_DELAY) } else { (s.last_check, interval) }
+    now < since || now - since >= delay
 }
 
 /// Whether the trigger should check now under the persisted opt-in/timers.

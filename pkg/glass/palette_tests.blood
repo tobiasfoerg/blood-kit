@@ -8,7 +8,8 @@ test "host colors remain independent" (seed: u64) {
     assert selection(p) == 0x567890
     let strong = Prefs { high_contrast: true, ..p }
     assert secondary(strong) == ink(p)
-    assert focus(strong) == ink(p)
+    assert focus(strong) == 0x345678
+    assert focus(Prefs { focus_rgb: .None, ..strong }) == ink(p)
 }
 
 test "native graphite selection, text highlight and focus are separate" {

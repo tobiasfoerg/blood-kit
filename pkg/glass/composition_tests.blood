@@ -20,7 +20,7 @@ priv fn ids() -> Ids {
     let search = ui.key("root").child("cities").child("search-row")
     Ids {
         field: search.child("cities-search")
-        clear: search.child("clear")
+        clear: glass.search_clear_id(search)
         other: ui.key("root").child("other")
     }
 }
