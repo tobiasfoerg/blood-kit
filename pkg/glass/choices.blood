@@ -152,7 +152,7 @@ pub fn picker<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, options:
         let value_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(color(if available { ink(p) } else { secondary(p) })) })
         v.text("value", value, value_style)
         v.decorative()
-        let circle = v.style(ui.Style { corners: .Capsule, bg: .Some(color(if p.dark { 0x48484a } else { 0xe4e4e4 })) })
+        let circle = v.style(bezel(p, .Normal, available))
         v.stack("circle", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: circle }) { mut v =>
             v.system_symbol("icon", "chevron.up.chevron.down", 20.0, 10.0, 1, .Color { color: color(ink(p)) })
         }

@@ -7,6 +7,46 @@ priv struct SearchFixture {
 
 priv enum SearchEvent { Edit(ui.FieldChange), Clear, Page }
 
+test "plain search has one capsule focus target and a named icon-only clear action" {
+    let s = SearchFixture {}
+    let scene = ui.Scene.open<SearchEvent>(128, 178.0, 240.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let capsule = ui.key("cities").child("search-row")
+    let field = capsule.child("cities-search")
+    let clear = search_clear_id(capsule)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, search_draw)
+    assert scene.rect_of(clear).is_none()
+    scene.input_with(mut s, .Focus { id: field }, search_draw, search_update)
+    scene.input_with(mut s, .Commit { text: "cal" }, search_draw, search_update)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, search_draw)
+    let shown = scene.slab.shown
+    let .Some(ix) = shown.find(field) else { assert false; return }
+    assert shown.focus_anchor == ui.NO_NODE
+    assert shown.style[ix].corners == .Capsule && shown.style[ix].pressed_border == .Some(ui.Color.from_rgb(focus(Prefs {}), 1.0))
+    let accessories = capsule.child("accessories")
+    let .Some(mag) = scene.rect_of(accessories.child("find")) else { assert false; return }
+    let .Some(edit) = scene.rect_of(field) else { assert false; return }
+    let .Some(hit) = scene.rect_of(clear) else { assert false; return }
+    let .Some(icon) = scene.rect_of(accessories.child("clear").child("icon")) else { assert false; return }
+    assert scene.rect_of(capsule) == .Some(edit)
+    assert mag.right() < edit.x + shown.style[ix].pad.left && edit.right() - shown.style[ix].pad.right < hit.x
+    assert hit.w >= 24.0 && hit.h >= 24.0 && icon == hit && hit.right() <= scene.vp().w
+    assert edit.h == 32.0 && hit.x + hit.w * 0.5 == edit.right() - edit.h * 0.5
+    assert hit.y + hit.h * 0.5 == edit.y + edit.h * 0.5
+    let .Some(disk) = scene.rect_of(accessories.child("clear").child("inset").child("disk")) else { assert false; return }
+    assert disk == hit.inset(3.0)
+    let .Some(node) = scene.a11y.node(clear) else { assert false; return }
+    assert node.role is .Button && scene.a11y.speak(clear).starts_with("Clear Search, ")
+    scene.input_with(mut s, .Key { key: .Tab }, search_draw, search_update)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, search_draw)
+    assert scene.focused() == clear && scene.rect_of(clear) == .Some(hit)
+    assert scene.slab.shown.focus_anchor == ui.NO_NODE
+    scene.input_with(mut s, .Key { key: .Space }, search_draw, search_update)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, search_draw)
+    assert scene.focused() == field && s.field.value.is_empty() && scene.rect_of(clear).is_none()
+}
+
 priv fn search_draw(s: SearchFixture, mut v: ui.View<SearchEvent>) {
     let items = [Item { index: 0, label: "東京", enabled: true }]
     navigation(mut v, "cities", Prefs {}, "Cities", items, 0, s.field, s.composition,
@@ -60,7 +100,7 @@ test "navigation clears stale preedit after pointer blur and Clear" {
     let window = ui.Window.headless(.Light)
     let search = ui.key("root").child("cities").child("search-row")
     let field = search.child("cities-search")
-    let clear = search.child("clear")
+    let clear = search_clear_id(search)
     let other = ui.key("root").child("other")
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
     scene.input_with(mut s, .Focus { id: field }, blur_draw, blur_update)
@@ -109,7 +149,7 @@ test "navigation protects IME from stale Clear activation and pointer release" (
     let window = ui.Window.headless(.Light)
     let search = ui.key("cities").child("search-row")
     let field = search.child("cities-search")
-    let clear = search.child("clear")
+    let clear = search_clear_id(search)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
     scene.input_with(mut s, .Focus { id: field }, search_draw, search_update)
     scene.input_with(mut s, .Commit { text: "東京", composed: false }, search_draw, search_update)

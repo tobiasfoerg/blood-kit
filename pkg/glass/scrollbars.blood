@@ -1,0 +1,447 @@
+/// Opt-in Glass vertical scrollbars. Geometry is read from the committed
+/// frame; drawing is a non-modal overlay with its own pointer handling.
+namespace glass
+
+/// How long a transient scrollbar stays visible after the last scroll or drag.
+pub const SCROLLBAR_HOLD_NS: u64 = 900_000_000u64
+
+priv const SB_HIT_W: f32 = 12.0
+priv const SB_THUMB_W: f32 = 7.0
+priv const SB_TRACK_PAD: f32 = 2.0
+priv const SB_TRACK_RIGHT: f32 = 1.0
+priv const SB_THUMB_MIN: f32 = 28.0
+priv const SB_MAX_TIMER_NS: u64 = 8_640_000_000_000_000_000u64
+
+/// What a scrollbar overlay sends back to its owner. Forward it to
+/// `Scrollbars.event` in the app update and pass `Msg.Scroll(event)` back
+/// into the overlay draw callback.
+@derive(Copy, Eq)
+pub enum ScrollbarEvent {
+    /// Drag or track press targeting the vertical offset of `scroll`.
+    Drag { scroll: ui.Id, offset: f32, grab: f32 }
+    /// Pointer released or cancelled; `scroll` remains visible for its hold.
+    Release { scroll: ui.Id }
+    /// Host asked to arm the one-shot inactivity timer for `delay_ns`.
+    Arm { delay_ns: u64 }
+    /// The armed inactivity timer fired.
+    Timer
+}
+
+@derive(Copy)
+priv struct SbPending {
+    id: ui.Id = ui.Id.none()
+    offset: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct SbBar {
+    id: ui.Id = ui.Id.none()
+    track: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    thumb: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    most: f32 = 0.0
+    offset: f32 = 0.0
+    until_ns: u64 = 0u64
+    visible: bool = false
+}
+
+/// Per-window scrollbar state. Put one value beside your `Traversal` and
+/// preference snapshot; nothing here is process-global or an extra view.
+pub struct Scrollbars {
+    priv bars: Vec<SbBar> = []
+    priv scratch: Vec<SbBar> = []
+    priv dragging: ui.Id = ui.Id.none()
+    priv hovered: ui.Id = ui.Id.none()
+    priv drag_grab: f32 = 0.0
+    priv pending: Option<SbPending> = .None
+    priv release_pending: ui.Id = ui.Id.none()
+    priv timer_armed: bool = false
+    priv focus: ui.Id = ui.Id.none()
+    priv composing: bool = false
+}
+
+pub fn Scrollbars.new() -> Scrollbars { Scrollbars {} }
+
+priv fn sb_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn sb_find(bars: [SbBar], id: ui.Id) -> Option<SbBar> {
+    for i in 0..bars.len() {
+        if bars[i].id == id { return .Some(bars[i]) }
+    }
+    .None
+}
+
+priv fn sb_same_geometry(a: SbBar, b: SbBar) -> bool {
+    a.track == b.track && a.thumb == b.thumb
+        && a.most == b.most && a.offset == b.offset
+}
+
+/// Number of scroll viewports with vertical overflow known from the latest sync.
+pub fn Scrollbars.len(s: Scrollbars) -> u64 { s.bars.len() }
+
+priv fn sb_bar(s: Scrollbars, scroll: ui.Id) -> Option<SbBar> {
+    if scroll.is_none() { return .None }
+    sb_find(s.bars, scroll)
+}
+
+/// Hit and thumb geometry of `scroll`'s overlay bar, or `.None` without overflow.
+pub fn Scrollbars.track_rect(s: Scrollbars, scroll: ui.Id) -> Option<ui.Rect> {
+    match sb_bar(s, scroll) {
+        .Some(b) => .Some(b.track)
+        .None => .None
+    }
+}
+
+/// Visible thumb geometry of `scroll`'s overlay bar, or `.None` without overflow.
+pub fn Scrollbars.thumb_rect(s: Scrollbars, scroll: ui.Id) -> Option<ui.Rect> {
+    match sb_bar(s, scroll) {
+        .Some(b) => .Some(b.thumb)
+        .None => .None
+    }
+}
+
+/// Whether `scroll` currently has an overlay bar that should draw.
+pub fn Scrollbars.is_visible(s: Scrollbars, p: Prefs, scroll: ui.Id) -> bool {
+    if scroll.is_none() { return false }
+    match sb_bar(s, scroll) {
+        .Some(b) => b.visible || p.always_show_scrollbars
+        .None => false
+    }
+}
+
+/// Record a scrollbar event in the app update. Drag/Release arm the one-shot
+/// hold timer through `cmds`; Arm queues the host-requested timer; Timer marks
+/// it fired so the next `sync`/`after_turn` can hide or re-arm.
+pub fn Scrollbars.event<Msg>(
+    mut s: Scrollbars,
+    event: ScrollbarEvent,
+    mut cmds: ui.Cmds<Msg>,
+    wrap: |ScrollbarEvent| -> Msg,
+) {
+    // Blood focuses drag targets on pointer down. Restore the last committed
+    // control without scrolling it back into view. Avoid capturing IME at all.
+    if event is .Drag { .. } && s.dragging.is_none() && !s.focus.is_none() {
+        cmds.focus(s.focus)
+    }
+    if event is .Arm { .. } && s.timer_armed { return }
+    s.apply(event)
+    match event {
+        .Drag { .. } | .Release { .. } => {
+            if !s.timer_armed {
+                s.timer_armed = true
+                cmds.after(std.time.Duration { ns: SCROLLBAR_HOLD_NS.to_i64() }, wrap(ScrollbarEvent.Timer))
+            }
+        }
+        .Arm { delay_ns } => {
+            let wait = std.num.max<u64>(1u64, std.num.min<u64>(delay_ns, SB_MAX_TIMER_NS))
+            cmds.after(std.time.Duration { ns: wait.to_i64() }, wrap(ScrollbarEvent.Timer))
+        }
+        .Timer => {}
+    }
+}
+
+/// Apply the non-timer part of an event without scheduling commands. `event`
+/// calls this; use `apply` directly in Scene-only tests that never arm timers.
+pub fn Scrollbars.apply(mut s: Scrollbars, event: ScrollbarEvent) {
+    match event {
+        .Drag { scroll, offset, grab } => {
+            s.pending = .Some(SbPending { id: scroll, offset })
+            s.dragging = scroll
+            s.hovered = scroll
+            s.drag_grab = grab
+        }
+        .Release { scroll } => {
+            if s.dragging == scroll { s.dragging = ui.Id.none() }
+            s.release_pending = scroll
+        }
+        .Arm { delay_ns: _ } => { s.timer_armed = true }
+        .Timer => { s.timer_armed = false }
+    }
+}
+
+/// Earliest delay until a transient bar should hide, or `.None` when no timer
+/// is needed (persistent bars, idle hidden bars, hover/drag only).
+pub fn Scrollbars.next_timeout_ns(s: Scrollbars, p: Prefs, now_ns: u64) -> Option<u64> {
+    if p.always_show_scrollbars { return .None }
+    let best: Option<u64> = .None
+    for i in 0..s.bars.len() {
+        let b = s.bars[i]
+        if !b.visible || s.hovered == b.id || s.dragging == b.id { continue }
+        let deadline = b.until_ns
+        if deadline > now_ns {
+            let wait = deadline - now_ns
+            match best {
+                .Some(cur) => if wait < cur { best = .Some(wait) }
+                .None => best = .Some(wait)
+            }
+        }
+    }
+    best
+}
+
+/// Commit pending drag offsets to `scene.eph`, then refresh overflow, thumb
+/// geometry, hover and transient visibility from the committed frame. Returns
+/// true when the overlay needs another draw (geometry, visibility or hover
+/// changed). Scene-only callers must invalidate/step after a true result;
+/// Runner callers use `after_turn`.
+pub fn Scrollbars.sync<Msg>(mut s: Scrollbars, p: Prefs, mut scene: ui.Scene<Msg>) -> bool {
+    let now = scene.now_ns
+    let decl = scene.slab.v.decl
+    let laid = scene.slab.laid
+    let shown = scene.slab.shown
+    if s.pending is .Some(pend) {
+        s.pending = .None
+        match decl.find(pend.id) {
+            .Some(label) => {
+                let i = label.to_u64()
+                if i < decl.len() && decl.kind[i] is .Scroll {
+                    let most = scroll_most(decl, laid, i)
+                    let current = scene.eph.scroll_at(pend.id, now).x
+                    let target = sb_clamp(pend.offset, 0.0, most)
+                    if scene.eph.scroll_by(pend.id, target - current, most, now) {
+                        scene.scroll_moved = true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let old = std.mem.replace(mut s.bars, [])
+    let next = std.mem.replace(mut s.scratch, [])
+    next.clear()
+    let composing = scene.eph.preedit.is_some()
+    let dirty = composing != s.composing
+    s.composing = composing
+    if s.dragging.is_none() && s.release_pending.is_none() {
+        s.focus = scene.focused()
+    }
+    let deadline = std.u64.saturating_add(now, SCROLLBAR_HOLD_NS)
+    let prev_hover = s.hovered
+    let top_modal = scene.routing.displayed.top_modal
+    for i in 0..decl.len() {
+        if !(decl.kind[i] is .Scroll) { continue }
+        let id = decl.id[i]
+        if id.is_none() { continue }
+        let behind_modal = match top_modal {
+            .Some(m) => i < m.to_u64()
+            .None => false
+        }
+        if behind_modal { continue }
+        if i >= shown.presented.len() || i >= shown.clip.len() || i >= shown.style.len() { continue }
+        if shown.alpha[i] <= 0.001 { continue }
+        let r = shown.presented[i]
+        let bw = ui.nonneg_f32(shown.style[i].border_w)
+        let inner_w = ui.nonneg_f32(r.w - 2.0 * bw)
+        let inner_h = ui.nonneg_f32(r.h - 2.0 * bw)
+        let laid_view = ui.engine.scroll_viewport_h(decl, i, laid.target[i])
+        let content = ui.engine.content_h_laid(decl, i, laid.target)
+        let most = ui.nonneg_f32(content - laid_view)
+        if !(inner_w > 0.0) || !(inner_h > 0.0) || !(laid_view > 0.0) || !(most > 0.0) { continue }
+        let view_rect = ui.Rect.new(r.x + bw, r.y + bw, inner_w, inner_h)
+        let vis = ui.engine.clip_to(shown.clip[i], view_rect)
+        if !(vis.w >= SB_HIT_W) || !(vis.h > 8.0) { continue }
+        let track_h = ui.nonneg_f32(vis.h - 2.0 * SB_TRACK_PAD)
+        if !(track_h > 8.0) { continue }
+        let track_y = vis.y + SB_TRACK_PAD
+        let right = std.num.min<f32>(vis.x + vis.w, view_rect.x + view_rect.w)
+        let track_x = std.num.max<f32>(vis.x, right - SB_HIT_W - SB_TRACK_RIGHT)
+        if track_x + SB_HIT_W > vis.x + vis.w + 0.001 { continue }
+        let offset = scene.eph.scroll_at(id, now).x
+        let ratio = sb_clamp(laid_view / content, 0.0, 1.0)
+        let min_thumb = std.num.min<f32>(SB_THUMB_MIN, track_h)
+        let thumb_h = sb_clamp(track_h * ratio, min_thumb, track_h)
+        let travel = ui.nonneg_f32(track_h - thumb_h)
+        let at = sb_clamp(offset / most, 0.0, 1.0)
+        let thumb_y = track_y + travel * at
+        let track = ui.Rect.new(track_x, track_y, SB_HIT_W, track_h)
+        let thumb = ui.Rect.new(track_x + (SB_HIT_W - SB_THUMB_W) * 0.5, thumb_y, SB_THUMB_W, thumb_h)
+        let kept_ns: u64 = match sb_find(old, id) {
+            .Some(ob) => if ob.offset != offset { deadline } else { ob.until_ns }
+            .None => 0u64
+        }
+        let until_ns = if s.release_pending == id { deadline } else { kept_ns }
+        let bar = SbBar {
+            id, track, thumb, most, offset, until_ns, visible: false
+        }
+        match sb_find(old, id) {
+            .Some(ob) => if !sb_same_geometry(ob, bar) { dirty = true }
+            .None => { dirty = true }
+        }
+        next.push(bar)
+    }
+    s.release_pending = ui.Id.none()
+    if next.len() != old.len() { dirty = true }
+    if !s.dragging.is_none() && (sb_find(next, s.dragging).is_none() || !scene.is_dragging()) {
+        s.dragging = ui.Id.none()
+        dirty = true
+    }
+    let hovered = ui.Id.none()
+    let px = scene.eph.pointer_x
+    let py = scene.eph.pointer_y
+    if std.f32.is_finite(px) && std.f32.is_finite(py) && px >= 0.0 && py >= 0.0 {
+        for i in 0..next.len() {
+            let b = next[i]
+            if ui.Rect.contains(b.track, px, py) { hovered = b.id }
+        }
+    }
+    s.hovered = hovered
+    if hovered != prev_hover { dirty = true }
+    for i in 0..next.len() {
+        let id = next[i].id
+        let hovering = s.hovered == id
+        let dragging = s.dragging == id
+        // A stationary pointer can stay over the track for many seconds
+        // without a frame. Start the hold on departure as well.
+        if hovering || dragging || prev_hover == id { next[i].until_ns = deadline }
+        let visible = p.always_show_scrollbars || hovering || dragging || now < next[i].until_ns
+        let old_visible = match sb_find(old, id) {
+            .Some(ob) => ob.visible
+            .None => false
+        }
+        if visible != old_visible { dirty = true }
+        next[i].visible = visible
+    }
+    s.scratch = move old
+    s.bars = move next
+    dirty
+}
+
+/// Runner hook: lease the window slot, apply pending drag offsets and refresh
+/// geometry, then invalidate/wake when the overlay changed. Returns a delay in
+/// nanoseconds when a transient bar needs its one-shot hide timer armed: send
+/// `Msg.Scroll(glass.ScrollbarEvent.Arm { delay_ns })` through `Runner.send`
+/// and forward that event to `Scrollbars.event`, which queues `Cmds.after`.
+pub fn Scrollbars.after_turn<Win: std.Eq, Msg>(
+    mut s: Scrollbars,
+    p: Prefs,
+    mut runner: ui.app.Runner<Win, Msg>,
+    id: Win,
+) -> Option<u64> {
+    let .Some(index) = runner.find_slot(id) else { return .None }
+    let lease = runner.take_slot(index)
+    if move lease is .Some(slot) {
+        let dirty = s.sync(p, mut slot.session.scene)
+        let now = slot.session.scene.now_ns
+        let timeout = s.next_timeout_ns(p, now)
+        runner.restore_slot(index, move slot)
+        if dirty {
+            runner.invalidate(id)
+            runner.wake_now()
+        }
+        if !s.timer_armed {
+            if timeout is .Some(delay) { return .Some(delay) }
+        }
+    }
+    .None
+}
+
+/// Draw visible scrollbars as a non-modal overlay. Call this as the last child
+/// of a window-filling root stack so its cached window coordinates are exact
+/// and it sits above the app content. Wheel events reach the viewport. The
+/// drag handler restores prior focus and is omitted during active preedit.
+pub fn Scrollbars.overlay<Msg>(
+    s: Scrollbars,
+    p: Prefs,
+    mut v: ui.View<Msg>,
+    send: |ScrollbarEvent| -> Msg,
+) {
+    for bar in s.bars {
+        if bar.visible || p.always_show_scrollbars { break }
+    } else { return }
+    let root_style = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("__glass_scrollbars", ui.Box { w: .Fill, h: .Fill, style: root_style }, |mut root| {
+        for i in 0..s.bars.len() {
+            let b = s.bars[i]
+            if !b.visible && !p.always_show_scrollbars { continue }
+            let active = s.dragging == b.id
+            let hovered = s.hovered == b.id
+            let grab_now = s.drag_grab
+            let slot_box = ui.Box {
+                w: .Fill
+                h: .Fill
+                pad: ui.Insets {
+                    left: ui.nonneg_f32(b.track.x)
+                    top: ui.nonneg_f32(b.track.y)
+                    right: 0.0
+                    bottom: 0.0
+                }
+            }
+            root.stack_at("bar", b.id.bits, slot_box, |mut slot| {
+                let track_bg: Option<ui.Color> = if active || hovered {
+                    .Some(ui.Color.from_rgb(ink(p), if p.high_contrast { 0.16 } else { 0.07 }))
+                } else { .None }
+                let track_st = slot.style(ui.Style { radius: 4.0, bg: track_bg })
+                let track = slot.open_stack("track", ui.Box {
+                    w: .Fixed { pt: b.track.w }
+                    h: .Fixed { pt: b.track.h }
+                    style: track_st
+                })
+                let inner = slot.open_stack("thumb_slot", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets {
+                        left: ui.nonneg_f32(b.thumb.x - b.track.x)
+                        top: ui.nonneg_f32(b.thumb.y - b.track.y)
+                        right: 0.0
+                        bottom: 0.0
+                    }
+                })
+                let alpha: f32 = if p.high_contrast {
+                    if active { 0.92 } else if hovered { 0.80 } else { 0.68 }
+                } else if active { 0.66 }
+                else if hovered { 0.50 }
+                else if p.dark { 0.38 } else { 0.32 }
+                let thumb_bg = ui.Color.from_rgb(if p.dark { 0xffffff } else { 0x000000 }, alpha)
+                let thumb_st = slot.style(ui.Style {
+                    radius: 3.5
+                    bg: .Some(thumb_bg)
+                    border: if p.high_contrast { .Some(ui.Color.from_rgb(ink(p), 0.85)) } else { .None }
+                    border_w: if p.high_contrast { 1.0 } else { 0.0 }
+                })
+                slot.rect("thumb", ui.Box {
+                    w: .Fixed { pt: b.thumb.w }
+                    h: .Fixed { pt: b.thumb.h }
+                    style: thumb_st
+                })
+                slot.decorative()
+                slot.end(move inner)
+                slot.decorative()
+                slot.end(move track)
+                if s.composing { slot.decorative(); return }
+                slot.on_drag(|e| {
+                    if e.kind is .End || e.kind is .Cancel {
+                        return .Some(send(ScrollbarEvent.Release { scroll: b.id }))
+                    }
+                    let travel = ui.nonneg_f32(b.track.h - b.thumb.h)
+                    if e.kind is .Start {
+                        let in_thumb = e.y >= b.thumb.y && e.y <= b.thumb.y + b.thumb.h
+                        if in_thumb {
+                            return .Some(send(ScrollbarEvent.Drag {
+                                scroll: b.id
+                                offset: b.offset
+                                grab: e.y - b.thumb.y
+                            }))
+                        }
+                        let grab = b.thumb.h * 0.5
+                        let top = std.num.clamp(e.y - b.track.y - grab, 0.0, travel)
+                        let target = if travel > 0.0 { (top / travel) * b.most } else { 0.0 }
+                        return .Some(send(ScrollbarEvent.Drag { scroll: b.id, offset: target, grab }))
+                    }
+                    if e.kind is .Move {
+                        if !(travel > 0.0) { return .None }
+                        let top = std.num.clamp(e.y - b.track.y - grab_now, 0.0, travel)
+                        let target = (top / travel) * b.most
+                        return .Some(send(ScrollbarEvent.Drag { scroll: b.id, offset: target, grab: grab_now }))
+                    }
+                    .None
+                })
+                slot.decorative()
+            })
+            root.decorative()
+        }
+    })
+    v.decorative()
+}

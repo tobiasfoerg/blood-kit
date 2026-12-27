@@ -1,9 +1,11 @@
 /// Native Blood AppKit bridge for the public `glass.GlassMac` host. Every
 /// bridge operation is a main-thread snapshot; off-main-thread calls report
-/// unavailable. The bridge only reads AppKit state, registers observers, and
-/// writes wakeup bytes to a private non-blocking self-pipe. It never writes
-/// defaults, changes system settings, synthesizes a fixed appearance, or opens
-/// a window.
+/// unavailable. The bridge reads AppKit state, registers observers, and writes
+/// wakeup bytes to a private non-blocking self-pipe. Sidebar size is sampled
+/// through a short-lived, unattached scratch NSTableView configured only with
+/// the public default row size style; it is released before returning. The
+/// bridge never writes defaults, changes system settings, synthesizes a fixed
+/// appearance, or opens a window.
 ///
 /// No exported service C ABI exists for this bridge: `MacHost` is a Blood
 /// service, `GlassMacLive` is its provider layer, and `GlassMac` is the public
@@ -55,14 +57,14 @@ priv const GLASS_O_NONBLOCK: i32 = 4i32
 priv const SLOT_READ_FD: u64 = 0u64
 priv const SLOT_WRITE_FD: u64 = 1u64
 priv const SLOT_WATCHER: u64 = 2u64
-priv const SLOT_THEME_NAME: u64 = 3u64
+priv const SLOT_ACTIVE_NOTE: u64 = 3u64
 priv const SLOT_KEY_EFFECTIVE: u64 = 4u64
 priv const SLOT_KEY_APPEARANCE: u64 = 5u64
 priv const SLOT_WORKSPACE_NOTE: u64 = 6u64
 priv const SLOT_SYSTEM_NOTE: u64 = 7u64
 priv const SLOT_WORKSPACE_CENTER: u64 = 8u64
 priv const SLOT_DEFAULT_CENTER: u64 = 9u64
-priv const SLOT_DISTRIBUTED_CENTER: u64 = 10u64
+priv const SLOT_SCROLLER_NOTE: u64 = 10u64
 priv const SLOT_REGISTERED: u64 = 11u64
 priv const STATE_SLOTS: u64 = 12u64
 
@@ -173,8 +175,6 @@ priv extern service GlassNativeSys {
 
     @objc_class("NSNotificationCenter")
     fn notification_center_class() -> GlassClass
-    @objc_class("NSDistributedNotificationCenter")
-    fn distributed_center_class() -> GlassClass
     @objc("defaultCenter")
     fn default_center(cls: GlassClass) -> GlassObj
     @objc("addObserver:selector:name:object:")
@@ -204,6 +204,18 @@ priv extern service GlassNativeSys {
     fn number_i32(cls: GlassClass, value: i32) -> Option<GlassObj>
     @objc("intValue")
     fn int_value(number: GlassObj) -> i32
+
+    @objc_class("NSTableView")
+    fn table_class() -> GlassClass
+    @objc("setRowSizeStyle:")
+    fn set_row_style(table: GlassObj, value: i64)
+    @objc("effectiveRowSizeStyle")
+    fn row_style(table: GlassObj) -> i64
+    @objc_class("NSScroller")
+    fn scroller_class() -> GlassClass
+    @objc("preferredScrollerStyle")
+    fn scroller_style(cls: GlassClass) -> i64
+
     @objc("numberWithUnsignedInt:")
     fn number_u32(cls: GlassClass, value: u32) -> Option<GlassObj>
     @objc("unsignedIntValue")
@@ -226,6 +238,7 @@ priv extern service GlassNativeSys {
     fn get_associated_object(obj: GlassObj, key: std.ffi.Ptr<u8>) -> Option<GlassObj> = "objc_getAssociatedObject"
     fn set_associated_object(obj: GlassObj, key: std.ffi.Ptr<u8>, value: Option<GlassObj>, policy: u64) = "objc_setAssociatedObject"
     fn retain_raw(obj: GlassObj) -> GlassObj = "objc_retain"
+    fn autorelease_raw(obj: GlassObj) -> GlassObj = "objc_autorelease"
     fn release_raw(obj: GlassObj) = "objc_release"
     fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
     fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
@@ -381,7 +394,12 @@ priv fn guard_flags_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
             .Some(appearance) => {
                 let _ = append_u64(holder, read_flags(appearance))
             }
-            .None => {}
+            // An empty context isolates optional layout probes. A failure
+            // here must not discard the appearance or accessibility flags.
+            .None => {
+                let _ = append_u64(holder, read_sidebar_size())
+                let _ = append_u64(holder, if reads_scrollbars_always() { FLAG_SCROLLBARS_ALWAYS } else { 0u64 })
+            }
         }
         .None => {}
     }
@@ -450,7 +468,10 @@ priv fn guarded_flags(appearance: GlassObj) -> Option<u64> needs { GlassNativeSy
     if guard_call(GlassNativeSys.guard_flags_addr(), holder) != 0i32 {
         return .None
     }
-    u64_at(holder, 1u64)
+    let .Some(flags) = u64_at(holder, 1u64) else { return .None }
+    let .Some(layout) = new_context() else { return .Some(flags) }
+    let _ = guard_call(GlassNativeSys.guard_flags_addr(), layout)
+    .Some(flags | (u64_at(layout, 0u64) ?? 0u64) | (u64_at(layout, 1u64) ?? 0u64))
 }
 
 priv fn guarded_color(appearance: GlassObj, slot: u32) -> u32 needs { GlassNativeSys } {
@@ -492,6 +513,39 @@ priv fn appearance_is_dark(appearance: GlassObj) -> bool needs { GlassNativeSys 
         .None => return false
     }
     GlassNativeSys.contains_string(name, needle)
+}
+
+/// Query AppKit's public effective row size style on an unattached scratch
+/// table view. NSTableView defaults rowSizeStyle to Custom, so the scratch view
+/// is set to the public Default style (-1) first; this only configures the new
+/// in-memory view and never writes defaults. The result is encoded as the
+/// FLAG_SIDEBAR_* code, with 0 meaning unavailable (mapped to medium).
+priv fn read_sidebar_size() -> u64 needs { GlassNativeSys } {
+    let view = match GlassNativeSys.new_object(GlassNativeSys.table_class()) {
+        .Some(value) => value
+        .None => return 0u64
+    }
+    // Transfer ownership to this snapshot's autorelease pool before any
+    // getter/setter can raise an Objective-C exception.
+    let _ = GlassNativeSys.autorelease_raw(view)
+    GlassNativeSys.set_row_style(view, -1i64)
+    let style = GlassNativeSys.row_style(view)
+    if style == 1i64 {
+        FLAG_SIDEBAR_SMALL
+    } else if style == 2i64 {
+        FLAG_SIDEBAR_MEDIUM
+    } else if style == 3i64 {
+        FLAG_SIDEBAR_LARGE
+    } else {
+        0u64
+    }
+}
+
+/// Query NSScroller's public class property. It accounts for the user's
+/// "Show scroll bars" setting and, in Automatic mode, connected input devices.
+/// NSScrollerStyleLegacy (0) means scroll bars are always shown.
+priv fn reads_scrollbars_always() -> bool needs { GlassNativeSys } {
+    GlassNativeSys.scroller_style(GlassNativeSys.scroller_class()) == 0i64
 }
 
 priv fn read_flags(appearance: GlassObj) -> u64 needs { GlassNativeSys } {
@@ -850,12 +904,6 @@ priv fn remove_registered_observers(app: GlassObj, state: GlassObj) needs { Glas
             .None => {}
         }
     }
-    if registered >= 3i32 {
-        match array_at(state, SLOT_DISTRIBUTED_CENTER) {
-            .Some(center) => remove_notification_quiet(center, watcher)
-            .None => {}
-        }
-    }
     if registered >= 2i32 {
         match array_at(state, SLOT_DEFAULT_CENTER) {
             .Some(center) => remove_notification_quiet(center, watcher)
@@ -1016,11 +1064,13 @@ priv fn start_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
     // The active state array now owns +1; drop the +1 from `new`.
     GlassNativeSys.release_raw(watcher)
 
-    let theme = match make_string(std.ffi.cstr_static("AppleInterfaceThemeChangedNotification")) {
+    // Re-sample sidebar metrics when returning from System Settings. There
+    // is no dedicated public sidebar-size notification.
+    let active = match make_string(std.ffi.cstr_static("NSApplicationDidBecomeActiveNotification")) {
         .Some(value) => value
         .None => return
     }
-    GlassNativeSys.array_add(state, theme)
+    GlassNativeSys.array_add(state, active)
     let key_effective = match make_string(std.ffi.cstr_static("effectiveAppearance")) {
         .Some(value) => value
         .None => return
@@ -1041,6 +1091,12 @@ priv fn start_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
         .None => return
     }
     GlassNativeSys.array_add(state, system_note)
+    // Documented public notification for NSScroller.preferredScrollerStyle
+    // changes. It is delivered on the default center; the object is private.
+    let scroller_note = match make_string(std.ffi.cstr_static("NSPreferredScrollerStyleDidChangeNotification")) {
+        .Some(value) => value
+        .None => return
+    }
 
     // Publish the retained state before adding observers so a notification
     // delivered during registration can already wake the pipe.
@@ -1051,8 +1107,7 @@ priv fn start_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
     GlassNativeSys.array_add(state, workspace_center)
     let default_center = GlassNativeSys.default_center(GlassNativeSys.notification_center_class())
     GlassNativeSys.array_add(state, default_center)
-    let distributed_center = GlassNativeSys.default_center(GlassNativeSys.distributed_center_class())
-    GlassNativeSys.array_add(state, distributed_center)
+    GlassNativeSys.array_add(state, scroller_note)
     if !append_i32(state, 0i32) {
         return
     }
@@ -1062,7 +1117,9 @@ priv fn start_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
     let _ = replace_i32(state, SLOT_REGISTERED, 1i32)
     GlassNativeSys.add_selector_observer(default_center, watcher, signal_selector, system_note, .None)
     let _ = replace_i32(state, SLOT_REGISTERED, 2i32)
-    GlassNativeSys.add_selector_observer(distributed_center, watcher, signal_selector, theme, .None)
+    // All default-center registrations share one removal, even on rollback.
+    GlassNativeSys.add_selector_observer(default_center, watcher, signal_selector, active, .None)
+    GlassNativeSys.add_selector_observer(default_center, watcher, signal_selector, scroller_note, .None)
     let _ = replace_i32(state, SLOT_REGISTERED, 3i32)
     GlassNativeSys.add_observer_for_key_path(app, watcher, key_effective, 0u64, .None)
     let _ = replace_i32(state, SLOT_REGISTERED, 4i32)

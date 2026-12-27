@@ -1,5 +1,7 @@
 namespace glass_fixture.tests
 
+priv const OBSERVERS: i32 = 4i32
+
 @derive(Copy)
 enum Msg {
     PrefsChanged
@@ -100,7 +102,7 @@ test "process-local system and workspace notifications plus NSApp appearance KVO
         assert fd >= 0i32
         defer glass.watch_stop()
         let _ = glass.watch_drain()
-        assert glass_fixture.Fixture.captured_count() == 3i32
+        assert glass_fixture.Fixture.captured_count() == OBSERVERS
         assert glass_fixture.Fixture.fired_theme() == 0i32
         let light = glass.snapshot()
         assert light.system_colors && !light.dark
@@ -140,7 +142,7 @@ test "off-main callback queues to main and stale queued delivery is ignored afte
         let fd1 = glass.watch_start()
         assert fd1 >= 0i32
         let old_count = glass_fixture.Fixture.captured_count()
-        assert old_count == 3i32
+        assert old_count == OBSERVERS
         assert glass_fixture.Fixture.offmain_invoke_captured(0i32) == 1i32
         assert glass.watch_drain() == 0i32
         glass.watch_stop()
@@ -169,7 +171,7 @@ test "watch lifecycle is idempotent, duplicate-free, and leaks neither fds nor o
         assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
         assert glass.watch_start() == fd
         assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
-        assert glass_fixture.Fixture.captured_count() == 3i32
+        assert glass_fixture.Fixture.captured_count() == OBSERVERS
         assert glass.watch_drain() == 0i32
         assert glass.watch_drain() == 0i32
         let _ = glass_fixture.Fixture.post_system(1i32)
@@ -231,7 +233,7 @@ test "stale callbacks from an old watcher generation cannot signal a restarted p
         let fd1 = glass.watch_start()
         assert fd1 >= 0i32
         let gen1 = glass_fixture.Fixture.captured_count()
-        assert gen1 == 3i32
+        assert gen1 == OBSERVERS
         let _ = glass.watch_drain()
         let _ = glass_fixture.Fixture.post_system(1i32)
         assert glass.watch_drain() == 1i32
@@ -249,12 +251,12 @@ test "stale callbacks from an old watcher generation cannot signal a restarted p
         for i in gen1.to_u64()..gen2.to_u64() {
             assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
         }
-        assert glass.watch_drain() == 3i32
+        assert glass.watch_drain() == OBSERVERS
         glass.watch_stop()
         let fd3 = glass.watch_start()
         assert fd3 >= 0i32
         let gen3 = glass_fixture.Fixture.captured_count()
-        assert gen3 == gen2 + 3i32
+        assert gen3 == gen2 + OBSERVERS
         for i in gen1.to_u64()..gen2.to_u64() {
             assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
         }
@@ -318,7 +320,7 @@ test "injected observer and KVO failures roll back pipes, tokens, and callbacks"
         assert glass.watch_drain() == -1i32
         assert glass_fixture.Fixture.open_fd_count() == baseline
         let failed_kvo_count = glass_fixture.Fixture.captured_count()
-        assert failed_kvo_count == 3i32
+        assert failed_kvo_count == OBSERVERS
         let fd2 = glass.watch_start()
         assert fd2 >= 0i32
         defer glass.watch_stop()

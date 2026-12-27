@@ -26,6 +26,7 @@ pub enum Msg {
     ToggleKeepQuery,
     ClearHistory,
     PrefsChanged,
+    Scroll(glass.ScrollbarEvent),
     Tab(bool),
     Reset,
 }
@@ -54,6 +55,7 @@ pub struct State {
     pub day_picker: glass.Picker = glass.Picker {}
     priv fd: i32 = -1i32
     priv traversal: glass.Traversal = glass.Traversal.new()
+    priv bars: glass.Scrollbars = glass.Scrollbars.new()
 }
 
 /// The window opens on General with an empty history and default settings.
@@ -88,7 +90,10 @@ priv fn changed(s: State) -> bool {
         || s.prefs != s.baseline
 }
 
+priv fn settings_id() -> ui.Id { ui.key("window").child("settings") }
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let window = v.open_stack("window", ui.Box.fill())
     let p = s.prefs
     let pages = [
         glass.Item { index: 0, label: "General", enabled: true },
@@ -124,6 +129,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         },
         { mut body => draw_page(s, mut body) },
     )
+    s.bars.overlay(p, mut v, |e| Msg.Scroll(e))
+    v.end(move window)
 }
 
 priv fn draw_page(s: State, mut v: ui.View<Msg>) {
@@ -401,16 +408,17 @@ priv fn privacy(s: State, mut v: ui.View<Msg>) {
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { glass.GlassMac } {
     let nav = if s.prefs.unified {
-        ui.key("settings").child("material").child("sidebar").child("nav")
+        settings_id().child("material").child("sidebar").child("nav")
     } else {
-        ui.key("settings").child("sidebar").child("nav")
+        settings_id().child("sidebar").child("nav")
     }
-    if !(msg is .PrefsChanged) && !(msg is .Tab(_)) {
+    if !(msg is .PrefsChanged) && !(msg is .Tab(_)) && !(msg is .Scroll(_)) {
         if !(msg is .PickAccent(_)) { s.accent_picker.open = false }
         if !(msg is .PickDay(_)) { s.day_picker.open = false }
     }
     match move msg {
         .Tab(reverse) => s.traversal.tab(reverse, mut cmds)
+        .Scroll(event) => s.bars.event(event, mut cmds, |e| Msg.Scroll(e))
         .Edit(edit) => s.composition.edit(mut s.query, edit)
         .Clear => {
             s.composition.clear_and_focus(mut s.query, mut cmds, nav.child("search-row").child("nav-search"))
@@ -461,7 +469,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { glass
                     _ => s.baseline.accent_rgb
                 }
             }
-            cmds.focus(ui.key("settings").child("content").child("appearance").child("form")
+            cmds.focus(settings_id().child("content").child("appearance").child("form")
                 .child("accent_section").child("accent").child("select").child("trigger").child("action"))
         }
         .PickDay(action) => {
@@ -469,7 +477,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { glass
                 s.day = s.day_picker.selected
             }
             if s.digest {
-                cmds.focus(ui.key("settings").child("content").child("notifications").child("form")
+                cmds.focus(settings_id().child("content").child("notifications").child("form")
                     .child("schedule").child("day").child("select").child("trigger").child("action"))
             }
         }
@@ -523,16 +531,8 @@ pub fn main() -> u8 {
 }
 
 priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let p = s.prefs
-    sh.window_with(ui.app.MAIN, "Glass Showcase", ui.app.WindowSpec {
-        kind: .Standard {
-            initial_size: ui.app.Size.new(724.0, 628.0)
-            min: .Some(ui.app.Size.new(560.0, 360.0))
-            toolbar: .Unified { sidebar_w: if glass.solid(p) { 0.0 } else { glass.SETTINGS_SIDEBAR } }
-        }
-        theme: if p.dark { .Dark } else { .Light }
-        motion: if p.reduced_motion { .Reduced } else { .Full }
-    })
+    let spec = glass.settings_window(s.prefs, glass.SettingsLayout {}, ui.app.Size.new(724.0, 628.0))
+    sh.window_with(ui.app.MAIN, "Glass Showcase", spec)
     glass.subscribe(mut sh, s.fd, .PrefsChanged)
 }
 
@@ -551,9 +551,12 @@ priv fn run_window() -> u8 needs { ui.WindowHost, glass.GlassMac } {
     s.prefs = glass.Prefs { unified: true, ..sampled }
     s.baseline = s.prefs
     s.fd = fd
-    while runner.next(mut s, shell, live_draw, |mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
-        update(mut state, move msg, mut cmds)
-    }) { s.traversal.after_turn(mut runner, ui.app.MAIN) }
+    while runner.next(mut s, shell, live_draw, update) {
+        s.traversal.after_turn(mut runner, ui.app.MAIN)
+        if s.bars.after_turn(s.prefs, mut runner, ui.app.MAIN) is .Some(delay_ns) {
+            let _ = runner.send(mut s, ui.app.MAIN, .Scroll(.Arm { delay_ns }), update)
+        }
+    }
     if runner.has_open_error(ui.app.MAIN) { return 2u8 }
     0u8
 }
@@ -605,7 +608,7 @@ priv fn render(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.
     bytes.push_bytes(std.buf.slice<u8>(px, 0, wrote))
     std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move bytes)) ?? return 5u8
     std.sys.Stdio.write_out("pixels ${size.w} ${size.h}\n") ?? ()
-    let root = ui.key("settings")
+    let root = settings_id()
     let side = root.child("material").child("sidebar")
     let nav = side.child("nav")
     let content = root.child("content")
@@ -635,7 +638,7 @@ priv fn smoke() -> u8 needs { glass.GlassMac } {
     let s = initial()
     let scene = ui.Scene.open<Msg>(256, 724.0, 628.0)
     let window = ui.Window.headless(.Light)
-    let root = ui.key("settings")
+    let root = settings_id()
     let side = root.child("material").child("sidebar")
     let nav = side.child("nav")
     let search = nav.child("search-row").child("nav-search")
@@ -664,14 +667,14 @@ priv fn smoke() -> u8 needs { glass.GlassMac } {
     assert s.query.value == "app" && s.page == 0
     assert scene.slab.shown.find(rows.child("nav-row-1")).is_some()
     assert scene.slab.shown.find(rows.child("nav-row-0")).is_none()
-    scene.input_with(mut s, .Activate { id: nav.child("search-row").child("clear") }, draw, reduce)
+    scene.input_with(mut s, .Activate { id: glass.search_clear_id(nav.child("search-row")) }, draw, reduce)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     assert s.query.value.is_empty() && scene.focused() == search
     scene.input_with(mut s, .Focus { id: search }, draw, reduce)
     scene.input_with(mut s, .Commit { text: "missing", composed: false }, draw, reduce)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     assert scene.slab.shown.find(rows.child("nav-empty")).is_some() && s.page == 0
-    scene.input_with(mut s, .Activate { id: nav.child("search-row").child("clear") }, draw, reduce)
+    scene.input_with(mut s, .Activate { id: glass.search_clear_id(nav.child("search-row")) }, draw, reduce)
     let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
     assert s.query.value.is_empty()
 

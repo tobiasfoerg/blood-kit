@@ -60,6 +60,31 @@ test "identical switch labels retain distinct accessible names and disabled beha
     assert s.toggles == 1 && s.disabled == 0
 }
 
+test "enabled buttons use lit capsules with independent focus and flat accessibility fallbacks" {
+    let app = State {}
+    let w = ui.Scene.open<Msg>(128, 360.0, 180.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Light)
+    for flags in 0..8u64 {
+        app.prefs = glass.Prefs {
+            dark: (flags & 1) != 0, opaque: (flags & 2) != 0, high_contrast: (flags & 4) != 0
+            accent_rgb: .Some(0x989898), focus_rgb: .Some(0xb24ad3)
+        }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+        let shown = w.slab.shown
+        let .Some(a) = shown.find(ui.key("root").child("button")) else { assert false; return }
+        let .Some(d) = shown.find(ui.key("root").child("disabled")) else { assert false; return }
+        let styled = shown.style[a]
+        assert styled.corners == .Capsule
+        assert (styled.glass is .Pill) == !glass.solid(app.prefs)
+        assert styled.glass_rim.is_some() == !glass.solid(app.prefs)
+        assert styled.pressed_border == .Some(ui.Color.from_rgb(0xb24ad3, 1.0))
+        assert styled.hover_bg != styled.pressed_bg && styled.hover_bg != styled.bg
+        assert shown.style[d].glass is .Flat && shown.style[d].pressed_bg.is_none()
+    }
+}
+
 test "native controls expose state and dispatch only enabled actions" {
     let app = State {}
     let w = ui.Scene.open<Msg>(64, 360.0, 180.0)

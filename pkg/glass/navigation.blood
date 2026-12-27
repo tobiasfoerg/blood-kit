@@ -217,7 +217,7 @@ pub fn settings_navigation<Msg: std.Clone>(
         navigation(mut v, key, p, "", items, selected, query, composition, query_msg, move clear_msg, select_msg)
     } else {
         grouped_navigation(mut v, key, p, items, selected, query, composition, query_msg, move clear_msg, select_msg, [], |mut _v| {}, |mut row, pos| {
-            destination_icon(mut row, if pos < symbols.len() { symbols[pos] } else { "" }, items[pos].enabled)
+            destination_icon(mut row, p, if pos < symbols.len() { symbols[pos] } else { "" }, items[pos].enabled)
         })
     }
 }
@@ -233,6 +233,11 @@ pub fn grouped_navigation<Msg: std.Clone>(
     navigation_view(mut v, key, p, "Search", items, true, selected, query, composition, query_msg, move clear_msg, select_msg, breaks, header, icon)
 }
 
+/// The real, named clear button is present only for a nonempty query.
+pub fn search_clear_id(search_row: ui.Id) -> ui.Id {
+    search_row.child("accessories").child("clear").child("action")
+}
+
 priv fn navigation_view<Msg: std.Clone>(
     mut v: ui.View<Msg>, key: str, p: Prefs, label: str, items: [Item], settings: bool,
     selected: u64, query: ui.TextField, composition: Composition,
@@ -242,41 +247,35 @@ priv fn navigation_view<Msg: std.Clone>(
     let query_text = query.value
     let composing = !query.marked_line.is_empty()
     let search_key = "$key-search"
+    // Let the actual editor own the entire capsule. Its text/selection clip
+    // stops short of both accessories. A single state border follows focus,
+    // including pointer focus, without requesting a second renderer ring.
+    let has_clear = !query_text.is_empty() && !composing
+    let height: f32 = if settings { 28.0 } else { 32.0 }
+    let action: f32 = 24.0
+    let inset = (height - action) * 0.5
+    let field_fill = color(if p.dark { 0x383838 } else { 0xf3f3f3 })
     let search_style = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        pad: ui.Insets.xy(9.0, 5.0),
-        radius: if settings { 14.0 } else { 7.0 },
-        bg: .Some(if settings { ui.Color.clear() } else { ui.Color.from_rgb(surface(p), 1.0) }),
-        color: .Some(ui.Color.from_rgb(ink(p), 1.0)),
-        border: .Some(if settings { ui.Color.clear() } else { color(line(p)) }),
-        pressed_border: .Some(color(focus(p))),
-        border_w: if p.high_contrast { 2.0 } else { 1.5 },
-        focus_for: v.scope_id().child(key).child("search-row").child(search_key),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        pad: ui.Insets { left: 30.0, right: inset + action + 3.0, top: 5.0, bottom: 5.0 }
+        corners: .Capsule
+        bg: .Some(field_fill)
+        border: .Some(if p.high_contrast { color(ink(p)) } else { color(ink(p)).with_alpha(0.06) })
+        pressed_border: .Some(color(focus(p)))
+        border_w: 2.0
+        color: .Some(color(ink(p)))
     })
     // Blood 0.0.19 rejects the two nested closure captures here (call_aliases).
     let outer = v.open_col(key, ui.Box { w: .Fill, h: .Fill, gap: if breaks.is_empty() { 8.0 } else { 1.0 } })
     defer v.end(move outer)
-    let capsule = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(color(if p.dark { 0x383838 } else { 0xf3f3f3 }))
-        border: .Some(color(line(p)))
-        border_w: 1.0
-        focus_for: v.scope_id().child("search-row").child(search_key)
+    let search_row = v.open_stack("search-row", ui.Box {
+        w: .Fill, h: .Fixed { pt: height }
     })
-    let search_row = v.open_row("search-row", ui.Box {
-        w: .Fill, gap: if settings { 0.0 } else { 6.0 }, h: .Fixed { pt: if settings { 28.0 } else { 32.0 } }
-        align: .Center, pad: ui.Insets.xy(if settings { 9.0 } else { 0.0 }, 0.0)
-        style: if settings { capsule } else { ui.StyleId.none() }
-    })
-    if settings {
-        v.system_symbol("find", "magnifyingglass", 13.0, 13.0, 1, .Color { color: color(secondary(p)) })
-        v.decorative()
-    }
     v.text_field(
         search_key,
         label,
         query,
-        ui.FieldSpec { style: search_style, h: .Fixed { pt: if settings { 28.0 } else { 34.0 } } },
+        ui.FieldSpec { style: search_style, h: .Fill },
         |move change| query_msg(move change),
     )
     v.on_input(|move event| {
@@ -318,20 +317,30 @@ priv fn navigation_view<Msg: std.Clone>(
         }
         .Pass
     })
-    if !query_text.is_empty() && !composing {
+    let accessories = v.open_row("accessories", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 9.0, right: inset }
+    })
+    v.system_symbol("find", "magnifyingglass", 15.0, 13.0, 1, .Color { color: color(secondary(p)) })
+    v.decorative()
+    if has_clear {
+        v.spacer("space", .Fill, .Hug)
+        let target = v.open_stack("clear", ui.Box.fixed(action, action))
         // The scene owns IME preedit independently of query.marked_line.
         // A field Escape binding would erase committed text during composition.
         let clear_style = v.style(ui.Style {
-            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-            pad: ui.Insets.xy(8.0, 4.0),
-            radius: 6.0,
-            bg: .Some(ui.Color.from_rgb(surface(p), 1.0)),
-            color: .Some(ui.Color.from_rgb(secondary(p), 1.0)),
-            border: .Some(ui.Color.from_rgb(line(p), 1.0)),
-            border_w: 1.0,
-            focus_for: v.scope_id().child("clear"),
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+            color: .Some(ui.Color.clear())
+            pad: ui.Insets.zero()
+            corners: .Circle
+            bg: .Some(ui.Color.clear())
+            // A field-colored edge insets the focus fill while retaining the
+            // full hit box. The icon backing leaves a concentric 1.5 pt ring.
+            hover_bg: .Some(color(ink(p)).with_alpha(0.15))
+            pressed_bg: .Some(color(focus(p)))
+            border: .Some(field_fill)
+            border_w: 1.5
         })
-        v.button_styled("clear", "Clear", clear_style, clear_msg.clone())
+        v.button_box("action", "Clear Search", .Fill, .Fill, clear_style, clear_msg.clone())
         v.on_input(|move event| {
             if event.kind is .Down { button: .Left, .. } && composition.mark.get() is .Active {
                 composition.mark.set(.Pressed)
@@ -339,7 +348,27 @@ priv fn navigation_view<Msg: std.Clone>(
             }
             .Pass
         })
+        // Draw both diagonals about the same center as the disk. Rasterized
+        // symbol bearings can otherwise shift the cross by half a pixel.
+        let backing = v.style(ui.Style {
+            corners: .Circle, bg: .Some(color(secondary(p)))
+            border: .Some(field_fill), border_w: 2.0
+        })
+        v.stack("inset", ui.Box { pad: ui.Insets.all(3.0), ..ui.Box.fill() }) { mut b =>
+            b.rect("disk", ui.Box { style: backing, ..ui.Box.fill() })
+        }
+        v.decorative()
+        v.canvas_static("icon", ui.Size { w: action, h: action }) { mut c =>
+            let lo = action * 0.5 - 2.5
+            let hi = action * 0.5 + 2.5
+            let pen = ui.canvas.StrokeStyle { width: 1.5, ink: field_fill, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(lo, lo), ui.canvas.Pt.new(hi, hi), pen)
+            c.line(ui.canvas.Pt.new(lo, hi), ui.canvas.Pt.new(hi, lo), pen)
+        }
+        v.decorative()
+        v.end(move target)
     }
+    v.end(move accessories)
     v.end(move search_row)
     let list = v.open_scroll("list", ui.Box { w: .Fill, h: .Fill, gap: if settings { 0.0 } else { 2.0 } })
     defer v.end(move list)
@@ -366,7 +395,7 @@ priv fn navigation_view<Msg: std.Clone>(
                     if start == pos { v.spacer("gap-$pos", .Fill, .Fixed { pt: 13.0 }) }
                 }
             }
-            let row = v.open_stack(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 } })
+            let row = v.open_stack(row_key, ui.Box { w: .Fill, h: .Fixed { pt: sidebar_metrics(p).row } })
             settings_destination(mut v, item, p, item.index == selected, select_msg(item.index))
             if item.enabled { arrows(mut v, enabled, at, select_msg) }
             icon(mut v, pos)

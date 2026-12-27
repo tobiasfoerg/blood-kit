@@ -3,28 +3,22 @@
 Glass builds macOS settings windows. Updater is an experimental update client
 with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.24.
 
-**Migrating from Rust or Rune?** The last Cargo workspace is
-[`0693d03e`](https://github.com/tobiasfoerg/blood-kit/tree/0693d03ed1e35017f71233c113b890431e2ff8e3).
-Pin Rust consumers to that revision while porting. The Blood packages have a
-new API and build system; Cargo consumers cannot update to this tree directly.
-
 ## Build a Settings window
 
-[Glass](pkg/glass/README.md#use-in-another-app) supplies the sidebar, search,
-forms and controls. Your app owns the data and actions. Start with the
-[live window](apps/glass-starter/desktop.blood) to follow appearance and accessibility
-changes while the window is open.
-
-Try the [showcase](apps/glass-showcase/main.blood) from the repository root:
+From the repository root, open the [Glass starter](apps/glass-starter/desktop.blood):
 
 ```sh
 blood pkg fetch
-blood run glass_showcase.main
+blood run glass_starter.main
 ```
 
-For a closer look at the Appearance and Menu Bar panes, run
-`blood run settings_mock.main`. The [System Settings mock](apps/settings-mock/README.md)
-uses synthetic data and includes a script to render six views offscreen.
+Select **Appearance** to try the controls. Changes stay in the preview.
+Use [Glass in your app](pkg/glass/README.md#use-in-another-app) for live macOS
+colors, accessibility settings, navigation and forms. Your app owns the data.
+
+For more controls run `blood run glass_showcase.main`. For the Appearance and
+Menu Bar panes run `blood run settings_mock.main`. The [mock](apps/settings-mock/README.md)
+uses synthetic data and can render six views offscreen.
 
 ## Add updates
 
@@ -43,8 +37,12 @@ Use the [Glass manifest](pkg/glass/README.md#use-in-another-app) or the
 Replace `REV` with the full 40-character commit you reviewed. Keep all Kit
 packages at that revision. Run `blood pkg lock` from the consumer root and
 review `package.lock` before `blood pkg fetch`. Each package includes the MIT
-license. The [external consumer check](tests/git-consumers.sh) shows the
-complete dependency and callback grants for each executable.
+license. The [external consumer check](tests/git-consumers.sh) builds the
+Glass package manifest and Updater workspace grants from those guides.
+
+**Migrating from Rust or Rune?** Pin Cargo consumers to the
+[last Cargo workspace](https://github.com/tobiasfoerg/blood-kit/tree/0693d03ed1e35017f71233c113b890431e2ff8e3)
+while porting. The Blood packages have a new API and build system.
 
 ## Check the kit
 
@@ -70,8 +68,9 @@ sh tests/git-consumers.sh
 ```
 
 The [offline client](tests/updater_consumer/main.blood) uses an unsigned,
-synthetic app in a disposable directory. The last check fetches the committed
-`HEAD` as a Git dependency in three independent workspaces. It runs the
+synthetic app in a disposable directory. The last check pairs examples and
+Git dependencies from committed `HEAD` with the current guides' manifests
+in three independent workspaces. It runs the
 Glass smoke and offline client, builds the helper without launching it and
 checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
 the same commit from GitHub after publication.

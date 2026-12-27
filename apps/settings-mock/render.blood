@@ -1,32 +1,254 @@
 namespace settings_mock
 
+/// Offscreen control comparison. No service, sharing or update actions run.
+priv fn controls(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s)
+    glass.settings_page_with(mut v, "root", p, "General", "page-5", true, false,
+        Msg.Back, Msg.Forward, layout(s), |mut side| sidebar(s, p, mut side), |mut body| {
+            glass.section(mut body, "service", p, "", 2) { mut row, i =>
+                if i == 0 {
+                    glass.setting(mut row, "status", p, "Background Service", "Running") { mut actions =>
+                        glass.button(mut actions, "refresh", p, "Refresh Access", .Normal, true, .Local(5))
+                    }
+                } else { glass.toggle(mut row, "login", p, "Start at login", true, true, .Local(5)) }
+            }
+            glass.section(mut body, "sharing", p, "Sharing", 2) { mut row, i =>
+                if i == 0 {
+                    glass.setting(mut row, "access", p, "Calendar Access", "") { mut actions =>
+                        glass.button(mut actions, "check", p, "Check Access", .Normal, true, .Local(5))
+                    }
+                } else { glass.checkbox(mut row, "read", p, "Read calendars", true, true, .Local(5)) }
+            }
+            glass.section(mut body, "update", p, "Software Update", 2) { mut row, i =>
+                if i == 0 {
+                    glass.setting(mut row, "version", p, "Update available", "") { mut actions =>
+                        glass.button(mut actions, "download", p, "Download", .Primary, true, .Local(5))
+                    }
+                } else {
+                    glass.setting(mut row, "auto", p, "Check automatically", "") { mut actions =>
+                        glass.button(mut actions, "disabled", p, "Check Now", .Normal, false, .Local(5))
+                    }
+                }
+            }
+            body.row("actions", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut r =>
+                glass.button(mut r, "delete", p, "Remove…", .Destructive, true, .Local(5))
+                r.spacer("space", .Fill, .Hug)
+                glass.button(mut r, "manage", p, "Manage…", .Normal, true, .Local(5))
+                glass.button(mut r, "done", p, "Done", .Primary, true, .Local(5))
+            }
+            glass.setting(mut body, "highlight", p, "Text highlight", "") { mut sample =>
+                glass.highlighted_text(mut sample, "sample", p, "Sample text")
+            }
+        })
+}
+
+priv fn render_draw(s: State, mut v: ui.View<Msg>) {
+    let window = v.open_stack("window", ui.Box.fill())
+    if s.page == 5 { controls(s, mut v) }
+    else if s.page == 23 || s.page == 24 {
+        let p = palette(s)
+        glass.tab_keys(mut v, |reverse| Msg.Tab(reverse))
+        glass.settings_page_with(mut v, "root", p, "Calendar", "detail", false, false,
+            Msg.Back, Msg.Forward, layout(s), |mut side| {
+                let items = [glass.Item { index: 0, label: "Calendar", enabled: true }]
+                let symbols: [str] = if s.page == 23 { ["calendar"] } else { [] }
+                glass.settings_navigation(mut side, "nav", p, items, symbols, 0, s.query, s.guard,
+                    |move edit| Msg.Edit(move edit), Msg.Clear, |i| Msg.Go(i))
+            }, |mut body| {
+                glass.setting(mut body, "example", p, "Text highlight", "") { mut sample =>
+                    glass.highlighted_text(mut sample, "sample", p, "cal")
+                }
+            })
+    } else { draw_settings(s, mut v) }
+    s.bars.overlay(palette(s), mut v, |e| Msg.Scroll(e))
+    v.end(move window)
+}
+
 /// Capture only the offscreen Metal texture. No visible window or screen access.
-priv fn render(name: str, path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+priv fn render(name: str, path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio, glass.GlassMac } {
     let s = initial()
     s.mode = .Light
-    let width: f32 = if name == "compact" { 560.0 } else if name == "menu" { 720.0 } else { 740.0 }
-    let height: f32 = if name == "compact" { 360.0 } else if name == "menu" { 625.0 } else { 624.0 }
+    let grouped = name.starts_with("grouped-")
+    let search = grouped || name.starts_with("search-") || name.starts_with("plain-")
+    let compact = name.contains("compact") || search
+    let width: f32 = if compact { 560.0 } else if name == "menu" { 720.0 } else { 740.0 }
+    let height: f32 = if compact { 360.0 } else if name == "menu" { 625.0 } else { 624.0 }
+    if name.starts_with("controls-") { s.page = 5 }
     match name {
-        "light" | "compact" => {}
+        "light" | "compact" | "clear-lower" => s.icons = 2
+        "icons-dark-lower" => { s.icons = 1; s.mode = .Dark }
+        "tinted-lower" | "tinted-compact-lower" => { s.icons = 3; s.folder.selected = 2; s.accent = 7 }
+        "large-always-lower" => { s.size.selected = 3; s.scroll.selected = 3 }
+        "small-always-compact-lower" => { s.size.selected = 1; s.scroll.selected = 3 }
+        "scroll-hover" | "scroll-drag" => s.scroll.selected = 3
         "dark" => s.mode = .Dark
+        "search-system" | "search-system-selected" | "search-system-yellow" | "search-system-pointer" |
+        "system" | "system-lower" | "system-compact" | "system-compact-theme" | "system-compact-lower" | "system-scroll-menu" |
+        "controls-system" | "controls-system-compact" | "controls-system-compact-lower" |
+        "controls-system-focus" | "controls-system-hover" | "controls-system-pressed" => {
+            s.mode = .Auto
+            s.host = glass.snapshot()
+            if !s.host.system_colors { return 5u8 }
+            let p = s.host
+            std.sys.Stdio.write_out("host dark=${p.dark} accent=${glass.accent(p)} selection=${glass.selection(p)} highlight=${glass.highlight(p)} focus=${glass.focus(p)} sidebar=${p.sidebar_size} legacy=${p.always_show_scrollbars}\n") ?? ()
+        }
+        "search-graphite" | "search-graphite-dark" | "search-purple" | "search-purple-dark" |
+        "search-purple-pointer" | "search-purple-pointer-dark" | "search-purple-contrast" |
+        "search-purple-contrast-dark" | "search-graphite-contrast" | "search-graphite-contrast-dark" |
+        "search-purple-pointer-empty" | "search-graphite-pointer-empty-dark" | "search-purple-empty" |
+        "search-graphite-pointer" | "search-graphite-pointer-dark" | "search-purple-pointer-contrast" |
+        "search-graphite-pointer-contrast-dark" | "search-purple-ime" | "search-purple-clear" |
+        "search-purple-clear-dark" | "search-purple-contrast-clear-dark" | "search-graphite-contrast-clear" |
+        "plain-purple-clear" | "plain-purple-clear-dark" | "plain-purple-contrast-clear-dark" | "plain-graphite-contrast-clear" |
+        "grouped-purple" | "grouped-purple-clear" | "grouped-graphite-contrast-dark" | "grouped-graphite-contrast-clear-dark" |
+        "plain-purple-pointer-dark" | "plain-graphite-pointer" | "plain-purple-contrast-dark" | "plain-graphite-contrast" |
+        "plain-purple-pointer" | "plain-graphite-pointer-dark" | "search-purple-long" |
+        "plain-purple" | "plain-purple-dark" | "plain-graphite" | "plain-graphite-dark" |
+        "controls-light" | "controls-dark" | "controls-hover" | "controls-pressed" | "controls-focus" |
+        "controls-graphite" | "controls-graphite-dark" | "controls-purple" | "controls-purple-dark" |
+        "controls-graphite-compact" | "controls-purple-compact" | "controls-purple-compact-dark" |
+        "controls-graphite-compact-dark" | "controls-dark-compact" |
+        "controls-contrast" | "controls-solid" => {
+            s.host.dark = name.contains("-dark")
+            s.mode = .Auto
+            s.host.high_contrast = name.contains("contrast")
+            s.host.opaque = name == "controls-solid"
+            if name.contains("graphite") || name.contains("purple") {
+                let gray = name.contains("graphite")
+                s.host.system_colors = true
+                s.host.accent_rgb = .Some(if gray { 0x929292 } else { 0x9745ba })
+                s.host.selection_rgb = .Some(if gray { 0x787878 } else { 0x8434aa })
+                s.host.focus_rgb = .Some(if gray { 0x99999e } else { 0xb24ad3 })
+                s.host.highlight_rgb = .Some(if gray { 0xdcdcdc } else { 0xb9e2c6 })
+            }
+        }
         "menu" => { s.page = MENU; s.icons = 0; s.sidebar_width = 214.0 }
         "display" => s.page = ACCESS
         "tinted" => { s.accent = 4; s.tint = .Tint(85); s.icons = 3 }
         _ => return 2u8
+    }
+    if search && !grouped {
+        s.page = if name.starts_with("plain-") { 24 } else { 23 }
+        s.sidebar_width = glass.SETTINGS_SIDEBAR
+        if name.ends_with("yellow") { s.highlight.selected = 6 }
     }
     let win = ui.Window.open(width, height, "Settings Mock", spec(s).theme, .Headless { scale: .Retina2x })
     defer win.close()
     if !win.is_open() { return 3u8 }
     let scene = ui.Scene.open<Msg>(1024, width, height)
     scene.prefer(.Instant)
-    let frame = scene.step_host_with(s, mut win, draw)
-    if name != "menu" {
+    let frame = scene.step_host_with(s, mut win, render_draw)
+    if search {
+        let _ = s.traversal.finish(mut scene)
+        if name.contains("pointer") {
+            let .Some(mag) = scene.rect_of(nav_id().child("search-row").child("accessories").child("find")) else { return 10u8 }
+            let x = mag.x + mag.w * 0.5
+            let y = mag.y + mag.h * 0.5
+            for event in [ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                scene.input_with(mut s, event, render_draw,
+                    |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+                frame = scene.step_host_with(s, mut win, render_draw)
+            }
+        } else {
+            scene.input_with(mut s, .Key { key: .Tab }, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            if s.traversal.finish(mut scene) { scene.invalidate() }
+            frame = scene.step_host_with(s, mut win, render_draw)
+        }
+        if scene.focused() != field_id() || !scene.focus_visible() { return 12u8 }
+        let via = if name.contains("pointer") { "magnifier" } else { "Tab" }
+        let clear = glass.search_clear_id(nav_id().child("search-row"))
+        if scene.rect_of(clear).is_some() { return 13u8 }
+        std.sys.Stdio.write_out("focused via $via before text; empty Clear absent\n") ?? ()
+        let query = if grouped { "app" } else if name.contains("-empty") { "" }
+            else if name.ends_with("long") { "calendar query longer than the available width" } else { "cal" }
+        if !query.is_empty() {
+            scene.input_with(mut s, .Commit { text: query.clone() }, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            frame = scene.step_host_with(s, mut win, render_draw)
+            let .Some(node) = scene.a11y.node(clear) else { return 14u8 }
+            let spoken = scene.a11y.speak(clear)
+            if !(node.role is .Button) || !spoken.starts_with("Clear Search, ") { return 15u8 }
+            std.sys.Stdio.write_out("AX $spoken\n") ?? ()
+        }
+        if name.ends_with("selected") || name.ends_with("yellow") {
+            scene.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            frame = scene.step_host_with(s, mut win, render_draw)
+        }
+        if name.ends_with("-ime") {
+            scene.input_with(mut s, .Preedit { text: "東京", cursor_start: 0, cursor_end: 6 }, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            frame = scene.step_host_with(s, mut win, render_draw)
+            if scene.eph.preedit_text().len() != 6 { return 16u8 }
+        }
+        if s.query.value != query || scene.focused() != field_id() { return 7u8 }
+        let .Some(editor) = scene.rect_of(field_id()) else { return 11u8 }
+        std.sys.Stdio.write_out("editor ${editor.x} ${editor.y} ${editor.w} ${editor.h} focus=${glass.focus(palette(s))} extraRing=${scene.slab.shown.focus_anchor != ui.NO_NODE}\n") ?? ()
+        let .Some(box) = scene.rect_of(nav_id().child("search-row")) else { return 18u8 }
+        if box != editor || scene.slab.shown.focus_anchor != ui.NO_NODE { return 19u8 }
+        if !query.is_empty() {
+            let .Some(hit) = scene.rect_of(clear) else { return 20u8 }
+            if hit.w < 24.0 || hit.h != hit.w || hit.x + hit.w * 0.5 != editor.right() - editor.h * 0.5
+                || hit.y + hit.h * 0.5 != editor.y + editor.h * 0.5 { return 21u8 }
+            std.sys.Stdio.write_out("action ${hit.x} ${hit.y} ${hit.w} ${hit.h}\n") ?? ()
+        }
+        if name.contains("-clear") {
+            let _ = s.traversal.finish(mut scene)
+            scene.input_with(mut s, .Key { key: .Tab }, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            if s.traversal.finish(mut scene) { scene.invalidate() }
+            frame = scene.step_host_with(s, mut win, render_draw)
+            if scene.focused() != clear || scene.slab.shown.focus_anchor != ui.NO_NODE { return 17u8 }
+            std.sys.Stdio.write_out("Tab to Clear Search\n") ?? ()
+        }
+    } else if name != "menu" {
         // Match the source window's scroll position below the profile.
-        scene.input_with(mut s, .Wheel { x: 85.0, y: 170.0, dy: if name == "compact" { 98.0 } else { 66.0 } }, draw,
+        scene.input_with(mut s, .Wheel { x: 85.0, y: 170.0, dy: if compact { 130.0 } else { 66.0 } }, render_draw,
             |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
-        scene.input_with(mut s, .Move { x: 1.0, y: 1.0 }, draw,
+        scene.input_with(mut s, .Move { x: 1.0, y: 1.0 }, render_draw,
             |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
-        frame = scene.step_host_with(s, mut win, draw)
+        frame = scene.step_host_with(s, mut win, render_draw)
+    }
+    if name.ends_with("-lower") || name.ends_with("-theme") || name.ends_with("-menu") {
+        if name.ends_with("-menu") {
+            s.scroll.open = true
+            scene.invalidate()
+            frame = scene.step_host_with(s, mut win, render_draw)
+        }
+        scene.input_with(mut s, .Wheel { x: 340.0, y: 170.0, dy: if name.ends_with("-theme") { 337.0 } else { 1200.0 } }, render_draw,
+            |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+        frame = scene.step_host_with(s, mut win, render_draw)
+    }
+    if name.starts_with("controls-") && (name.ends_with("-focus") || name.ends_with("-hover") || name.ends_with("-pressed")) {
+        let id = body_id(5).child("actions").child("manage")
+        let .Some(box) = scene.rect_of(id) else { return 6u8 }
+        let x = box.x + box.w * 0.5
+        let y = box.y + box.h * 0.5
+        let event: ui.Input = if name.ends_with("-focus") { .Focus { id } }
+            else if name.ends_with("-hover") { .Move { x, y } } else { .Down { x, y } }
+        scene.input_with(mut s, event, render_draw,
+            |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+        frame = scene.step_host_with(s, mut win, render_draw)
+    }
+    let p = palette(s)
+    if s.bars.sync(p, mut scene) {
+        scene.invalidate()
+        frame = scene.step_host_with(s, mut win, render_draw)
+    }
+    if name == "scroll-hover" || name == "scroll-drag" {
+        let .Some(box) = s.bars.thumb_rect(body_id(APPEARANCE)) else { return 8u8 }
+        let x = box.x + 3.0
+        let y = box.y + 10.0
+        let drag = name == "scroll-drag"
+        for event in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Move { x, y: y + 100.0 }] {
+            scene.input_with(mut s, event, render_draw,
+                |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+            if s.bars.sync(p, mut scene) { scene.invalidate() }
+            frame = scene.step_host_with(s, mut win, render_draw)
+            if !drag { break }
+        }
+        if drag && scene.scroll_of(body_id(APPEARANCE)) <= 0.0 { return 9u8 }
     }
     let _ = win.present_offscreen(mut scene, frame, true)
     let size = win.pixel_size()

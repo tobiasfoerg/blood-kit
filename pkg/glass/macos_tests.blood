@@ -43,7 +43,7 @@ test "each flag bit is independent" {
     assert mostly.dark && mostly.high_contrast
     assert !mostly.reduced_motion && !mostly.opaque && !mostly.differentiate
     assert glass.solid(mostly)
-    assert glass.focus(mostly) == glass.ink(mostly)
+    assert glass.focus(mostly) == 0x123456u32
     assert glass.selection(mostly) == 0x654321u32
 }
 
@@ -115,6 +115,54 @@ test "map_colors keeps six independent colors and marks successful host snapshot
     assert partial.selection_foreground_rgb is .None
     assert partial.highlight_rgb == .Some(0x778899u32)
     assert partial.highlight_foreground_rgb is .None
+}
+
+test "sidebar size and scroll bar flags map independently and unknown size stays medium" {
+    let base = glass.FLAG_AVAILABLE
+    let plain = glass.map(base, glass.RGB_UNAVAILABLE, glass.RGB_UNAVAILABLE, glass.RGB_UNAVAILABLE)
+    assert plain.sidebar_size == 1
+    assert !plain.always_show_scrollbars
+
+    let small = glass.map(base | glass.FLAG_SIDEBAR_SMALL | glass.FLAG_SCROLLBARS_ALWAYS, 0x112233u32, glass.RGB_UNAVAILABLE, glass.RGB_UNAVAILABLE)
+    assert small.sidebar_size == 0
+    assert small.always_show_scrollbars
+    assert small.accent_rgb == .Some(0x112233u32)
+    assert small.focus_rgb is .None
+
+    let medium = glass.map(base | glass.FLAG_SIDEBAR_MEDIUM, 0x112233u32, 0x445566u32, glass.RGB_UNAVAILABLE)
+    assert medium.sidebar_size == 1
+    assert !medium.always_show_scrollbars
+
+    let large = glass.map(base | glass.FLAG_SIDEBAR_LARGE, 0x112233u32, glass.RGB_UNAVAILABLE, 0x778899u32)
+    assert large.sidebar_size == 2
+    assert !large.always_show_scrollbars
+    assert large.selection_rgb == .Some(0x778899u32)
+
+    let unavailable = glass.map(glass.FLAG_SIDEBAR_LARGE | glass.FLAG_SCROLLBARS_ALWAYS, 0x112233u32, 0x445566u32, 0x778899u32)
+    assert unavailable == glass.Prefs {}
+    assert unavailable.sidebar_size == 1
+    assert !unavailable.always_show_scrollbars
+}
+
+test "map_colors carries sidebar size and scroll bar preference with six colors" {
+    let p = glass.map_colors(
+        glass.FLAG_AVAILABLE | glass.FLAG_SIDEBAR_LARGE | glass.FLAG_SCROLLBARS_ALWAYS,
+        0x112233u32,
+        0x445566u32,
+        0x778899u32,
+        0xaabbccu32,
+        0xddeeffu32,
+        0x010203u32,
+    )
+    assert p.system_colors
+    assert p.sidebar_size == 2
+    assert p.always_show_scrollbars
+    assert p.accent_rgb == .Some(0x112233u32)
+    assert p.focus_rgb == .Some(0x445566u32)
+    assert p.selection_rgb == .Some(0x778899u32)
+    assert p.selection_foreground_rgb == .Some(0xaabbccu32)
+    assert p.highlight_rgb == .Some(0xddeeffu32)
+    assert p.highlight_foreground_rgb == .Some(0x010203u32)
 }
 
 test "actual AppKit bridge is available read-only" {
@@ -204,6 +252,18 @@ priv fn post_system_colors() needs { GlassTestEvents } {
     }
 }
 
+priv fn post_layout_notification(notification: std.ffi.CStr) needs { GlassTestEvents } {
+    match GlassTestEvents.pool_push() {
+        .Some(token) => {
+            defer GlassTestEvents.pool_pop(token)
+            let .Some(name) = GlassTestEvents.make_string(GlassTestEvents.string_class(), notification) else { return }
+            let center = GlassTestEvents.default_center(GlassTestEvents.notification_center_class())
+            GlassTestEvents.post(center, name, .None)
+        }
+        .None => {}
+    }
+}
+
 priv fn post_workspace_accessibility() needs { GlassTestEvents } {
     match GlassTestEvents.pool_push() {
         .Some(token) => {
@@ -242,6 +302,28 @@ test "native snapshot, flags, and individual color slots agree" {
     }
 }
 
+test "native snapshot exposes effective sidebar size and scroll bar preference" {
+    provide { glass.GlassMac } {
+        let flags = glass.mac_flags()
+        assert (flags & glass.FLAG_AVAILABLE) != 0u64
+        let code = flags & glass.FLAG_SIDEBAR_SIZE_MASK
+        assert code == glass.FLAG_SIDEBAR_SMALL || code == glass.FLAG_SIDEBAR_MEDIUM || code == glass.FLAG_SIDEBAR_LARGE
+        let p = glass.snapshot()
+        assert p.system_colors
+        assert p.sidebar_size <= 2
+        if code == glass.FLAG_SIDEBAR_SMALL {
+            assert p.sidebar_size == 0
+        } else if code == glass.FLAG_SIDEBAR_MEDIUM {
+            assert p.sidebar_size == 1
+        } else {
+            assert p.sidebar_size == 2
+        }
+        assert p.always_show_scrollbars == ((flags & glass.FLAG_SCROLLBARS_ALWAYS) != 0u64)
+        assert p.accent_rgb.is_some() && p.focus_rgb.is_some() && p.selection_rgb.is_some()
+        assert p.selection_foreground_rgb.is_some() && p.highlight_rgb.is_some() && p.highlight_foreground_rgb.is_some()
+    }
+}
+
 test "watcher observes system notifications, drains the pipe, and restarts cleanly" {
     provide { glass.GlassMac, GlassTestEvents } {
         assert glass.watch_drain() == -1i32
@@ -263,6 +345,21 @@ test "watcher observes system notifications, drains the pipe, and restarts clean
         assert glass.watch_drain() > 0i32
         glass.watch_stop()
         assert glass.watch_drain() == -1i32
+    }
+}
+
+test "preferred scroller style and app activation independently wake the watcher" {
+    provide { glass.GlassMac, GlassTestEvents } {
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        defer glass.watch_stop()
+        let _ = glass.watch_drain()
+        post_layout_notification(std.ffi.cstr_static("NSPreferredScrollerStyleDidChangeNotification"))
+        assert glass.watch_drain() > 0i32
+        assert glass.watch_drain() == 0i32
+        post_layout_notification(std.ffi.cstr_static("NSApplicationDidBecomeActiveNotification"))
+        assert glass.watch_drain() > 0i32
+        assert glass.watch_drain() == 0i32
     }
 }
 

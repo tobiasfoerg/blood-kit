@@ -124,7 +124,8 @@ static bool glass_fixture_is_glass_name(NSNotificationName name) {
     if (name == nil) return false;
     return [name isEqualToString:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification]
         || [name isEqualToString:NSSystemColorsDidChangeNotification]
-        || [name isEqualToString:@"AppleInterfaceThemeChangedNotification"];
+        || [name isEqualToString:NSApplicationDidBecomeActiveNotification]
+        || [name isEqualToString:NSPreferredScrollerStyleDidChangeNotification];
 }
 
 static Method failingGetter;
@@ -203,22 +204,17 @@ int32_t glass_fixture_hooks_install(void) {
         if (g_fixture_captured == nil) g_fixture_captured = [[NSMutableArray alloc] init];
         SEL selectorAdd = @selector(addObserver:selector:name:object:);
         Method center = class_getInstanceMethod([NSNotificationCenter class], selectorAdd);
-        Method distributed = class_getInstanceMethod([NSDistributedNotificationCenter class], selectorAdd);
         Method kvo = class_getInstanceMethod([NSObject class], @selector(addObserver:forKeyPath:options:context:));
         if (!center || !kvo || g_fixture_captured == nil) return 0;
 
         Method seen[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
         int seen_count = 0;
         glass_fixture_hook_method_once(center, seen, &seen_count);
-        glass_fixture_hook_method_once(distributed, seen, &seen_count);
         glass_fixture_hook_method_once(
             class_getInstanceMethod([[NSNotificationCenter defaultCenter] class], selectorAdd),
             seen, &seen_count);
         glass_fixture_hook_method_once(
             class_getInstanceMethod([[[NSWorkspace sharedWorkspace] notificationCenter] class], selectorAdd),
-            seen, &seen_count);
-        glass_fixture_hook_method_once(
-            class_getInstanceMethod([[NSDistributedNotificationCenter defaultCenter] class], selectorAdd),
             seen, &seen_count);
 
         GlassFixtureKVOImp kvo_orig = (GlassFixtureKVOImp)method_getImplementation(kvo);

@@ -59,6 +59,7 @@ pub fn toggle_row_named<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str
             v.decorative()
             let track_style = v.style(ui.Style {
                 corners: .Capsule
+                glass: if solid(p) || !enabled { .Flat } else { .Pill }
                 bg: .Some(if checked { color(accent(p)) } else { color(line(p)) })
                 border: .Some(fg.with_alpha(if p.high_contrast { 0.52 } else if p.dark { 0.14 } else { 0.09 }))
                 border_w: if p.high_contrast { 1.0 } else { 0.5 }
@@ -122,7 +123,7 @@ pub fn checkbox_with_icon<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: s
             v.decorative()
             let box_style = v.style(ui.Style {
                 radius: 4.0
-                border_w: if checked { 0.0 } else { if p.high_contrast { 2.0 } else { 1.5 } }
+                border_w: if p.high_contrast { 2.0 } else if checked { 0.0 } else { 1.5 }
                 border: .Some(border)
                 bg: .Some(box_bg)
                 focus_for: if enabled { action_id } else { ui.Id.none() }
@@ -139,48 +140,48 @@ pub fn checkbox_with_icon<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: s
     }
 }
 
+/// Blood's lit capsule shader. Keep the hit box and keyboard anchor on the
+/// button itself. Only a prominent action takes the control accent.
+priv fn bezel(p: Prefs, kind: ButtonKind, enabled: bool) -> ui.Style {
+    let base = color(if p.dark { 0x48484b } else { 0xe9e9eb })
+    let bg = if !enabled { base } else { match kind {
+        .Primary => color(accent(p))
+        .Normal => base
+        .Destructive => color(if p.dark { 0x5c2421 } else { 0xffe5e3 })
+    } }
+    let fg = if !enabled { color(secondary(p)) } else { match kind {
+        .Primary => contrast_ink(accent(p))
+        .Normal => color(ink(p))
+        .Destructive => color(if p.dark { 0xffb4ae } else { 0xa42018 })
+    } }
+    // Move prominent fills away from their text color, including light accents.
+    let toward = if kind == .Primary {
+        color(if fg == color(0xffffff) { 0x000000 } else { 0xffffff })
+    } else { color(ink(p)) }
+    let lit = enabled && !solid(p)
+    ui.Style {
+        corners: .Capsule
+        glass: if lit { .Pill } else { .Flat }
+        glass_rim: if lit { .Some(ui.GlassRim { width: 1.0, sheen: 1.0, corner: 0.8, glow: 0.10 }) } else { .None }
+        color: .Some(fg)
+        bg: .Some(if lit && kind == .Normal { bg.with_alpha(0.82) } else { bg })
+        hover_bg: if enabled { .Some(bg.mix_srgb(toward, 0.07)) } else { .None }
+        pressed_bg: if enabled { .Some(bg.mix_srgb(toward, 0.16)) } else { .None }
+        border: .Some(if p.high_contrast { color(ink(p)) } else if lit { color(0xffffff).with_alpha(if p.dark { 0.30 } else { 0.9 }) } else { color(ink(p)).with_alpha(0.17) })
+        border_w: if p.high_contrast { 2.0 } else { 0.5 }
+        pressed_border: if enabled { .Some(color(focus(p))) } else { .None }
+        opacity: if enabled || p.high_contrast { 1.0 } else { DISABLED_OPACITY }
+    }
+}
+
 /// A button with explicit visual kind and genuinely inert disabled rendering.
 pub fn button<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, kind: ButtonKind, enabled: bool, move msg: Msg) {
-    let base = color(if p.dark { 0x48484a } else { 0xe5e5e5 })
-    let text = color(ink(p))
-    let accent_color = color(accent(p))
-    let destructive = color(if p.dark { 0xffb4ae } else { 0xa42018 })
-    let bg = match kind {
-        .Primary => accent_color
-        .Normal => base
-        .Destructive => if p.dark { color(0x5c2421u32) } else { color(0xffe5e3u32) }
-    }
-    let fg = match kind {
-        .Primary => contrast_ink(accent(p))
-        .Normal => text
-        .Destructive => destructive
-    }
-    let border = if p.high_contrast { color(ink(p)) } else { color(line(p)) }
-    if enabled {
-        let style = v.style(ui.Style {
-            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
-            color: .Some(fg)
-            bg: .Some(bg)
-            border: .Some(if p.high_contrast { border } else { ui.Color.clear() })
-            border_w: if p.high_contrast { 2.0 } else { 1.5 }
-            pressed_border: .Some(color(focus(p)))
-            radius: 6.0
-            pad: ui.Insets.xy(12.0, 3.0)
-            focus_for: v.scope_id().child(key)
-        })
-        v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, move msg)
-    } else {
-        let style = v.style(ui.Style {
-            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
-            color: .Some(color(secondary(p)))
-            bg: .Some(base)
-            border: .Some(border)
-            border_w: if p.high_contrast { 1.0 } else { 0.0 }
-            radius: 6.0
-            pad: ui.Insets.xy(12.0, 3.0)
-            opacity: if p.high_contrast { 1.0 } else { DISABLED_OPACITY }
-        })
-        v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, move msg)
-        v.describe(ui.DISABLED, "")
-    }
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+        pad: ui.Insets.xy(12.0, 3.0)
+        focus_for: if enabled { v.scope_id().child(key) } else { ui.Id.none() }
+        ..bezel(p, kind, enabled)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, move msg)
+    if !enabled { v.describe(ui.DISABLED, "") }
 }

@@ -78,51 +78,20 @@ priv fn to_file_port(
 )
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs }
     fails { TransportError } {
-    if maximum == 0u64 { fail .InvalidLimit }
     validate_limits(maximum, timeout_ms)?
     validate_path(path)?
     let _ = validate_origin(origin)?
     if destination.is_empty() { fail .Io }
-    let opened: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.open_mode_os(
-            std.path.OsPath.from_str(destination), .CreateNew, 384u32)?)
-    } catch { err => Result.Err(err) }
-    let fd: std.os.Fd = match opened {
-        .Ok(value) => value,
-        .Err(_) => fail .Io,
-    }
-    let outcome: Result<(), TransportError> = try {
-        get_with_port(origin, path, port, maximum, timeout_ms,
-            |chunk: [u8]| -> Option<TransportError> {
-                let wrote: Result<(), std.sys.IoError> = try {
-                    std.sys.Fs.write_all(fd, chunk)?
-                    Result.Ok(())
-                } catch { err => Result.Err(err) }
-                match wrote {
-                    .Ok(_) => Option.None,
-                    .Err(_) => Option.Some { value: TransportError.Io },
-                }
-            },
-            |received: u64, expected: u64| -> bool {
-                if received == 0u64 { true } else { on_progress(received, expected) }
-            })?
-        let synced: Result<(), TransportError> = try {
-            std.sys.Fs.sync(fd, .Stable)?
-            Result.Ok(())
-        } catch { _ => Result.Err(TransportError.Io) }
-        match synced {
-            .Ok(_) => Result.Ok(()),
-            .Err(err) => Result.Err(err),
-        }
-    } catch { err => Result.Err(err) }
-    std.sys.Fs.close_quiet(fd)
-    match outcome {
-        .Ok(_) => (),
-        .Err(err) => {
-            std.sys.Fs.remove(destination) ?? ()
-            fail err
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination), .CreateNew, 384u32) ?? fail .Io
+    errdefer { std.sys.Fs.remove(destination) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    get_with_port(origin, path, port, maximum, timeout_ms,
+        |chunk| {
+            std.sys.Fs.write_all(fd, chunk) ?? return .Some(TransportError.Io)
+            .None
         },
-    }
+        |received, expected| received == 0 || on_progress(received, expected))?
+    std.sys.Fs.sync(fd, .Stable) ?? fail .Io
 }
 
 priv fn validate_origin(origin: str) -> (str, tls.ServerName) fails { TransportError } {
@@ -140,13 +109,7 @@ priv fn validate_origin(origin: str) -> (str, tls.ServerName) fails { TransportE
             if !ok { fail .InvalidOrigin }
         }
     }
-    let parsed: Option<tls.ServerName> = try {
-        Option.Some { value: tls.ServerName.parse(host)? }
-    } catch { tls.BadServerName { .. } => Option.None }
-    let name: tls.ServerName = match parsed {
-        .Some(value) => value,
-        .None => fail .InvalidOrigin,
-    }
+    let name = tls.ServerName.parse(host) ?? fail .InvalidOrigin
     (host, name)
 }
 
@@ -181,46 +144,31 @@ priv fn check_state(deadline: u64) needs { std.sys.Clock } fails { TransportErro
     if std.sys.Clock.now() >= deadline { fail .Timeout }
 }
 
-@derive(Copy)
-priv enum WaitOutcome { Ready, TimedOut, Cancelled }
-
 priv fn wait_ready(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     fd: std.os.BorrowedFd,
     want: std.sys.Interest,
     deadline: u64,
-) -> WaitOutcome
+)
     needs { std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
     loop {
-        if std.tasks.scope_cancelled() { return .Cancelled }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
         let now: u64 = std.sys.Clock.now()
-        if now >= deadline { return .TimedOut }
+        if now >= deadline { fail .Timeout }
         let left: u64 = deadline - now
         let slice: u64 = if left > POLL_SLICE_NS { POLL_SLICE_NS } else { left }
-        let changed: bool = try {
-            std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
-            true
-        } catch {
-            err => {
-                if is_eintr(err) {
-                    false
-                } else if std.tasks.scope_cancelled() {
-                    return .Cancelled
-                } else {
-                    fail .Io
-                }
-            },
+        std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want) catch { err => {
+            if is_eintr(err) { continue }
+            if std.tasks.scope_cancelled() { fail .Cancelled }
+            fail .Io
+        } }
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(slice)) catch {
+            err => if is_eintr(err) { 0u64 } else { fail .Io }
         }
-        if !changed { continue }
-        let n: u64 = try {
-            std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
-        } catch {
-            err => if is_eintr(err) { 0u64 } else { fail .Io },
-        }
-        if std.tasks.scope_cancelled() { return .Cancelled }
-        if n > 0u64 { return .Ready }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if n > 0u64 { return }
     }
 }
 
@@ -245,81 +193,26 @@ priv fn connect_socket(
 ) -> (std.os.Fd, std.sys.Poller, Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
-    let poll: std.sys.Poller = try {
-        std.sys.Poll.open()?
-    } catch { _ => fail .Io }
-    let started: std.os.TcpConnectStart = try {
-        std.sys.Net.connect_start(addr)?
-    } catch {
-        _ => {
-            close_poll_quiet(mut poll)
+    let poll = std.sys.Poll.open() ?? fail .Io
+    errdefer close_poll_quiet(mut poll)
+    let started = std.sys.Net.connect_start(addr) ?? fail .Connect
+    let (fd, pending) = match started {
+        .Connected { fd } => (fd, false)
+        .InProgress { fd } => (fd, true)
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let events: Vec<std.sys.PollEvent> = []
+    let want = if pending { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Net.set_nonblocking(fd, true) ?? fail .Io
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, want) ?? fail .Io
+    if pending {
+        wait_ready(mut poll, mut events, fd.borrow(), want, deadline)?
+        std.sys.Net.connect_finish(fd) catch { _ => {
+            check_state(deadline)?
             fail .Connect
-        },
+        } }
     }
-    match started {
-        .Connected { fd } => {
-            let reg: Option<TransportError> = try {
-                std.sys.Net.set_nonblocking(fd, true)?
-                std.sys.Poll.register_fd(
-                    mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-                Option.None
-            } catch { _ => Option.Some(TransportError.Io) }
-            if reg is .Some(err) {
-                std.sys.Net.close_quiet(fd)
-                close_poll_quiet(mut poll)
-                fail err
-            }
-            (fd, poll, [])
-        },
-        .InProgress { fd } => {
-            let events: Vec<std.sys.PollEvent> = []
-            let reg: Option<TransportError> = try {
-                std.sys.Net.set_nonblocking(fd, true)?
-                std.sys.Poll.register_fd(
-                    mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
-                Option.None
-            } catch { _ => Option.Some(TransportError.Io) }
-            if reg is .Some(err) {
-                std.sys.Net.close_quiet(fd)
-                close_poll_quiet(mut poll)
-                fail err
-            }
-            let waited: Result<WaitOutcome, TransportError> = try {
-                Result.Ok(wait_ready(mut poll, mut events, fd.borrow(), std.sys.Interest.of(.Writable), deadline)?)
-            } catch { err => Result.Err(err) }
-            match waited {
-                .Ok(.Ready) => {
-                    let done: Option<TransportError> = try {
-                        std.sys.Net.connect_finish(fd)?
-                        Option.None
-                    } catch {
-                        err => if std.tasks.scope_cancelled() { Option.Some(TransportError.Cancelled) } else if std.sys.Clock.now() >= deadline { Option.Some(TransportError.Timeout) } else { Option.Some(TransportError.Connect) }
-                    }
-                    if done is .Some(err) {
-                        std.sys.Net.close_quiet(fd)
-                        close_poll_quiet(mut poll)
-                        fail err
-                    }
-                    (fd, poll, move events)
-                },
-                .Ok(.TimedOut) => {
-                    std.sys.Net.close_quiet(fd)
-                    close_poll_quiet(mut poll)
-                    fail .Timeout
-                },
-                .Ok(.Cancelled) => {
-                    std.sys.Net.close_quiet(fd)
-                    close_poll_quiet(mut poll)
-                    fail .Cancelled
-                },
-                .Err(err) => {
-                    std.sys.Net.close_quiet(fd)
-                    close_poll_quiet(mut poll)
-                    fail err
-                },
-            }
-        },
-    }
+    (fd, poll, move events)
 }
 
 priv fn tls_open(
@@ -331,38 +224,17 @@ priv fn tls_open(
 ) -> tls.io.Stream
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { TransportError } {
-    let configured: Option<TransportError> = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        Option.None
-    } catch { _ => Option.Some(TransportError.Io) }
-    if configured is .Some(err) {
-        std.sys.Net.close_quiet(fd)
-        fail err
-    }
-    let roots_res: Result<tls.TrustStore, tls.Error> = try {
-        Result.Ok(tls.TrustStore.system()?)
-    } catch { err => Result.Err(err) }
-    let roots: tls.TrustStore = match roots_res {
-        .Ok(r) => r,
-        .Err(err) => {
-            std.sys.Net.close_quiet(fd)
-            fail match err {
-                tls.Error.Io { .. } => TransportError.Io,
-                _ => TransportError.Tls,
-            }
-        },
-    }
-    let seed_vec: Vec<u8> = try {
-        std.sys.Random.bytes(32u64)?
-    } catch {
-        _ => {
-            std.sys.Net.close_quiet(fd)
-            fail .Io
-        },
-    }
-    if seed_vec.len() != 32u64 {
-        std.sys.Net.close_quiet(fd)
-        fail .Io
+    // connect_socket already made the socket nonblocking. The handshake
+    // takes ownership once its configuration is complete.
+    let (roots, seed_vec) = {
+        errdefer std.sys.Net.close_quiet(move fd)
+        let roots = tls.TrustStore.system() catch {
+            tls.Error.Io { .. } => fail .Io
+            _ => fail .Tls
+        }
+        let bytes = std.sys.Random.bytes(32) ?? fail .Io
+        if bytes.len() != 32 { fail .Io }
+        (roots, move bytes)
     }
     let seed: [u8; 32] = [0u8; 32]
     for i in 0..32u64 { seed[i] = seed_vec[i] }
@@ -375,48 +247,26 @@ priv fn tls_open(
     let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
     for i in 0..32u64 { seed[i] = 0u8 }
     loop {
-        let pre: Option<TransportError> = try {
-            check_state(deadline)?
-            Option.None
-        } catch { err => Option.Some(err) }
-        if pre is .Some(err) {
+        check_state(deadline) catch { err => {
             hs.close()
             fail err
-        }
-        let advanced: Result<tls.io.Drive, tls.Error> = try {
-            Result.Ok(hs.advance()?)
-        } catch { err => Result.Err(err) }
+        } }
+        let advanced = hs.advance() catch { err => fail map_handshake_error(err) }
         match advanced {
-            .Ok(tls.io.Drive.Open { stream }) => return stream,
-            .Ok(tls.io.Drive.Waiting { hs: next }) => {
+            .Open { stream } => return stream,
+            .Waiting { hs: next } => {
                 let want: std.sys.Interest = if next.wants_write() {
                     std.sys.Interest.of(.Writable)
                 } else {
                     std.sys.Interest.of(.Readable)
                 }
-                let waited: Result<WaitOutcome, TransportError> = try {
-                    Result.Ok(wait_ready(mut poll, mut events, next.borrow_fd(), want, deadline)?)
-                } catch { err => Result.Err(err) }
-                match waited {
-                    .Ok(.Ready) => {
-                        hs = next
-                        continue
-                    },
-                    .Ok(.TimedOut) => {
-                        next.close()
-                        fail .Timeout
-                    },
-                    .Ok(.Cancelled) => {
-                        next.close()
-                        fail .Cancelled
-                    },
-                    .Err(err) => {
-                        next.close()
-                        fail err
-                    },
-                }
+                wait_ready(mut poll, mut events, next.borrow_fd(), want, deadline) catch { err => {
+                    next.close()
+                    fail err
+                } }
+                hs = next
+                continue
             },
-            .Err(err) => fail map_handshake_error(err),
         }
     }
 }
@@ -425,8 +275,7 @@ priv fn tls_open(
 /// available. Each of `attempts_left` addresses gets an equal slice.
 priv fn fair_attempt_deadline(now: u64, deadline: u64, attempts_left: u64) -> u64 {
     if attempts_left == 0u64 || now >= deadline { return now }
-    let share: u64 = (deadline - now) / attempts_left
-    if share == 0u64 { now } else { now + share }
+    now + (deadline - now) / attempts_left
 }
 
 priv fn dial(
@@ -438,60 +287,29 @@ priv fn dial(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { TransportError } {
     check_state(deadline)?
-    let addrs: Vec<str> = try {
-        std.sys.Dns.resolve(host)?
-    } catch { _ => fail .Dns }
+    let addrs = std.sys.Dns.resolve(host) ?? fail .Dns
     check_state(deadline)?
     if addrs.len() == 0u64 { fail .Dns }
     let targets: Vec<std.sys.SocketAddr> = []
     for addr_text in addrs {
         check_state(deadline)?
-        let ip_res: Result<std.sys.IpAddr, std.Malformed> = try {
-            Result.Ok(std.sys.IpAddr.parse(addr_text)?)
-        } catch { err => Result.Err(err) }
-        match ip_res {
-            .Ok(ip) => targets.push(std.sys.SocketAddr.from_ip(ip, port)),
-            .Err(_) => continue,
-        }
+        let ip = std.sys.IpAddr.parse(addr_text) ?? continue
+        targets.push(std.sys.SocketAddr.from_ip(ip, port))
     }
     if targets.len() == 0u64 { fail .Connect }
-    let index: u64 = 0u64
-    while index < targets.len() {
+    for index in 0..targets.len() {
         check_state(deadline)?
-        let target: std.sys.SocketAddr = match targets.get_cloned(index) {
-            .Some(value) => value,
-            .None => fail .Connect,
-        }
         let now: u64 = std.sys.Clock.now()
         let attempt_deadline: u64 = fair_attempt_deadline(now, deadline, targets.len() - index)
         if attempt_deadline <= now { fail .Timeout }
-        let connected: Result<(std.os.Fd, std.sys.Poller, Vec<std.sys.PollEvent>), TransportError> = try {
-            Result.Ok(connect_socket(target, attempt_deadline)?)
-        } catch { err => Result.Err(err) }
-        match connected {
-            .Ok(pair) => {
-                let (fd, poll, events) = pair
-                let opened: Result<tls.io.Stream, TransportError> = try {
-                    Result.Ok(tls_open(move fd, name.clone(), deadline, mut poll, mut events)?)
-                } catch { err => Result.Err(err) }
-                match opened {
-                    .Ok(stream) => return (stream, poll, events),
-                    .Err(err) => {
-                        close_poll_quiet(mut poll)
-                        fail err
-                    },
-                }
-            },
-            .Err(err) => match err {
-                .Timeout => {
-                    if std.sys.Clock.now() >= deadline { fail .Timeout }
-                    index += 1u64
-                },
-                .Cancelled => fail .Cancelled,
-                .Io => fail .Io,
-                _ => index += 1u64,
-            },
+        let (fd, poll, events) = connect_socket(targets[index], attempt_deadline) catch {
+            TransportError.Connect => continue
+            TransportError.Timeout => if std.sys.Clock.now() >= deadline { fail .Timeout } else { continue }
+            err => fail err
         }
+        errdefer close_poll_quiet(mut poll)
+        let stream = tls_open(move fd, name, deadline, mut poll, mut events)?
+        return (stream, poll, events)
     }
     check_state(deadline)?
     fail .Connect
@@ -863,16 +681,7 @@ priv fn transport_exchange(
                 if n == 0u64 { fail .Io }
                 sent += n
             },
-            .Blocked => {
-                let waited: WaitOutcome = try {
-                    wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?
-                } catch { err => fail err }
-                match waited {
-                    .Ready => (),
-                    .TimedOut => fail .Timeout,
-                    .Cancelled => fail .Cancelled,
-                }
-            },
+            .Blocked => wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?,
             .Ended => fail .Io,
             .Failed { error } => fail map_wire_error(error),
         }
@@ -882,16 +691,7 @@ priv fn transport_exchange(
         check_state(deadline)?
         match stream.flush() {
             tls.io.Flush.Done => break,
-            tls.io.Flush.Pending => {
-                let waited: WaitOutcome = try {
-                    wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?
-                } catch { err => fail err }
-                match waited {
-                    .Ready => (),
-                    .TimedOut => fail .Timeout,
-                    .Cancelled => fail .Cancelled,
-                }
-            },
+            tls.io.Flush.Pending => wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?,
             tls.io.Flush.Failed { error } => fail map_wire_error(error),
         }
     }
@@ -906,8 +706,7 @@ priv fn transport_exchange(
         check_state(deadline)?
         let (next_stream, flow) = stream.read(mut rx)
         stream = next_stream
-        if std.tasks.scope_cancelled() { fail .Cancelled }
-        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        check_state(deadline)?
         match flow {
             .Moved { .. } => {
                 if head is .None {
@@ -929,10 +728,7 @@ priv fn transport_exchange(
                     }
                 }
                 if head is .Some(_) {
-                    let done: bool = try {
-                        pump_body(mut rx, mut phase, mut received, expected, maximum, on_chunk, on_progress)?
-                    } catch { err => fail err }
-                    if done { return }
+                    if pump_body(mut rx, mut phase, mut received, expected, maximum, on_chunk, on_progress)? { return }
                 }
             },
             .Blocked => {
@@ -944,14 +740,7 @@ priv fn transport_exchange(
                 }
                 let want: std.sys.Interest = std.sys.Interest.of(.Readable)
                 if stream.wants_write() { want = want.with(.Writable) }
-                let waited: WaitOutcome = try {
-                    wait_ready(mut poll, mut events, stream.borrow_fd(), want, deadline)?
-                } catch { err => fail err }
-                match waited {
-                    .Ready => (),
-                    .TimedOut => fail .Timeout,
-                    .Cancelled => fail .Cancelled,
-                }
+                wait_ready(mut poll, mut events, stream.borrow_fd(), want, deadline)?
             },
             .Ended => fail .Framing,
             .Failed { error } => fail map_wire_error(error),

@@ -1,7 +1,24 @@
 namespace glass
 
-/// Match this width in the host's unified toolbar (zero material when solid).
+/// Default width in points, including the sidebar insets.
 pub const SETTINGS_SIDEBAR: f32 = 216.0
+
+/// One scale for source-list labels and their adjacent symbols. Keep the
+/// sidebar width and the inset around each tile independent of the scale.
+@derive(Copy)
+pub struct SidebarMetrics {
+    pub tile: f32
+    pub label: f32
+    pub row: f32
+}
+
+pub fn sidebar_metrics(p: Prefs) -> SidebarMetrics {
+    match p.sidebar_size {
+        0 => SidebarMetrics { tile: 16.0, label: 12.0, row: 28.0 }
+        2 => SidebarMetrics { tile: 24.0, label: 14.0, row: 36.0 }
+        _ => SidebarMetrics { tile: 20.0, label: 13.0, row: 32.0 }
+    }
+}
 
 /// The host owns history and the current page. Give each detail viewport a stable key.
 pub fn settings_page<Msg>(
@@ -18,7 +35,26 @@ pub struct SettingsLayout {
     pub material: bool = true
 }
 
-/// Keep the material width in sync with the unified toolbar specification.
+priv fn uses_material(p: Prefs, layout: SettingsLayout) -> bool {
+    p.unified && layout.material && !solid(p)
+}
+
+/// Pass the same preferences and layout to the window and its settings page.
+/// Choose unified chrome before opening; the material width can change live.
+pub fn settings_window(p: Prefs, layout: SettingsLayout, initial: ui.app.Size) -> ui.app.WindowSpec {
+    let width = if uses_material(p, layout) { layout.sidebar } else { 0.0 }
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: initial
+            min: .Some(ui.app.Size.new(560.0, 360.0))
+            toolbar: if p.unified { .Unified { sidebar_w: width } } else { .None }
+        }
+        theme: if p.dark { .Dark } else { .Light }
+        motion: if p.reduced_motion { .Reduced } else { .Full }
+    }
+}
+
+/// Use a custom sidebar width or turn off the sidebar material.
 pub fn settings_page_with<Msg>(
     mut v: ui.View<Msg>, key: str, p: Prefs, title: str, page: str,
     can_back: bool, can_forward: bool, move back_msg: Msg, move forward_msg: Msg,
@@ -27,15 +63,16 @@ pub fn settings_page_with<Msg>(
     let panel = color(if p.dark { 0x202020 } else { 0xffffff })
     let tint = wash(p)
     let base = v.style(ui.Style { bg: .Some(if solid(p) { panel } else { ui.Color.over_srgb(panel, tint, tint.a) }) })
+    let translucent = uses_material(p, layout)
     let rail = v.style(ui.Style {
-        bg: .Some(color(if p.dark { 0x292929 } else { 0xededed }).with_alpha(if p.unified && !solid(p) && layout.material { 0.78 } else { 1.0 }))
+        bg: .Some(color(if p.dark { 0x292929 } else { 0xededed }).with_alpha(if translucent { 0.78 } else { 1.0 }))
     })
     let root = v.open_row(key, ui.Box { w: .Fill, h: .Fill, style: base })
     defer v.end(move root)
     let inset = ui.Insets { left: 10.0, right: 10.0, top: 61.0, bottom: 10.0 }
     if p.unified {
         let material = v.open_stack("material", ui.Box { w: .Fixed { pt: layout.sidebar }, h: .Fill })
-        if !solid(p) && layout.material {
+        if translucent {
             let hole = v.style(ui.Style { vibrancy: true })
             v.rect("backing", ui.Box { w: .Fill, h: .Fill, style: hole })
             v.decorative()
@@ -50,6 +87,7 @@ pub fn settings_page_with<Msg>(
     let bar = v.open_row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 53.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) })
     let capsule = v.style(ui.Style {
         corners: .Capsule
+        glass: if solid(p) { .Flat } else { .Pill }
         bg: .Some(color(if p.dark { 0x343434 } else { 0xfafafa }))
         border: .Some(color(line(p)))
         border_w: if p.high_contrast { 1.0 } else { 0.5 }
@@ -80,6 +118,7 @@ priv fn history_button<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str,
         color: .Some(ui.Color.clear())
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(fg.with_alpha(if enabled { 0.08 } else { 0.0 }))
+        pressed_bg: .Some(fg.with_alpha(if enabled { 0.15 } else { 0.0 }))
         border: .Some(ui.Color.clear())
         border_w: if p.high_contrast { 2.0 } else { 1.5 }
         pressed_border: .Some(color(focus(p)))
@@ -92,11 +131,12 @@ priv fn history_button<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str,
 }
 
 priv fn settings_destination<Msg>(mut v: ui.View<Msg>, item: Item, p: Prefs, selected: bool, move msg: Msg) {
+    let m = sidebar_metrics(p)
     let fg = color(if selected { selection_foreground(p) } else { ink(p) })
     let bg = color(selection(p)).with_alpha(if selected { 1.0 } else { 0.0 })
     let style = v.style(ui.Style {
-        font: ui.Font.aligned(13.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left)
-        pad: ui.Insets { left: 39.0, right: 8.0, top: 8.0, bottom: 8.0 }
+        font: ui.Font.aligned(m.label, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left)
+        pad: ui.Insets { left: m.tile + 19.0, right: 8.0, top: (m.row - m.label - 3.0) * 0.5, bottom: (m.row - m.label - 3.0) * 0.5 }
         radius: 8.0
         bg: .Some(bg)
         hover_bg: .Some(if selected || !item.enabled { bg } else { fg.with_alpha(0.08) })
@@ -112,7 +152,8 @@ priv fn settings_destination<Msg>(mut v: ui.View<Msg>, item: Item, p: Prefs, sel
     // Key routes attach to the action before its decorative tile is emitted.
 }
 
-priv fn destination_icon<Msg>(mut v: ui.View<Msg>, name: str, enabled: bool) {
+priv fn destination_icon<Msg>(mut v: ui.View<Msg>, p: Prefs, name: str, enabled: bool) {
+    let size = sidebar_metrics(p).tile
     let rgb: u32 = match name {
         "gear" | "gearshape" | "gearshape.fill" => 0x8e8e93
         "bell" | "bell.fill" | "calendar" => 0xe84545
@@ -123,8 +164,8 @@ priv fn destination_icon<Msg>(mut v: ui.View<Msg>, name: str, enabled: bool) {
     let tile = v.style(ui.Style { bg: .Some(color(rgb)), radius: 5.0, opacity: if enabled { 1.0 } else { 0.55 } })
     v.row("tile", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
         v.decorative()
-        v.stack("background", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: tile }) { mut v =>
-            v.system_symbol("symbol", if name.is_empty() { "circle.fill" } else { name }, 20.0, 13.0, 1, .Color { color: color(0xffffff) })
+        v.stack("background", ui.Box { style: tile, ..ui.Box.fixed(size, size) }) { mut v =>
+            v.system_symbol("symbol", if name.is_empty() { "circle.fill" } else { name }, size, size * 0.65, 1, .Color { color: color(0xffffff) })
             v.decorative()
         }
     }

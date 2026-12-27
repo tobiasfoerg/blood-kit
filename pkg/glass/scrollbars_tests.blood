@@ -1,0 +1,248 @@
+namespace glass.scrollbars_tests
+
+@derive(Copy)
+priv enum Event {
+    Scroll(glass.ScrollbarEvent)
+    Other
+}
+
+priv struct Model {
+    prefs: glass.Prefs = glass.Prefs { reduced_motion: true }
+    bars: glass.Scrollbars = glass.Scrollbars.new()
+    rows: u64 = 18
+}
+
+priv fn sb_list() -> ui.Id { ui.key("root").child("list") }
+priv fn sb_overlay() -> ui.Id { ui.key("root").child("__glass_scrollbars") }
+priv fn sb_row(index: u64) -> ui.Id { sb_list().child("row-$index") }
+
+priv fn paint(m: Model, mut v: ui.View<Event>) {
+    let p = m.prefs
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut root| {
+        root.scroll("list", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 4.0
+            pad: ui.Insets.xy(10.0, 8.0)
+        }, |mut list| {
+            for i in 0..m.rows {
+                glass.destination(mut list, "row-$i", p, "Row $i", false, true, Event.Other)
+            }
+        })
+        m.bars.overlay(p, mut root, |e| Event.Scroll(e))
+    })
+}
+
+priv fn on(mut m: Model, move ev: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    match move ev {
+        .Scroll(event) => m.bars.event(event, mut cmds, |e| Event.Scroll(e))
+        .Other => {}
+    }
+    cmds
+}
+
+priv fn refresh(mut m: Model, mut scene: ui.Scene<Event>, mut win: ui.Window) {
+    let dirty = m.bars.sync(m.prefs, mut scene)
+    if dirty { scene.invalidate() }
+    let _ = scene.step_with(m, mut win, ui.OutlineText {}, paint)
+}
+
+priv fn send(mut m: Model, mut scene: ui.Scene<Event>, mut win: ui.Window, move ev: ui.Input) {
+    scene.input_with(mut m, ev, paint, on)
+    refresh(mut m, mut scene, mut win)
+}
+
+priv fn tick(mut m: Model, mut scene: ui.Scene<Event>, mut win: ui.Window, now_ns: u64) {
+    send(mut m, mut scene, mut win, .Tick { now_ns })
+}
+
+test "persistent scrollbars draw only for overflowing viewports at cached geometry" {
+    let p = glass.Prefs { always_show_scrollbars: true, reduced_motion: true }
+    let m = Model { prefs: p }
+    let scene = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(m, mut win, ui.OutlineText {}, paint)
+    refresh(mut m, mut scene, mut win)
+    let list = sb_list()
+    assert m.bars.len() == 1
+    assert m.bars.is_visible(p, list)
+    let .Some(track) = m.bars.track_rect(list) else { assert false; return }
+    let .Some(thumb) = m.bars.thumb_rect(list) else { assert false; return }
+    assert track.h > 200.0 && thumb.h >= 28.0 && thumb.h < track.h
+    assert (thumb.y - track.y).abs() < 0.01
+    assert track.x + track.w <= 420.0 && track.x + track.w > 400.0
+    assert scene.slab.shown.find(sb_overlay()).is_some()
+    let track_id = sb_overlay().child("bar").index(list.bits).child("track")
+    let .Some(ix) = scene.slab.shown.find(track_id) else { assert false; return }
+    let placed = scene.slab.shown.presented[ix]
+    assert (placed.x - track.x).abs() < 0.01 && (placed.y - track.y).abs() < 0.01
+    assert (placed.w - track.w).abs() < 0.01 && (placed.h - track.h).abs() < 0.01
+
+    let short = Model { prefs: p, rows: 2 }
+    let small = ui.Scene.open<Event>(256, 420.0, 300.0)
+    small.prefer(.Instant)
+    let win2 = ui.Window.headless(.Light)
+    let _ = small.step_with(short, mut win2, ui.OutlineText {}, paint)
+    refresh(mut short, mut small, mut win2)
+    assert short.bars.len() == 0
+    assert small.slab.shown.find(sb_overlay()).is_none()
+}
+
+test "transient scrollbars reveal on scroll and disappear after the hold timeout" {
+    let m = Model {}
+    let p = m.prefs
+    let scene = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(m, mut win, ui.OutlineText {}, paint)
+    refresh(mut m, mut scene, mut win)
+    let list = sb_list()
+    assert !m.bars.is_visible(p, list)
+    assert m.bars.next_timeout_ns(p, 0u64).is_none()
+    tick(mut m, mut scene, mut win, glass.SCROLLBAR_HOLD_NS + 1u64)
+    assert !m.bars.is_visible(p, list)
+    assert scene.slab.shown.find(sb_overlay()).is_none()
+    let .Some(track) = m.bars.track_rect(list) else { assert false; return }
+    let .Some(thumb0) = m.bars.thumb_rect(list) else { assert false; return }
+    let t1 = glass.SCROLLBAR_HOLD_NS + 1u64
+    send(mut m, mut scene, mut win, .Wheel { x: 120.0, y: 140.0, dy: 80.0 })
+    assert scene.scroll_of(list) > 0.0
+    assert m.bars.is_visible(p, list)
+    assert scene.slab.shown.find(sb_overlay()).is_some()
+    assert m.bars.next_timeout_ns(p, t1) == .Some(glass.SCROLLBAR_HOLD_NS)
+    let .Some(thumb1) = m.bars.thumb_rect(list) else { assert false; return }
+    assert thumb1.y > thumb0.y
+    let t2 = t1 + glass.SCROLLBAR_HOLD_NS + 1u64
+    tick(mut m, mut scene, mut win, t2)
+    assert !m.bars.is_visible(p, list)
+
+    let hx = track.x + track.w * 0.5
+    let hy = track.y + 10.0
+    send(mut m, mut scene, mut win, .Move { x: hx, y: hy })
+    assert m.bars.is_visible(p, list)
+    assert m.bars.next_timeout_ns(p, t2) == .None
+    let leave = t2 + 3 * glass.SCROLLBAR_HOLD_NS
+    // No sync during a long stationary hover.
+    scene.input_with(mut m, .Tick { now_ns: leave }, paint, on)
+    send(mut m, mut scene, mut win, .Move { x: -1.0, y: -1.0 })
+    assert m.bars.is_visible(p, list)
+    assert m.bars.next_timeout_ns(p, leave) == .Some(glass.SCROLLBAR_HOLD_NS)
+    tick(mut m, mut scene, mut win, leave + glass.SCROLLBAR_HOLD_NS + 1u64)
+    assert !m.bars.is_visible(p, list)
+}
+
+test "dragging the thumb and pressing the track scroll the target viewport" {
+    let p = glass.Prefs { always_show_scrollbars: true, reduced_motion: true }
+    let m = Model { prefs: p }
+    let scene = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(m, mut win, ui.OutlineText {}, paint)
+    refresh(mut m, mut scene, mut win)
+    let list = sb_list()
+    let .Some(thumb) = m.bars.thumb_rect(list) else { assert false; return }
+    let x = thumb.x + thumb.w * 0.5
+    let y0 = thumb.y + thumb.h * 0.5
+    send(mut m, mut scene, mut win, .Down { x, y: y0 })
+    assert scene.is_dragging()
+    let y1 = y0 + 55.0
+    send(mut m, mut scene, mut win, .Move { x, y: y1 })
+    let moved = scene.scroll_of(list)
+    assert moved > 0.0
+    let .Some(thumb1) = m.bars.thumb_rect(list) else { assert false; return }
+    assert thumb1.y > thumb.y
+    send(mut m, mut scene, mut win, .Up { x, y: y1 })
+    assert !scene.is_dragging()
+    assert (scene.scroll_of(list) - moved).abs() < 0.01
+
+    let .Some(thumb2) = m.bars.thumb_rect(list) else { assert false; return }
+    let x2 = thumb2.x + thumb2.w * 0.5
+    let y2 = thumb2.y + thumb2.h * 0.5
+    send(mut m, mut scene, mut win, .Down { x: x2, y: y2 })
+    send(mut m, mut scene, mut win, .Move { x: x2, y: -200.0 })
+    assert scene.scroll_of(list) == 0.0
+    send(mut m, mut scene, mut win, .Move { x: x2, y: 2000.0 })
+    assert scene.scroll_of(list) > moved
+    let .Some(thumb_end) = m.bars.thumb_rect(list) else { assert false; return }
+    let .Some(track_end) = m.bars.track_rect(list) else { assert false; return }
+    assert (thumb_end.y + thumb_end.h - track_end.y - track_end.h).abs() < 0.01
+    send(mut m, mut scene, mut win, .Up { x: x2, y: 2000.0 })
+
+    let clicked = Model { prefs: p }
+    let scene2 = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene2.prefer(.Instant)
+    let win2 = ui.Window.headless(.Light)
+    let _ = scene2.step_with(clicked, mut win2, ui.OutlineText {}, paint)
+    refresh(mut clicked, mut scene2, mut win2)
+    let .Some(track2) = clicked.bars.track_rect(list) else { assert false; return }
+    let cx = track2.x + track2.w * 0.5
+    let cy = track2.y + track2.h - 4.0
+    send(mut clicked, mut scene2, mut win2, .Down { x: cx, y: cy })
+    send(mut clicked, mut scene2, mut win2, .Up { x: cx, y: cy })
+    assert scene2.scroll_of(list) > 100.0
+}
+
+test "overlay track passes wheel input through and never takes focus or Tab" {
+    let p = glass.Prefs { always_show_scrollbars: true, reduced_motion: true }
+    let m = Model { prefs: p }
+    let scene = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(m, mut win, ui.OutlineText {}, paint)
+    refresh(mut m, mut scene, mut win)
+    let list = sb_list()
+    send(mut m, mut scene, mut win, .Focus { id: sb_row(2) })
+    assert scene.focused() == sb_row(2)
+    let .Some(track) = m.bars.track_rect(list) else { assert false; return }
+    let tx = track.x + track.w * 0.5
+    send(mut m, mut scene, mut win, .Wheel { x: tx, y: track.y + 20.0, dy: 70.0 })
+    assert scene.scroll_of(list) > 0.0
+    assert scene.focused() == sb_row(2)
+    send(mut m, mut scene, mut win, .Down { x: tx, y: track.y + 4.0 })
+    send(mut m, mut scene, mut win, .Up { x: tx, y: track.y + 4.0 })
+    assert scene.focused() == sb_row(2)
+
+    // The overlay's draggable track must not appear in Tab order. Scroll to
+    // the bottom, focus the last row, then wrap Tab to the clipped first row.
+    let m2 = Model { prefs: p }
+    let scene2 = ui.Scene.open<Event>(256, 420.0, 300.0)
+    scene2.prefer(.Instant)
+    let win2 = ui.Window.headless(.Light)
+    let _ = scene2.step_with(m2, mut win2, ui.OutlineText {}, paint)
+    refresh(mut m2, mut scene2, mut win2)
+    send(mut m2, mut scene2, mut win2, .Wheel { x: 120.0, y: 140.0, dy: 2000.0 })
+    send(mut m2, mut scene2, mut win2, .Focus { id: sb_row(17) })
+    assert scene2.control(sb_row(0)).is_none()
+    assert glass.reveal_tab(mut scene2, false)
+    refresh(mut m2, mut scene2, mut win2)
+    assert scene2.focused() == sb_row(0)
+    assert scene2.control(sb_row(0)).is_some()
+    // Reveal leaves the standard 4 pt margin, inside the 8 pt list padding.
+    let .Some(first) = scene2.rect_of(sb_row(0)) else { assert false; return }
+    assert first.y == 4.0 && first.bottom() <= scene2.vp().h
+}
+
+test "scrollbar events arm one shot hold timers and replay without duplicates" {
+    let m = Model {}
+    let cmds = ui.Cmds.new<Event>()
+    m.bars.event(glass.ScrollbarEvent.Drag { scroll: sb_list(), offset: 10.0, grab: 2.0 },
+        mut cmds, |e| Event.Scroll(e))
+    assert cmds.len() == 1
+    let .Some(.After { delay_ns, msg: _ }) = cmds.pop() else { assert false; return }
+    assert delay_ns == glass.SCROLLBAR_HOLD_NS
+    m.bars.event(glass.ScrollbarEvent.Drag { scroll: sb_list(), offset: 12.0, grab: 2.0 },
+        mut cmds, |e| Event.Scroll(e))
+    assert cmds.is_empty()
+    m.bars.event(glass.ScrollbarEvent.Arm { delay_ns: 5_000_000u64 }, mut cmds, |e| Event.Scroll(e))
+    assert cmds.is_empty()
+    m.bars.event(glass.ScrollbarEvent.Timer, mut cmds, |e| Event.Scroll(e))
+    m.bars.event(glass.ScrollbarEvent.Arm { delay_ns: 5_000_000u64 }, mut cmds, |e| Event.Scroll(e))
+    assert cmds.len() == 1
+    let .Some(.After { delay_ns: arm_delay, msg: _ }) = cmds.pop() else { assert false; return }
+    assert arm_delay == 5_000_000u64
+    m.bars.event(glass.ScrollbarEvent.Timer, mut cmds, |e| Event.Scroll(e))
+    assert cmds.is_empty()
+    m.bars.event(glass.ScrollbarEvent.Release { scroll: sb_list() }, mut cmds, |e| Event.Scroll(e))
+    assert cmds.len() == 1
+}

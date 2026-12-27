@@ -840,6 +840,24 @@ test "to_file streams to a private file, reports progress, and removes partial f
         assert chunk_res is .Ok(_)
         assert std.sys.Fs.read_text(dest_chunks)? == "hello world"
         assert got_chunk_progress == [5u64, 11u64]
+
+        // The peer closes after a successful write, before the declared end.
+        // Only the file created for this attempt may be removed.
+        let (short_listener, short_port) = listen_loopback()?
+        let short_raw = std.os.into_raw(move short_listener)
+        let progress: Vec<u64> = []
+        scope {
+            let task = fork {
+                server_run(short_raw, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc", "/x", 0u64, false)
+            }
+            let result = try to_file_port("https://example.test", "/x", short_port, dest_cancel, 64, 3000,
+                |received, _| { progress.push(received); true })
+            assert join_task(move task) == ""
+            assert result is .Err(.Framing)
+        }
+        assert progress == [3u64]
+        assert !std.sys.Fs.exists(dest_cancel)?
+        assert std.sys.Fs.read_text(dest)? == "hello world"
     }
 }
 
