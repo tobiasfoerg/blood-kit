@@ -1,22 +1,10 @@
-# Using the kit
+# Blood kit
 
-Start with the [usage guide](docs/consumer.md). Use the kit’s re-exported
-`rune` types so the app and library share the same Rune revision.
+Keep [Glass](pkg/glass/README.md) and [Updater](pkg/updater/README.md) independent.
+Use Blood 0.0.24 and limit native code to macOS integration.
 
-Read [how preferences update](docs/preferences.md) before wiring appearance
-or accessibility settings. Call `Glass::system(cx)` on each view pass.
-Rune delivers changes and redraws windows; no extra observers are needed.
+Run the [workspace checks](README.md#check-the-kit) sequentially. Keep the
+workspace lock at the root. Never sign, install or publish without approval.
 
-## Contributing
-
-Keep the Rust library and AppKit helper usable from a Git dependency. Both
-crates stay unpublished on registries. Keep generated screenshots, local
-paths, credentials and Tear failure files out of commits.
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing tooling. Use the
-pinned pnpm and Vite+ commands there. Preserve partial staging, leave other
-hooks intact and keep the lockfile in sync. Use Conventional Commits for
-commits and squash titles; describe migrations in a breaking footer.
-
-Check formatting, lint, test and build before pushing. Keep PR data separate
-from executable workflow code. Never publish or tag without explicit approval.
+Use Conventional Commits for commits and squash titles. Follow the
+[release handoff](README.md#release-the-kit); a release PR never authorizes a tag.

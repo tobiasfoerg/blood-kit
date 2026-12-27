@@ -1,0 +1,658 @@
+namespace glass_fixture.tests
+
+@derive(Copy)
+enum Msg {
+    PrefsChanged
+}
+
+struct State {
+    prefs: glass.Prefs = glass.Prefs {}
+    fd: i32 = -1i32
+    wakeups: u64 = 0u64
+    draws_box: u64 = 0u64
+    prefs_box: u64 = 0u64
+}
+
+priv fn box_read_u64(id: u64) -> u64 {
+    let value = std.hot.box_take<u64>(id)
+    std.hot.box_put<u64>(id, value)
+    value
+}
+
+priv fn box_write_u64(id: u64, value: u64) {
+    let _ = std.hot.box_take<u64>(id)
+    std.hot.box_put<u64>(id, value)
+}
+
+priv fn box_read_prefs(id: u64) -> glass.Prefs {
+    let value = std.hot.box_take<glass.Prefs>(id)
+    std.hot.box_put<glass.Prefs>(id, value)
+    value
+}
+
+priv fn box_write_prefs(id: u64, value: glass.Prefs) {
+    let _ = std.hot.box_take<glass.Prefs>(id)
+    std.hot.box_put<glass.Prefs>(id, value)
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Glass subscription fixture", 320.0, 200.0)
+    glass.subscribe(mut sh, s.fd, Msg.PrefsChanged)
+}
+
+priv fn draw(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    box_write_u64(s.draws_box, box_read_u64(s.draws_box) + 1u64)
+    box_write_prefs(s.prefs_box, s.prefs)
+    glass.button(mut v, "probe", s.prefs, if s.prefs.dark { "Dark" } else { "Light" }, .Normal, true, Msg.PrefsChanged)
+}
+
+priv fn update(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { glass.GlassMac } {
+    match msg {
+        .PrefsChanged => {
+            s.prefs = glass.refresh(mut s.fd, s.prefs)
+            s.wakeups += 1u64
+        }
+    }
+}
+
+test "real read-only snapshot is available and off-main calls fail closed" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        assert glass_fixture.Fixture.hooks_reset() == 1i32
+        assert glass.available()
+        let p = glass.snapshot()
+        assert p.system_colors
+        let raw: [u32; 6] = [0u32; 6]
+        let flags = glass.mac_snapshot(mut raw)
+        assert (flags & glass.FLAG_AVAILABLE) != 0u64
+        assert glass.map_colors(flags, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]) == p
+        assert p.accent_rgb.is_some()
+        assert p.focus_rgb.is_some()
+        assert p.selection_rgb.is_some()
+        assert p.selection_foreground_rgb.is_some()
+        assert p.highlight_rgb.is_some()
+        assert p.highlight_foreground_rgb.is_some()
+        let short = [123u32; 5]
+        assert glass.mac_snapshot(mut short) == 0u64 && short[0] == 123u32
+        glass.watch_stop()
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        let _ = glass.watch_drain()
+        assert glass_fixture.Fixture.offmain_run(glass_fixture.Fixture.offmain_callback()) == 1i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() >= 1i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+    }
+}
+
+test "process-local system and workspace notifications plus NSApp appearance KVO wake the watcher" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        assert glass_fixture.Fixture.hooks_reset() == 1i32
+        let _ = glass_fixture.Fixture.appearance_begin()
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        defer glass_fixture.Fixture.appearance_restore()
+        assert glass_fixture.Fixture.fired_theme() == 0i32
+        glass.watch_stop()
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        defer glass.watch_stop()
+        let _ = glass.watch_drain()
+        assert glass_fixture.Fixture.captured_count() == 3i32
+        assert glass_fixture.Fixture.fired_theme() == 0i32
+        let light = glass.snapshot()
+        assert light.system_colors && !light.dark
+        let _ = glass_fixture.Fixture.appearance_set(1i32)
+        assert glass.watch_drain() >= 1i32
+        assert glass_fixture.Fixture.fired_theme() > 0i32
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        assert glass.watch_drain() >= 1i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass_fixture.Fixture.fired_system() == 1i32
+        assert glass.watch_drain() >= 1i32
+        let _ = glass_fixture.Fixture.post_workspace(1i32)
+        assert glass_fixture.Fixture.fired_workspace() == 1i32
+        assert glass.watch_drain() >= 1i32
+        let _ = glass_fixture.Fixture.appearance_set(1i32)
+        assert glass.watch_drain() >= 1i32
+        let dark = glass.snapshot()
+        assert dark.system_colors && dark.dark
+        assert dark != light
+        assert dark.accent_rgb.is_some() && dark.focus_rgb.is_some() && dark.selection_rgb.is_some()
+        assert dark.selection_foreground_rgb.is_some() && dark.highlight_rgb.is_some() && dark.highlight_foreground_rgb.is_some()
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        assert glass.watch_drain() >= 1i32
+        assert glass.snapshot() == light
+        glass.watch_stop()
+        let _ = glass_fixture.Fixture.appearance_restore()
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+    }
+}
+
+test "off-main callback queues to main and stale queued delivery is ignored after restart" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        assert glass_fixture.Fixture.hooks_reset() == 1i32
+        glass.watch_stop()
+        let fd1 = glass.watch_start()
+        assert fd1 >= 0i32
+        let old_count = glass_fixture.Fixture.captured_count()
+        assert old_count == 3i32
+        assert glass_fixture.Fixture.offmain_invoke_captured(0i32) == 1i32
+        assert glass.watch_drain() == 0i32
+        glass.watch_stop()
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        assert glass.watch_drain() == 0i32
+        assert glass_fixture.Fixture.pump_main() == 1i32
+        assert glass.watch_drain() == 0i32
+        assert glass_fixture.Fixture.offmain_invoke_captured(old_count) == 1i32
+        assert glass_fixture.Fixture.pump_main() == 1i32
+        assert glass.watch_drain() == 1i32
+    }
+}
+
+test "watch lifecycle is idempotent, duplicate-free, and leaks neither fds nor observers" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        glass.watch_stop()
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        assert glass.watch_drain() == -1i32
+        glass.watch_stop()
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        assert glass.watch_start() == fd
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        assert glass_fixture.Fixture.captured_count() == 3i32
+        assert glass.watch_drain() == 0i32
+        assert glass.watch_drain() == 0i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass_fixture.Fixture.fired_system() == 1i32
+        assert glass.watch_drain() == 1i32
+        assert glass.watch_drain() == 0i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        assert glass.watch_drain() == -1i32
+        glass.watch_stop()
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass_fixture.Fixture.fired_system() == 1i32
+        assert glass.watch_drain() == -1i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        for _ in 0..3u64 {
+            let _ = glass_fixture.Fixture.hooks_reset()
+            let fd2 = glass.watch_start()
+            assert fd2 >= 0i32
+            assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+            let _ = glass.watch_drain()
+            let _ = glass_fixture.Fixture.post_system(1i32)
+            assert glass_fixture.Fixture.fired_system() == 1i32
+            assert glass.watch_drain() == 1i32
+            glass.watch_stop()
+            assert glass.watch_drain() == -1i32
+            assert glass_fixture.Fixture.open_fd_count() == baseline
+            glass.watch_stop()
+        }
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+    }
+}
+
+test "burst notifications fill the non-blocking pipe without blocking and recover after drain" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        let _ = glass_fixture.Fixture.hooks_reset()
+        glass.watch_stop()
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        defer glass.watch_stop()
+        let _ = glass.watch_drain()
+        let posted = glass_fixture.Fixture.burst(200000i32)
+        assert posted == 200000i32
+        assert glass_fixture.Fixture.fired_system() == 200000i32
+        let full = glass.watch_drain()
+        assert full > 0i32 && full < 200000i32
+        assert glass.watch_drain() == 0i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == 1i32
+    }
+}
+
+test "stale callbacks from an old watcher generation cannot signal a restarted pipe" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        assert glass_fixture.Fixture.hooks_reset() == 1i32
+        glass.watch_stop()
+        let fd1 = glass.watch_start()
+        assert fd1 >= 0i32
+        let gen1 = glass_fixture.Fixture.captured_count()
+        assert gen1 == 3i32
+        let _ = glass.watch_drain()
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == 1i32
+        glass.watch_stop()
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        defer glass.watch_stop()
+        let gen2 = glass_fixture.Fixture.captured_count()
+        assert gen2 == gen1 * 2i32
+        assert glass.watch_drain() == 0i32
+        for i in 0..gen1.to_u64() {
+            assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
+        }
+        assert glass.watch_drain() == 0i32
+        for i in gen1.to_u64()..gen2.to_u64() {
+            assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
+        }
+        assert glass.watch_drain() == 3i32
+        glass.watch_stop()
+        let fd3 = glass.watch_start()
+        assert fd3 >= 0i32
+        let gen3 = glass_fixture.Fixture.captured_count()
+        assert gen3 == gen2 + 3i32
+        for i in gen1.to_u64()..gen2.to_u64() {
+            assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
+        }
+        assert glass.watch_drain() == 0i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == 1i32
+    }
+}
+
+test "failed application and center lookups leave no open pipe or published watcher" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass.watch_start() >= 0i32
+        glass.watch_stop()
+        defer glass.watch_stop()
+        defer glass_fixture.Fixture.fail_lookup(0)
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        for mode in 1u64..=2u64 {
+            assert glass_fixture.Fixture.fail_lookup(mode.to_i32()) == 1i32
+            let result = glass.watch_start()
+            assert glass_fixture.Fixture.fail_lookup(0) == 1i32
+            assert result == -1i32
+            assert glass.watch_drain() == -1i32
+            assert glass_fixture.Fixture.open_fd_count() == baseline
+            assert glass.watch_start() >= 0i32
+            glass.watch_stop()
+            assert glass_fixture.Fixture.open_fd_count() == baseline
+        }
+    }
+}
+
+test "injected observer and KVO failures roll back pipes, tokens, and callbacks" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        glass.watch_stop()
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.fail_add_on(2i32)
+        assert glass.watch_start() == -1i32
+        assert glass.watch_drain() == -1i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let failed_add_count = glass_fixture.Fixture.captured_count()
+        assert failed_add_count == 2i32
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass.watch_drain()
+        for i in 0..failed_add_count.to_u64() {
+            assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
+        }
+        assert glass.watch_drain() == 0i32
+        let system_before_post = glass_fixture.Fixture.fired_system()
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass_fixture.Fixture.fired_system() == system_before_post + 1i32
+        assert glass.watch_drain() == 1i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.fail_kvo_next(1i32)
+        assert glass.watch_start() == -1i32
+        assert glass.watch_drain() == -1i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let failed_kvo_count = glass_fixture.Fixture.captured_count()
+        assert failed_kvo_count == 3i32
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass.watch_drain()
+        for i in 0..failed_kvo_count.to_u64() {
+            assert glass_fixture.Fixture.invoke_captured(i.to_i32()) == 1i32
+        }
+        assert glass.watch_drain() == 0i32
+        let system_before_post = glass_fixture.Fixture.fired_system()
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass_fixture.Fixture.fired_system() == system_before_post + 1i32
+        assert glass.watch_drain() == 1i32
+        let workspace_before_post = glass_fixture.Fixture.fired_workspace()
+        let _ = glass_fixture.Fixture.post_workspace(1i32)
+        assert glass_fixture.Fixture.fired_workspace() == workspace_before_post + 1i32
+        assert glass.watch_drain() >= 1i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.fail_add_on(1i32)
+        assert glass.watch_start() == -1i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        assert glass.watch_drain() == -1i32
+        let fd3 = glass.watch_start()
+        assert fd3 >= 0i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+    }
+}
+
+test "a hard drain failure disarms without SIGPIPE and a new watcher recovers" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        let _ = glass_fixture.Fixture.hooks_reset()
+        glass.watch_stop()
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass.watch_drain()
+        assert glass_fixture.Fixture.close_fd(fd) == 1i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == -1i32
+        assert glass.watch_drain() == -1i32
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass.watch_drain()
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == 1i32
+    }
+}
+
+test "glass.refresh recovers from watch_start and drain failures with fd=-1" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        glass.watch_stop()
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.appearance_begin()
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        defer glass_fixture.Fixture.appearance_restore()
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        let previous = glass.Prefs {
+            dark: true
+            high_contrast: true
+            reduced_motion: true
+            accent_rgb: .Some(0x112233u32)
+            system_colors: true
+        }
+        let fd = -1i32
+        let _ = glass_fixture.Fixture.fail_add_on(1i32)
+        let stale = glass.refresh(mut fd, previous)
+        assert fd == -1i32
+        assert stale.system_colors && !stale.dark
+        assert stale != previous
+        assert stale == glass.snapshot()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let fresh = glass.refresh(mut fd, previous)
+        assert fd >= 0i32
+        assert fresh == stale
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        let drained = glass.refresh(mut fd, previous)
+        assert drained == fresh
+        assert glass.watch_drain() == 0i32
+        assert glass_fixture.Fixture.close_fd(fd) == 1i32
+        let after_broken = glass.refresh(mut fd, previous)
+        assert fd == -1i32
+        assert after_broken == fresh
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let recovered = glass.refresh(mut fd, previous)
+        assert fd >= 0i32
+        assert recovered == fresh
+        assert glass_fixture.Fixture.open_fd_count() == baseline + 2i32
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        assert glass.watch_drain() == 1i32
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+    }
+}
+
+test "a throwing color getter leaves other slots available" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass_fixture.Fixture.sample_mode(4) == 1i32
+        defer glass_fixture.Fixture.sample_mode(0)
+        let sample = glass.snapshot()
+        assert sample.system_colors && sample.accent_rgb.is_none()
+        assert sample.focus_rgb.is_some()
+        assert sample.highlight_rgb == .Some(0xcc9966u32)
+        assert glass_fixture.Fixture.sample_mode(1) == 1i32
+        assert glass.snapshot().accent_rgb.is_some()
+    }
+}
+
+test "failed sample retains the last preferences and retires the old pipe before retry" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        glass.watch_stop()
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        assert glass_fixture.Fixture.hooks_reset() == 1i32
+        let fd = -1i32
+        let previous = glass.refresh(mut fd, glass.Prefs {})
+        assert fd >= 0i32 && previous.system_colors
+        assert glass_fixture.Fixture.sample_mode(3) == 1i32
+        defer glass_fixture.Fixture.sample_mode(0)
+        assert glass.refresh(mut fd, previous) == previous
+        assert fd == -1i32 && glass.watch_drain() == -1i32
+        assert glass_fixture.Fixture.sample_mode(0) == 1i32
+        assert glass.refresh(mut fd, previous) == previous && fd >= 0i32
+        let _ = glass.watch_drain()
+        assert glass_fixture.Fixture.post_workspace(1i32) == 1i32
+        // AppKit can also re-evaluate effectiveAppearance in this call.
+        assert glass_fixture.Fixture.fired_workspace() == 1i32
+        assert glass.watch_drain() >= 1i32 && glass.watch_drain() == 0i32
+    }
+}
+
+test "headless ui.app.Runner wakes on the pipeline, resamples all six slots, and redraws" {
+    provide { glass.GlassMac, glass_fixture.Fixture, ui.WindowHost } {
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.appearance_begin()
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        defer glass_fixture.Fixture.appearance_restore()
+        glass.watch_stop()
+        let draws_box = std.hot.box_new<u64>(0u64)
+        defer std.hot.box_drop<u64>(draws_box)
+        let prefs_box = std.hot.box_new<glass.Prefs>(glass.Prefs {})
+        defer std.hot.box_drop<glass.Prefs>(prefs_box)
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer glass.watch_stop()
+        defer r.close()
+        r.set_idle_wait_ms(16u64)
+        let fd = -1i32
+        let initial = glass.refresh(mut fd, glass.Prefs {})
+        assert fd >= 0i32
+        assert initial.system_colors && !initial.dark
+        assert initial.accent_rgb.is_some() && initial.focus_rgb.is_some() && initial.selection_rgb.is_some()
+        assert initial.selection_foreground_rgb.is_some() && initial.highlight_rgb.is_some() && initial.highlight_foreground_rgb.is_some()
+        let s = State { prefs: initial, fd: fd, draws_box: draws_box, prefs_box: prefs_box }
+        let _ = r.next(mut s, shell, draw, update)
+        assert r.is_open(ui.app.MAIN)
+        assert !r.has_open_error(ui.app.MAIN)
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+        // Headless AppKit/Metal initialization may lazily open process-wide fds;
+        // compare cleanup against this steady state rather than the cold baseline.
+        let steady_fds = glass_fixture.Fixture.open_fd_count()
+        assert box_read_u64(draws_box) >= 1u64
+        assert box_read_prefs(prefs_box) == initial
+        assert glass.snapshot() == initial
+        let draws_initial = box_read_u64(draws_box)
+        let wakeups_initial = s.wakeups
+        let _ = glass_fixture.Fixture.appearance_set(1i32)
+        let dark_seen = false
+        let turns = 0u64
+        while !dark_seen && turns < 100u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            turns += 1u64
+            if s.prefs.dark && box_read_prefs(prefs_box).dark && box_read_prefs(prefs_box) == s.prefs {
+                dark_seen = true
+            }
+        }
+        assert dark_seen
+        assert s.wakeups > wakeups_initial
+        assert glass.watch_drain() == 0i32
+        assert box_read_u64(draws_box) > draws_initial
+        assert s.fd == fd && s.fd >= 0i32
+        assert s.prefs.system_colors && s.prefs.dark && s.prefs != initial
+        assert s.prefs.accent_rgb.is_some() && s.prefs.focus_rgb.is_some() && s.prefs.selection_rgb.is_some()
+        assert s.prefs.selection_foreground_rgb.is_some() && s.prefs.highlight_rgb.is_some() && s.prefs.highlight_foreground_rgb.is_some()
+        assert s.prefs == glass.snapshot()
+        assert box_read_prefs(prefs_box) == s.prefs
+        // Full-pipe burst still reaches the Runner as one coalesced wake and redraws.
+        let draws_before_burst = box_read_u64(draws_box)
+        let wakeups_before_burst = s.wakeups
+        let _ = glass_fixture.Fixture.burst(200000i32)
+        let burst_seen = false
+        let burst_turns = 0u64
+        while !burst_seen && burst_turns < 100u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            burst_turns += 1u64
+            if s.wakeups > wakeups_before_burst {
+                burst_seen = true
+            }
+        }
+        assert burst_seen
+        assert glass.watch_drain() == 0i32
+        // Give a duplicate wake already queued by the host time to dispatch.
+        let _ = r.next(mut s, shell, draw, update)
+        let _ = r.next(mut s, shell, draw, update)
+        assert s.wakeups == wakeups_before_burst + 1u64
+        assert box_read_u64(draws_box) > draws_before_burst
+        assert box_read_prefs(prefs_box) == s.prefs
+        assert s.prefs == glass.snapshot()
+        // A single notification after the full-pipe drain still wakes and redraws.
+        let draws_after_burst = box_read_u64(draws_box)
+        let wakeups_after_burst = s.wakeups
+        assert glass_fixture.Fixture.sample_mode(1) == 1i32
+        defer glass_fixture.Fixture.sample_mode(0)
+        let _ = glass_fixture.Fixture.post_system(1i32)
+        let single_seen = false
+        let single_turns = 0u64
+        while !single_seen && single_turns < 100u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            single_turns += 1u64
+            if s.wakeups > wakeups_after_burst {
+                single_seen = true
+            }
+        }
+        assert single_seen
+        assert s.wakeups > wakeups_after_burst
+        assert glass.watch_drain() == 0i32
+        assert s.prefs.accent_rgb == .Some(0x336699u32)
+        assert s.prefs.highlight_rgb == .Some(0xcc9966u32)
+        assert box_read_u64(draws_box) > draws_after_burst
+        assert box_read_prefs(prefs_box) == s.prefs
+        let old_motion = s.prefs.reduced_motion
+        let draws_before_workspace = box_read_u64(draws_box)
+        assert glass_fixture.Fixture.sample_mode(2) == 1i32
+        assert glass_fixture.Fixture.post_workspace(1i32) == 1i32
+        for _ in 0..100u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            if s.prefs.reduced_motion != old_motion { break }
+        }
+        assert s.prefs.reduced_motion != old_motion && s.prefs == glass.snapshot()
+        assert box_read_prefs(prefs_box) == s.prefs
+        assert box_read_u64(draws_box) > draws_before_workspace
+        assert r.open_count() == 1
+        assert glass_fixture.Fixture.sample_mode(0) == 1i32
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+        r.close()
+        glass.watch_stop()
+        // One Runner fd watch duplicate plus the adapter's two pipe ends must be gone.
+        assert glass_fixture.Fixture.open_fd_count() == steady_fds - 3i32
+    }
+}
+
+test "ui.app.Runner recovers subscribe fd=-1 through the retry timer and then wakes on fd" {
+    provide { glass.GlassMac, glass_fixture.Fixture, ui.WindowHost } {
+        defer glass.watch_stop()
+        assert glass_fixture.Fixture.hooks_install() == 1i32
+        let _ = glass_fixture.Fixture.hooks_reset()
+        let _ = glass_fixture.Fixture.appearance_begin()
+        let _ = glass_fixture.Fixture.appearance_set(0i32)
+        defer glass_fixture.Fixture.appearance_restore()
+        glass.watch_stop()
+        let baseline = glass_fixture.Fixture.open_fd_count()
+        let draws_box = std.hot.box_new<u64>(0u64)
+        defer std.hot.box_drop<u64>(draws_box)
+        let prefs_box = std.hot.box_new<glass.Prefs>(glass.Prefs {})
+        defer std.hot.box_drop<glass.Prefs>(prefs_box)
+        let _ = glass_fixture.Fixture.fail_add_on(1i32)
+        let fd = -1i32
+        let initial = glass.refresh(mut fd, glass.Prefs {})
+        assert fd == -1i32
+        assert initial.system_colors && !initial.dark
+        assert glass_fixture.Fixture.open_fd_count() == baseline
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer glass.watch_stop()
+        defer r.close()
+        r.set_idle_wait_ms(500u64)
+        let s = State { prefs: initial, fd: fd, draws_box: draws_box, prefs_box: prefs_box }
+        let _ = r.next(mut s, shell, draw, update)
+        assert r.is_open(ui.app.MAIN)
+        assert s.fd == -1i32
+        assert s.wakeups == 0u64
+        assert box_read_u64(draws_box) >= 1u64
+        assert box_read_prefs(prefs_box) == initial
+        let draws_initial = box_read_u64(draws_box)
+        let recovered = false
+        let retry_turns = 0u64
+        while !recovered && retry_turns < 200u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            retry_turns += 1u64
+            if s.fd >= 0i32 && s.wakeups >= 1u64 && s.prefs.system_colors && box_read_prefs(prefs_box) == s.prefs {
+                recovered = true
+            }
+        }
+        assert recovered
+        assert s.fd >= 0i32
+        assert s.wakeups >= 1u64
+        assert s.prefs == glass.snapshot()
+        assert box_read_u64(draws_box) > draws_initial
+        let wakeups_after_recovery = s.wakeups
+        let draws_after_recovery = box_read_u64(draws_box)
+        r.set_idle_wait_ms(16u64)
+        let _ = glass_fixture.Fixture.appearance_set(1i32)
+        let dark_seen = false
+        let dark_turns = 0u64
+        while !dark_seen && dark_turns < 100u64 {
+            let _ = r.next(mut s, shell, draw, update)
+            dark_turns += 1u64
+            if s.prefs.dark && box_read_prefs(prefs_box) == s.prefs {
+                dark_seen = true
+            }
+        }
+        assert dark_seen
+        assert s.wakeups > wakeups_after_recovery
+        assert glass.watch_drain() == 0i32
+        assert box_read_u64(draws_box) > draws_after_recovery
+        assert s.prefs == glass.snapshot()
+        assert glass_fixture.Fixture.visibility_flags() == 0i32
+        let steady_fds = glass_fixture.Fixture.open_fd_count()
+        r.close()
+        glass.watch_stop()
+        assert glass_fixture.Fixture.open_fd_count() == steady_fds - 3i32
+    }
+}

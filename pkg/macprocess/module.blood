@@ -1,0 +1,1520 @@
+namespace macprocess
+
+/// Direct macOS client-side bindings for the updater's process, lock, code
+/// identity, private-tree cleanup and one-shot health socket operations.
+///
+/// No helper-only state, privileged installation paths or shell commands live
+/// here. Every pointer return is a non-negative `u64` handle with `0` as NULL;
+/// callers own returned descriptors and release them on every exit path.
+pub shareable extern service Darwin {
+    // libc / libSystem
+    priv fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    priv fn openat(dirfd: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    priv fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
+    priv fn fstatat(dirfd: i32, @ptr name: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat"
+    priv fn flock(fd: i32, operation: i32) -> i32 fails { std.os.Errno } = "flock"
+    priv fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    priv fn fchmod(fd: i32, mode: u16) -> i32 = "fchmod"
+    priv fn fchmodat(fd: i32, @ptr name: [u8], mode: u16, flags: i32) -> i32 = "fchmodat"
+    priv fn mkdirat(dirfd: i32, @ptr name: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    priv fn unlinkat(dirfd: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    priv fn fdopendir(fd: i32) -> u64 = "fdopendir"
+    priv fn readdir_r(dir: u64, mut entry: Dirent, mut result: u64) -> i32 = "readdir_r"
+    priv fn closedir(dir: u64) -> i32 = "closedir"
+    priv fn realpath(@ptr path: [u8], @ptr mut resolved: [u8]) -> u64 = "realpath"
+    priv fn geteuid() -> u32 = "geteuid"
+    priv fn getpid() -> i32 = "getpid"
+    priv fn getppid() -> i32 = "getppid"
+    priv fn clock_gettime_nsec_np(clock: u32) -> u64 = "clock_gettime_nsec_np"
+    priv fn socketpair(domain: i32, kind: i32, protocol: i32, mut fds: PairFds) -> i32 = "socketpair"
+    priv fn setsockopt(fd: i32, level: i32, option: i32, mut value: i32, size: u32) -> i32 = "setsockopt"
+    priv fn getsockopt(fd: i32, level: i32, option: i32, mut value: i32, mut size: u32) -> i32 = "getsockopt"
+    priv fn poll(mut item: Poll, count: u32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    priv fn recv(fd: i32, mut bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    priv fn proc_pidpath(pid: i32, @ptr mut path: [u8], size: u32) -> i32 = "proc_pidpath"
+    priv fn posix_spawn(mut pid: SpawnPid, @ptr path: [u8], actions: SpawnActions, attrs: SpawnAttrs, argv: u64, envp: u64) -> i32 = "posix_spawn"
+    priv fn posix_spawnattr_init(mut attr: SpawnAttrs) -> i32 = "posix_spawnattr_init"
+    priv fn posix_spawnattr_destroy(mut attr: SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
+    priv fn posix_spawnattr_setflags(mut attr: SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    priv fn posix_spawn_file_actions_init(mut actions: SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    priv fn posix_spawn_file_actions_destroy(mut actions: SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    priv fn posix_spawn_file_actions_adddup2(mut actions: SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    priv fn posix_spawn_file_actions_addopen(mut actions: SpawnActions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    priv fn waitpid(pid: i32, status: u64, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    priv fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    priv fn confstr(name: i32, mut buf: [u8]) -> u64 = "confstr"
+    priv fn memcpy(@ptr mut dest: [u8], src: u64, count: u64) = "memcpy"
+    priv fn copy_to_raw(destination: u64, @ptr source: [u8], count: u64) -> u64 = "memcpy"
+    priv fn malloc(size: u64) -> u64 = "malloc"
+    priv fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    priv fn free(pointer: u64) = "free"
+    priv fn blood_arg(index: u64) -> Option<str> = "blood_arg"
+
+    // CoreFoundation / dynamic symbol lookup for dictionary callback structs
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") priv fn keys() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") priv fn values() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecGuestAttributePid") priv fn pid_key() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecCodeInfoUnique") priv fn unique_key() -> std.ffi.Ptr<u8>
+    priv fn load(mut dest: u64, src: std.ffi.Ptr<u8>, count: u64) -> u64 = "memcpy"
+    @c_symbol("blood_macprocess_reaper") priv fn reaper() -> std.ffi.CFn<fn(u64)>
+    priv fn queue(priority: i64, flags: u64) -> u64 = "dispatch_get_global_queue"
+    priv fn dispatch(queue: u64, context: u64, work: std.ffi.CFn<fn(u64)>) = "dispatch_async_f"
+    priv fn cf_url_from_fs(alloc: u64, @ptr path: [u8], length: i64, is_directory: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    priv fn cf_read_stream_create_with_file(alloc: u64, url: u64) -> u64 = "CFReadStreamCreateWithFile"
+    priv fn cf_read_stream_open(stream: u64) -> u8 = "CFReadStreamOpen"
+    priv fn cf_read_stream_close(stream: u64) = "CFReadStreamClose"
+    priv fn cf_property_list_create_with_stream(alloc: u64, stream: u64, length: i64, options: u64, format: u64, error: u64) -> u64 = "CFPropertyListCreateWithStream"
+    priv fn cf_string_create(alloc: u64, @ptr text: [u8], encoding: u32) -> u64 = "CFStringCreateWithCString"
+    priv fn cf_string_get_length(value: u64) -> i64 = "CFStringGetLength"
+    priv fn cf_string_get_max_size(length: i64, encoding: u32) -> i64 = "CFStringGetMaximumSizeForEncoding"
+    priv fn cf_string_get_c_string(value: u64, @ptr mut buffer: [u8], size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    priv fn cf_string_get_type_id() -> u64 = "CFStringGetTypeID"
+    priv fn cf_dictionary_get_type_id() -> u64 = "CFDictionaryGetTypeID"
+    priv fn cf_data_get_type_id() -> u64 = "CFDataGetTypeID"
+    priv fn cf_get_type_id(value: u64) -> u64 = "CFGetTypeID"
+    priv fn cf_dictionary_create_mutable(alloc: u64, capacity: i64, key_callbacks: std.ffi.Ptr<u8>, value_callbacks: std.ffi.Ptr<u8>) -> u64 = "CFDictionaryCreateMutable"
+    priv fn cf_dictionary_set_value(dict: u64, key: u64, value: u64) = "CFDictionarySetValue"
+    priv fn cf_dictionary_get_value(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    priv fn cf_number_create(alloc: u64, kind: i64, mut value: i32) -> u64 = "CFNumberCreate"
+    priv fn cf_data_get_length(data: u64) -> i64 = "CFDataGetLength"
+    priv fn cf_data_get_byte_ptr(data: u64) -> u64 = "CFDataGetBytePtr"
+    priv fn cf_equal(a: u64, b: u64) -> u8 = "CFEqual"
+    priv fn cf_release(value: u64) = "CFRelease"
+
+    // Security
+    priv fn sec_static_code_create_with_path(url: u64, flags: u32, mut code: u64) -> i32 = "SecStaticCodeCreateWithPath"
+    priv fn sec_code_copy_signing_information(code: u64, flags: u32, mut info: u64) -> i32 = "SecCodeCopySigningInformation"
+    priv fn sec_code_copy_guest_with_attributes(host: u64, attributes: u64, flags: u32, mut code: u64) -> i32 = "SecCodeCopyGuestWithAttributes"
+    priv fn sec_code_check_validity(code: u64, flags: u32, requirement: u64) -> i32 = "SecCodeCheckValidity"
+}
+
+/// Process-local one-shot acknowledgment state shared by the bundle's layer.
+priv shareable service Gate {
+    fn claim() -> bool
+}
+
+priv layer GateLive: Gate {
+    let claimed: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    fn claim() -> bool {
+        claimed.swap(1u32, std.sync.Ordering.AcqRel) == 0u32
+    }
+}
+
+/// Wire `provide { macprocess.Native }` at the program root or test.
+pub bundle Native = { Darwin, GateLive }
+
+@derive(Copy)
+@repr(C)
+priv struct PairFds {
+    first: i32 = -1
+    second: i32 = -1
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Poll {
+    fd: i32
+    events: i16
+    ready: i16 = 0
+}
+
+@repr(C)
+priv struct Dirent {
+    d_ino: u64
+    d_seekoff: u64
+    d_reclen: u16
+    d_namlen: u16
+    d_type: u8
+    d_name: [u8; 1024]
+}
+
+@repr(C)
+priv struct SpawnActions {
+    words: [u64; 12]
+}
+
+@repr(C)
+priv struct SpawnAttrs {
+    words: [u64; 48]
+}
+
+@derive(Copy)
+@repr(C)
+priv struct SpawnPid {
+    value: i32 = 0
+}
+
+priv struct CStrArray {
+    slots: u64
+    strings: Vec<u64>
+}
+
+priv fn free_cstr_array(move array: CStrArray) needs { Native } {
+    if array.slots != 0u64 {
+        Darwin.free(array.slots)
+    }
+    for pointer in array.strings {
+        if pointer != 0u64 {
+            Darwin.free(pointer)
+        }
+    }
+}
+
+/// Allocate a NULL-terminated C string vector from owned Blood strings.
+priv fn build_cstr_array(items: Vec<str>) -> Option<CStrArray> needs { Native } {
+    let slots = Darwin.calloc(items.len() + 1u64, 8u64)
+    if slots == 0u64 {
+        return .None
+    }
+    let strings: Vec<u64> = Vec.with_capacity(items.len())
+    let good: bool = for item in items {
+        let length = item.len()
+        let memory = Darwin.malloc(length + 1u64)
+        if memory == 0u64 { break false }
+        strings.push(memory)
+        let raw = cbytes(item)
+        let copied = Darwin.copy_to_raw(memory, raw.view_of(), length + 1u64)
+        if copied == 0u64 { break false }
+        let pointer_bytes = [0u8; 8]
+        let shift_value = memory
+        for i in 0u64..8u64 {
+            pointer_bytes[i] = ((shift_value >> (i * 8u64)) & 255u64).to_u8()
+        }
+        let slot_address = slots + (strings.len() - 1u64) * 8u64
+        let stored = Darwin.copy_to_raw(slot_address, pointer_bytes, 8u64)
+        if stored == 0u64 { break false }
+    } else { true }
+    if !good {
+        let partial = CStrArray { slots, strings }
+        free_cstr_array(move partial)
+        return .None
+    }
+    .Some(CStrArray { slots, strings })
+}
+
+priv const PATH_MAX: u64 = 1024u64
+priv const CF_UTF8: u32 = 0x08000100u32
+
+priv const O_RDONLY: i32 = 0x0000
+priv const O_WRONLY: i32 = 0x0001
+priv const O_DIRECTORY: i32 = 0x100000
+priv const O_NOFOLLOW: i32 = 0x0100
+priv const O_NOFOLLOW_ANY: i32 = 0x20000000
+priv const O_NONBLOCK: i32 = 0x0004
+priv const O_CLOEXEC: i32 = 0x1000000
+
+priv const F_SETFD: i32 = 2
+priv const FD_CLOEXEC: i32 = 1
+priv const F_DUPFD_CLOEXEC: i32 = 67
+
+priv const LOCK_EX: i32 = 2
+priv const LOCK_NB: i32 = 4
+
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFDIR: u16 = 16384u16
+priv const S_IFREG: u16 = 32768u16
+
+priv const SOL_SOCKET: i32 = 0xffff
+priv const SOL_LOCAL: i32 = 0
+priv const SO_NOSIGPIPE: i32 = 0x1022
+priv const LOCAL_PEERPID: i32 = 0x002
+priv const MSG_DONTWAIT: i32 = 0x80
+priv const POLLIN: i16 = 0x0001
+priv const POLLOUT: i16 = 0x0004
+
+priv const WNOHANG: i32 = 1
+priv const SIGKILL: i32 = 9
+
+priv const AT_SYMLINK_NOFOLLOW: i32 = 0x0020
+priv const AT_REMOVEDIR: i32 = 0x0080
+
+priv const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000
+priv const POSIX_SPAWN_SETSID: i16 = 0x0400
+priv const CONTROL_FD: i32 = 3
+priv const STORE_LOCK_FD: i32 = 4
+
+priv const CLOCK_MONOTONIC: u32 = 6
+priv const CF_NUMBER_SINT32: i64 = 3
+priv const CF_PROPERTY_LIST_IMMUTABLE: u64 = 0
+
+priv const SEC_CS_SIGNING_INFORMATION: u32 = 2
+priv const SEC_CS_STRICT_VALIDATE: u32 = 16
+
+
+priv const BLOOD_ARG_HEALTH: str = "--blood-update-health"
+priv const BLOOD_SUPERVISOR_MODE: str = "--blood-update-supervisor"
+priv const BLOOD_DNS_MODE: str = "--blood-update-dns"
+
+// --- bounded C-string inputs and canonical paths ---
+
+priv fn text_ok(value: str) -> bool {
+    let bytes: [u8] = value
+    if bytes.len() == 0u64 || bytes.len() >= PATH_MAX {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cbytes(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bytes.push_byte(0u8)
+    bytes
+}
+
+priv fn cstr_text(raw: std.ffi.CStr) -> Option<str> {
+    let parsed: Result<str, std.Malformed> = try raw.to_str()
+    match parsed {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn env_text(name: std.ffi.CStr) -> Option<str> needs { Native } {
+    let raw = Darwin.getenv(name) ?? return .None
+    cstr_text(raw)
+}
+
+priv fn home_dir() -> str needs { Native } {
+    env_text(c"HOME") ?? "/var/empty"
+}
+
+priv fn fallback_temp() -> str needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(PATH_MAX)
+    let got = Darwin.confstr(65537i32, mut buf.slice_mut(0u64, PATH_MAX))
+    if got == 0u64 || got > PATH_MAX {
+        return "/tmp"
+    }
+    let bytes = buf.view_of()
+    let n = got
+    let end = if n > 0u64 && bytes[n - 1u64] == 0u8 { n - 1u64 } else { n }
+    if end == 0u64 {
+        return "/tmp"
+    }
+    std.text.from_utf8_slice(bytes[0u64..end]) ?? "/tmp"
+}
+
+priv fn temp_dir() -> str needs { Native } {
+    match env_text(c"TMPDIR") {
+        .Some(text) => if !text.is_empty() { text } else { fallback_temp() },
+        .None => fallback_temp(),
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? 0u64
+    if at == 0u64 {
+        return "/"
+    }
+    std.text.from_utf8_slice(path[0u64..at]) ?? "/"
+}
+
+priv fn leaf_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? 0u64
+    if at + 1u64 >= path.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(path[at + 1u64..path.len()]) ?? ""
+}
+
+priv fn utf16_len(text: str) -> u64 {
+    let count = 0u64
+    for c in std.text.chars(text) {
+        count += if c > 0xffffu32 { 2u64 } else { 1u64 }
+    }
+    count
+}
+
+priv fn cstr_len(buf: [u8]) -> u64 {
+    let n = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1u64
+    }
+    n
+}
+
+priv fn cstr_matches(buf: [u8], text: str) -> bool {
+    let bytes: [u8] = text
+    let n = cstr_len(buf)
+    if n != bytes.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if buf[i] != bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// 1 match, 0 mismatch, -1 failure. Mirrors `realpath` returning NULL or a
+/// different canonical spelling.
+priv fn realpath_check(path: str, mut buf: [u8]) -> i32 needs { Native } {
+    let raw = cbytes(path)
+    let got = Darwin.realpath(raw.view_of(), mut buf)
+    if got == 0u64 {
+        return -1i32
+    }
+    if cstr_matches(buf, path) { 1i32 } else { 0i32 }
+}
+
+priv fn path_missing(path: str) -> bool needs { Native } {
+    let st = std.sys.zero_stat()
+    let raw = cbytes(path)
+    let result = try {
+        let _ = Darwin.lstat(raw.view_of(), mut st)?
+        1i32
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { 2i32 } else { 0i32 }
+    }
+    result == 2i32
+}
+
+/// Foundation-equivalent canonical absolute test: leading slash, no trailing
+/// slash/double slash/dot components, and realpath agrees with the spelling;
+/// an absent leaf may still pass when its realparent is canonical.
+priv fn absolute_path(path: str) -> bool needs { Native } {
+    if !text_ok(path) { return false }
+    let bytes: [u8] = path
+    if bytes[0] != 47u8 || bytes[bytes.len() - 1u64] == 47u8 {
+        return false
+    }
+    let i = 1u64
+    while i + 1u64 < bytes.len() {
+        if bytes[i] == 47u8 && bytes[i + 1u64] == 47u8 {
+            return false
+        }
+        i += 1u64
+    }
+    let start = 1u64
+    let scan = 1u64
+    while scan < bytes.len() {
+        if bytes[scan] == 47u8 {
+            let segment = path[start..scan]
+            if segment == "." || segment == ".." {
+                return false
+            }
+            start = scan + 1u64
+        }
+        scan += 1u64
+    }
+    let tail = path[start..bytes.len()]
+    if tail == "." || tail == ".." {
+        return false
+    }
+    let resolved = [0u8; 1024]
+    let direct = realpath_check(path, mut resolved)
+    if direct == 1i32 { return true }
+    if direct == 0i32 { return false }
+    if !path_missing(path) { return false }
+    let parent = parent_of(path)
+    if !text_ok(parent) { return false }
+    let parent_buf = [0u8; 1024]
+    realpath_check(parent, mut parent_buf) == 1i32
+}
+
+// --- CoreFoundation helpers ---
+
+priv fn cf_string(text: str) -> u64 needs { Native } {
+    let raw = cbytes(text)
+    Darwin.cf_string_create(0u64, raw.view_of(), CF_UTF8)
+}
+
+priv fn cf_release_safe(value: u64) needs { Native } {
+    if value != 0u64 {
+        Darwin.cf_release(value)
+    }
+}
+
+priv fn cf_string_to_str(value: u64) -> Option<str> needs { Native } {
+    let length = Darwin.cf_string_get_length(value)
+    if length < 0i64 {
+        return .None
+    }
+    let max = Darwin.cf_string_get_max_size(length, CF_UTF8)
+    if max < 0i64 || max >= PATH_MAX.to_i64() {
+        return .None
+    }
+    let cap = max.to_u64() + 1u64
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let raw = buf.slice_mut(0u64, cap)
+    for i in 0u64..cap {
+        raw[i] = 255u8
+    }
+    let ok = Darwin.cf_string_get_c_string(value, mut raw, cap.to_i64(), CF_UTF8)
+    if ok == 0u8 {
+        return .None
+    }
+    let end = 0u64
+    while end < cap && raw[end] != 0u8 {
+        end += 1u64
+    }
+    if end >= cap {
+        return .None
+    }
+    let check = end + 1u64
+    while check < cap {
+        if raw[check] != 255u8 {
+            return .None
+        }
+        check += 1u64
+    }
+    let text = try {
+        std.text.from_utf8_slice(raw[0u64..end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn read_plist_dictionary(path: str) -> Option<u64> needs { Native } {
+    let raw = cbytes(path)
+    let url = Darwin.cf_url_from_fs(0u64, raw.view_of(), path.len().to_i64(), 0u8)
+    if url == 0u64 {
+        return .None
+    }
+    defer cf_release_safe(url)
+    let stream = Darwin.cf_read_stream_create_with_file(0u64, url)
+    if stream == 0u64 {
+        return .None
+    }
+    defer cf_release_safe(stream)
+    if Darwin.cf_read_stream_open(stream) == 0u8 {
+        return .None
+    }
+    let list = Darwin.cf_property_list_create_with_stream(0u64, stream, 0i64, CF_PROPERTY_LIST_IMMUTABLE, 0u64, 0u64)
+    Darwin.cf_read_stream_close(stream)
+    if list == 0u64 {
+        return .None
+    }
+    if Darwin.cf_get_type_id(list) != Darwin.cf_dictionary_get_type_id() {
+        cf_release_safe(list)
+        return .None
+    }
+    .Some(list)
+}
+
+priv fn component(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0u64 || text == "." || text == ".." {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 47u8 || bytes[i] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn executable(app: str) -> Option<str> needs { Native } {
+    let plist = "$app/Contents/Info.plist"
+    if plist.len() >= PATH_MAX {
+        return .None
+    }
+    let dict = read_plist_dictionary(plist) ?? return .None
+    defer cf_release_safe(dict)
+    let key = cf_string("CFBundleExecutable")
+    if key == 0u64 {
+        return .None
+    }
+    defer cf_release_safe(key)
+    let value = Darwin.cf_dictionary_get_value(dict, key)
+    if value == 0u64 || Darwin.cf_get_type_id(value) != Darwin.cf_string_get_type_id() {
+        return .None
+    }
+    let leaf = cf_string_to_str(value) ?? return .None
+    if !component(leaf) {
+        return .None
+    }
+    let path = "$app/Contents/MacOS/$leaf"
+    if path.len() >= PATH_MAX {
+        return .None
+    }
+    .Some(path)
+}
+
+// --- signed running-image equality ---
+
+// Security exports borrowed CFStringRef constants; only copy the pointer.
+priv fn security_key(address: std.ffi.Ptr<u8>) -> u64 needs { Darwin } {
+    let value = 0u64
+    let _ = Darwin.load(mut value, address, 8)
+    value
+}
+
+priv fn guest_attributes(pid: i32) -> Option<u64> needs { Native } {
+    let attributes = Darwin.cf_dictionary_create_mutable(0u64, 0i64, Darwin.keys(), Darwin.values())
+    if attributes == 0u64 {
+        return .None
+    }
+    let pid_key = security_key(Darwin.pid_key())
+    if pid_key == 0u64 {
+        cf_release_safe(attributes)
+        return .None
+    }
+    let pid_value = pid
+    let pid_number = Darwin.cf_number_create(0u64, CF_NUMBER_SINT32, mut pid_value)
+    if pid_number == 0u64 {
+        cf_release_safe(attributes)
+        return .None
+    }
+    defer cf_release_safe(pid_number)
+    Darwin.cf_dictionary_set_value(attributes, pid_key, pid_number)
+    .Some(attributes)
+}
+
+priv fn running_matches(pid: i32, binary: str) -> bool needs { Native } {
+    if pid <= 1i32 || !absolute_path(binary) {
+        return false
+    }
+    let raw_path = [0u8; 4096]
+    let got = Darwin.proc_pidpath(pid, mut raw_path, 4096u32)
+    if got <= 0i32 || !cstr_matches(raw_path, binary) {
+        return false
+    }
+    let attributes = guest_attributes(pid) ?? return false
+    defer cf_release_safe(attributes)
+    let running: u64 = 0u64
+    let guest_status = Darwin.sec_code_copy_guest_with_attributes(0u64, attributes, 0u32, mut running)
+    if guest_status != 0i32 || running == 0u64 {
+        cf_release_safe(running)
+        return false
+    }
+    defer cf_release_safe(running)
+    if Darwin.sec_code_check_validity(running, SEC_CS_STRICT_VALIDATE, 0u64) != 0i32 {
+        return false
+    }
+    let binary_raw = cbytes(binary)
+    let url = Darwin.cf_url_from_fs(0u64, binary_raw.view_of(), binary.len().to_i64(), 0u8)
+    if url == 0u64 {
+        return false
+    }
+    defer cf_release_safe(url)
+    let disk: u64 = 0u64
+    let disk_status = Darwin.sec_static_code_create_with_path(url, 0u32, mut disk)
+    if disk_status != 0i32 || disk == 0u64 {
+        cf_release_safe(disk)
+        return false
+    }
+    defer cf_release_safe(disk)
+    let live: u64 = 0u64
+    let live_status = Darwin.sec_code_copy_signing_information(running, SEC_CS_SIGNING_INFORMATION, mut live)
+    if live_status != 0i32 || live == 0u64 {
+        cf_release_safe(live)
+        return false
+    }
+    defer cf_release_safe(live)
+    let file: u64 = 0u64
+    let file_status = Darwin.sec_code_copy_signing_information(disk, SEC_CS_SIGNING_INFORMATION, mut file)
+    if file_status != 0i32 || file == 0u64 {
+        cf_release_safe(file)
+        return false
+    }
+    defer cf_release_safe(file)
+    let unique_key = security_key(Darwin.unique_key())
+    if unique_key == 0u64 {
+        return false
+    }
+    let live_hash = Darwin.cf_dictionary_get_value(live, unique_key)
+    let file_hash = Darwin.cf_dictionary_get_value(file, unique_key)
+    if live_hash == 0u64 || file_hash == 0u64 {
+        return false
+    }
+    Darwin.cf_equal(live_hash, file_hash) != 0u8
+}
+
+// --- locks and private store cleanup ---
+
+priv fn close_fd(fd: i32) needs { Native } {
+    if fd >= 0 {
+        let _ = Darwin.close(fd)
+    }
+}
+
+priv fn fcntl_value(fd: i32, cmd: i32, arg: i32) -> i32 needs { Native } {
+    let result: Result<i32, std.os.Errno> = try Darwin.fcntl(fd, cmd, arg)
+    match result {
+        .Ok(value) => value,
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn mode_is_dir(mode: u16) -> bool {
+    (mode & S_IFMT) == S_IFDIR
+}
+
+priv fn mode_is_reg(mode: u16) -> bool {
+    (mode & S_IFMT) == S_IFREG
+}
+
+priv fn same_file(fd: i32, path: str) -> bool needs { Native } {
+    if fd < 0 {
+        return false
+    }
+    let a = std.sys.zero_stat()
+    let b = std.sys.zero_stat()
+    let first = try {
+        let _ = Darwin.fstat(fd, mut a)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !first {
+        return false
+    }
+    let path_raw = cbytes(path)
+    let second = try {
+        let _ = Darwin.lstat(path_raw.view_of(), mut b)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    second && std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn lock_path(path: str, directory: bool, personal: bool) -> i32 needs { Native } {
+    if !absolute_path(path) {
+        return -1i32
+    }
+    let extra = if directory { O_DIRECTORY } else { 0i32 }
+    let path_raw = cbytes(path)
+    let fd = try {
+        Darwin.open(path_raw.view_of(), O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK | extra)?
+    } catch {
+        std.os.Errno { .. } => return -1i32,
+    }
+    let st = std.sys.zero_stat()
+    let described = try {
+        let _ = Darwin.fstat(fd, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let mode = std.sys.stat_mode(st)
+    let kind_ok = if directory {
+        mode_is_dir(mode)
+    } else {
+        mode_is_reg(mode) && std.sys.stat_nlink(st) == 1u64
+    }
+    let owner_ok = !personal || (std.sys.stat_uid(st) == Darwin.geteuid() && (mode & 63u16) == 0u16)
+    let locked = if described && kind_ok && owner_ok {
+        try {
+            let _ = Darwin.flock(fd, LOCK_EX | LOCK_NB)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+    } else {
+        false
+    }
+    if !locked || !same_file(fd, path) {
+        let _ = Darwin.close(fd)
+        return -1i32
+    }
+    fd
+}
+
+/// Acquire an exclusive non-blocking lock on an owner-only private directory,
+/// creating the leaf with mode 0700 under an existing private canonical parent.
+pub fn lock(path: str) -> i32 needs { Native } {
+    if !absolute_path(path) {
+        return -1i32
+    }
+    let parent_path = parent_of(path)
+    let parent_raw = cbytes(parent_path)
+    let parent = try {
+        Darwin.open(parent_raw.view_of(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)?
+    } catch {
+        std.os.Errno { .. } => return -1i32,
+    }
+    let st = std.sys.zero_stat()
+    let described = try {
+        let _ = Darwin.fstat(parent, mut st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let mode = std.sys.stat_mode(st)
+    let ok = described && std.sys.stat_uid(st) == Darwin.geteuid() && (mode & 63u16) == 0u16
+    if ok {
+        let leaf = leaf_of(path)
+        let leaf_raw = cbytes(leaf)
+        ok = try {
+            let _ = Darwin.mkdirat(parent, leaf_raw.view_of(), 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => code == std.os.EEXIST,
+        }
+    }
+    if ok {
+        ok = try {
+            let _ = Darwin.fsync(parent)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    let _ = Darwin.close(parent)
+    if !ok {
+        return -1i32
+    }
+    lock_path(path, true, true)
+}
+
+/// Release a descriptor previously returned by `lock` or `resolve`.
+pub fn close(fd: i32) needs { Native } {
+    close_fd(fd)
+}
+
+/// Remove a known private offer directory if it exists. Refuses non-canonical
+/// roots, non-lower-hex leaves, non-directories, foreign owners and symlinks.
+pub fn cleanup(root: str, hash: str) -> i32 needs { Native } {
+    if !text_ok(root) || !text_ok(hash) {
+        return 0i32
+    }
+    if !absolute_path(root) || hash.len() != 64u64 {
+        return 0i32
+    }
+    let hbytes: [u8] = hash
+    for i in 0u64..64u64 {
+        let b = hbytes[i]
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        if !digit && !lower {
+            return 0i32
+        }
+    }
+    let path = "$root/$hash"
+    if path.len() >= PATH_MAX {
+        return 0i32
+    }
+    let st = std.sys.zero_stat()
+    let path_raw = cbytes(path)
+    let result = try {
+        let _ = Darwin.lstat(path_raw.view_of(), mut st)?
+        1i32
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { 2i32 } else { 0i32 }
+    }
+    if result == 2i32 {
+        return 1i32
+    }
+    if result != 1i32 {
+        return 0i32
+    }
+    if !mode_is_dir(std.sys.stat_mode(st)) || std.sys.stat_uid(st) != Darwin.geteuid() || !absolute_path(path) {
+        return 0i32
+    }
+    if remove_named(root, hash) { 1i32 } else { 0i32 }
+}
+
+/// Remove only the `unpacked` directory under a canonical 64-unit offer
+/// directory owned by the current user; a missing destination is success.
+pub fn reset(dir: str) -> i32 needs { Native } {
+    if !text_ok(dir) || !absolute_path(dir) {
+        return 0i32
+    }
+    if utf16_len(leaf_of(dir)) != 64u64 {
+        return 0i32
+    }
+    let dest = "$dir/unpacked"
+    if dest.len() >= PATH_MAX {
+        return 0i32
+    }
+    let st = std.sys.zero_stat()
+    let dest_raw = cbytes(dest)
+    let result = try {
+        let _ = Darwin.lstat(dest_raw.view_of(), mut st)?
+        1i32
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { 2i32 } else { 0i32 }
+    }
+    if result == 2i32 {
+        return 1i32
+    }
+    if result != 1i32 {
+        return 0i32
+    }
+    if !mode_is_dir(std.sys.stat_mode(st)) || std.sys.stat_uid(st) != Darwin.geteuid() || !absolute_path(dest) {
+        return 0i32
+    }
+    if remove_named(dir, "unpacked") { 1i32 } else { 0i32 }
+}
+
+priv fn remove_named(parent_path: str, name: str) -> bool needs { Native } {
+    let parent_raw = cbytes(parent_path)
+    let parent = try {
+        Darwin.open(parent_raw.view_of(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)?
+    } catch {
+        std.os.Errno { .. } => return false,
+    }
+    let ok = remove_entry_at(parent, name, true)
+    let _ = Darwin.close(parent)
+    ok
+}
+
+priv fn remove_entry_at(parent: i32, name: str, directory: bool) -> bool needs { Native } {
+    let name_raw = cbytes(name)
+    if !directory {
+        return try {
+            let _ = Darwin.unlinkat(parent, name_raw.view_of(), 0i32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    // An extracted bundle can contain read-only directories. Restore access
+    // only inside the private staging tree, without following a replaced link.
+    let before = std.sys.zero_stat()
+    let _ = Darwin.fstatat(parent, name_raw.view_of(), mut before, AT_SYMLINK_NOFOLLOW) ?? return false
+    if !mode_is_dir(std.sys.stat_mode(before)) || std.sys.stat_uid(before) != Darwin.geteuid() { return false }
+    let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+    let child = Darwin.openat(parent, name_raw.view_of(), flags) ?? -1
+    if child < 0 {
+        if Darwin.fchmodat(parent, name_raw.view_of(), 0o700, AT_SYMLINK_NOFOLLOW) != 0 { return false }
+        child = Darwin.openat(parent, name_raw.view_of(), flags) ?? return false
+    }
+    let st = std.sys.zero_stat()
+    if (Darwin.fstat(child, mut st) ?? -1) != 0 || std.sys.stat_dev(st) != std.sys.stat_dev(before) ||
+        std.sys.stat_ino(st) != std.sys.stat_ino(before) || std.sys.stat_uid(st) != Darwin.geteuid() ||
+        Darwin.fchmod(child, 0o700) != 0 {
+        close_fd(child)
+        return false
+    }
+    if !remove_dir_fd(child) {
+        return false
+    }
+    try {
+        let _ = Darwin.unlinkat(parent, name_raw.view_of(), AT_REMOVEDIR)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn remove_dir_fd(fd: i32) -> bool needs { Native } {
+    let dir = Darwin.fdopendir(fd)
+    if dir == 0u64 {
+        let _ = Darwin.close(fd)
+        return false
+    }
+    let entry = Dirent {
+        d_ino: 0u64,
+        d_seekoff: 0u64,
+        d_reclen: 0u16,
+        d_namlen: 0u16,
+        d_type: 0u8,
+        d_name: [0u8; 1024],
+    }
+    while true {
+        let result: u64 = 0u64
+        let rc = Darwin.readdir_r(dir, mut entry, mut result)
+        if rc != 0i32 {
+            let _ = Darwin.closedir(dir)
+            return false
+        }
+        if result == 0u64 {
+            break
+        }
+        let namelen = entry.d_namlen.to_u64()
+        if namelen == 0u64 || namelen > 1024u64 {
+            let _ = Darwin.closedir(dir)
+            return false
+        }
+        let name_bytes = entry.d_name[0u64..namelen]
+        if namelen == 1u64 && name_bytes[0u64] == 46u8 {
+            continue
+        }
+        if namelen == 2u64 && name_bytes[0u64] == 46u8 && name_bytes[1u64] == 46u8 {
+            continue
+        }
+        let name = try {
+            std.text.from_utf8_slice(name_bytes)?
+        } catch {
+            std.Malformed { .. } => {
+                let _ = Darwin.closedir(dir)
+                return false
+            },
+        }
+        let st = std.sys.zero_stat()
+        let name_raw = cbytes(name)
+        let described = try {
+            let _ = Darwin.fstatat(fd, name_raw.view_of(), mut st, AT_SYMLINK_NOFOLLOW)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+        }
+        if !described {
+            let _ = Darwin.closedir(dir)
+            return false
+        }
+        if !remove_entry_at(fd, name, mode_is_dir(std.sys.stat_mode(st))) {
+            let _ = Darwin.closedir(dir)
+            return false
+        }
+    }
+    Darwin.closedir(dir) == 0i32
+}
+
+// --- process image and version checks ---
+
+/// Verify that this process is the signed executable of the given canonical
+/// app bundle. Returns 1 only on an exact running/disk identity match.
+pub fn current(path: str) -> i32 needs { Native } {
+    if !absolute_path(path) {
+        return 0i32
+    }
+    let binary = executable(path) ?? return 0i32
+    if running_matches(Darwin.getpid(), binary) { 1i32 } else { 0i32 }
+}
+
+/// Verify the marketing version and minimum OS version in a canonical app's
+/// `Contents/Info.plist`. Returns 1 only for the exact pair.
+pub fn version(path: str, version: str) -> i32 needs { Native } {
+    if !text_ok(path) || !text_ok(version) || !absolute_path(path) {
+        return 0i32
+    }
+    let plist = "$path/Contents/Info.plist"
+    if plist.len() >= PATH_MAX {
+        return 0i32
+    }
+    let dict = read_plist_dictionary(plist) ?? return 0i32
+    defer cf_release_safe(dict)
+    let expected = cf_string(version)
+    if expected == 0u64 {
+        return 0i32
+    }
+    defer cf_release_safe(expected)
+    let minimum = cf_string("15.0")
+    if minimum == 0u64 {
+        return 0i32
+    }
+    defer cf_release_safe(minimum)
+    let version_key = cf_string("CFBundleShortVersionString")
+    if version_key == 0u64 {
+        return 0i32
+    }
+    defer cf_release_safe(version_key)
+    let minimum_key = cf_string("LSMinimumSystemVersion")
+    if minimum_key == 0u64 {
+        return 0i32
+    }
+    defer cf_release_safe(minimum_key)
+    let got_version = Darwin.cf_dictionary_get_value(dict, version_key)
+    let got_minimum = Darwin.cf_dictionary_get_value(dict, minimum_key)
+    if got_version == 0u64 || got_minimum == 0u64 {
+        return 0i32
+    }
+    if Darwin.cf_equal(got_version, expected) == 0u8 {
+        return 0i32
+    }
+    if Darwin.cf_equal(got_minimum, minimum) == 0u8 {
+        return 0i32
+    }
+    1i32
+}
+
+/// Copy the 20-byte `kSecCodeInfoUnique` hash of a canonical app bundle.
+pub fn image(path: str, mut out: [u8]) -> i32 needs { Native } {
+    if !text_ok(path) || !absolute_path(path) || out.len() != 20u64 {
+        return 0i32
+    }
+    let path_raw = cbytes(path)
+    let url = Darwin.cf_url_from_fs(0u64, path_raw.view_of(), path.len().to_i64(), 1u8)
+    if url == 0u64 {
+        return 0i32
+    }
+    defer cf_release_safe(url)
+    let disk: u64 = 0u64
+    let disk_status = Darwin.sec_static_code_create_with_path(url, 0u32, mut disk)
+    if disk_status != 0i32 || disk == 0u64 {
+        cf_release_safe(disk)
+        return 0i32
+    }
+    defer cf_release_safe(disk)
+    let info: u64 = 0u64
+    let info_status = Darwin.sec_code_copy_signing_information(disk, SEC_CS_SIGNING_INFORMATION, mut info)
+    if info_status != 0i32 || info == 0u64 {
+        cf_release_safe(info)
+        return 0i32
+    }
+    defer cf_release_safe(info)
+    let key = security_key(Darwin.unique_key())
+    if key == 0u64 {
+        return 0i32
+    }
+    let hash = Darwin.cf_dictionary_get_value(info, key)
+    if hash == 0u64 || Darwin.cf_get_type_id(hash) != Darwin.cf_data_get_type_id() {
+        return 0i32
+    }
+    if Darwin.cf_data_get_length(hash) != 20i64 {
+        return 0i32
+    }
+    let bytes = Darwin.cf_data_get_byte_ptr(hash)
+    if bytes == 0u64 {
+        return 0i32
+    }
+    Darwin.memcpy(mut out, bytes, 20u64)
+    1i32
+}
+
+// --- socket deadlines and peer spawning ---
+
+priv fn millis() -> i64 needs { Native } {
+    (Darwin.clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000u64).to_i64()
+}
+
+priv fn clamp_i32(value: i64) -> i32 {
+    if value > 2147483647i64 {
+        return 2147483647i32
+    }
+    if value < 0i64 {
+        return 0i32
+    }
+    value.to_i32()
+}
+
+priv fn poll_fd(fd: i32, events: i16, ms: i32) -> i32 needs { Native } {
+    let item = Poll { fd, events }
+    let result: Result<i32, std.os.Errno> = try Darwin.poll(mut item, 1u32, ms)
+    match result {
+        .Ok(value) => value,
+        .Err(std.os.Errno { code }) => if code == std.os.EINTR { -2i32 } else { -1i32 },
+    }
+}
+
+priv fn set_no_sigpipe(fd: i32) -> bool needs { Native } {
+    let one = 1i32
+    Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, mut one, 4u32) == 0i32
+}
+
+priv fn send_all(fd: i32, bytes: [u8], deadline: i64) -> bool needs { Native } {
+    if !set_no_sigpipe(fd) {
+        return false
+    }
+    let offset = 0u64
+    while offset < bytes.len() {
+        let left = deadline - millis()
+        if left <= 0i64 {
+            return false
+        }
+        let ready = poll_fd(fd, POLLOUT, clamp_i32(left))
+        if ready == -2i32 {
+            continue
+        }
+        if ready <= 0i32 {
+            return false
+        }
+        let result = try {
+            Darwin.send(fd, bytes[offset..bytes.len()], MSG_DONTWAIT)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN {
+                    continue
+                }
+                return false
+            },
+        }
+        if result <= 0i64 {
+            return false
+        }
+        offset += result.to_u64()
+    }
+    true
+}
+
+priv fn expect_byte(fd: i32, expected: u8, ms: i32) -> bool needs { Native } {
+    if !set_no_sigpipe(fd) {
+        return false
+    }
+    let deadline = millis() + ms.to_i64()
+    let value = [0u8; 1]
+    loop {
+        let left = deadline - millis()
+        if left <= 0i64 {
+            return false
+        }
+        let ready = poll_fd(fd, POLLIN, clamp_i32(left))
+        if ready == -2i32 {
+            continue
+        }
+        if ready <= 0i32 {
+            return false
+        }
+        let got = try {
+            Darwin.recv(fd, mut value, MSG_DONTWAIT)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN {
+                    continue
+                }
+                return false
+            },
+        }
+        if got <= 0i64 {
+            return false
+        }
+        return value[0] == expected
+    }
+}
+
+priv fn signal_byte(fd: i32, value: u8) -> bool needs { Native } {
+    let bytes: [u8; 1] = [value]
+    send_all(fd, bytes, millis() + 3000i64)
+}
+
+priv fn wait_nohang(child: i32) -> i32 needs { Native } {
+    loop {
+        let result = try {
+            Darwin.waitpid(child, 0u64, WNOHANG)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { -1i32 },
+        }
+        return result
+    }
+}
+
+@c_fn("blood_macprocess_reaper")
+priv fn wait_blocking(context: u64) needs { Darwin } {
+    if context <= 1 || context > 2147483647 { return }
+    let child = context.to_i32()
+    loop {
+        let result = try {
+            Darwin.waitpid(child, 0u64, 0i32)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { -1i32 },
+        }
+        let _ = result
+        return
+    }
+}
+
+priv fn reap_later(child: i32) needs { Native } {
+    if child <= 1i32 {
+        return
+    }
+    // QOS_CLASS_UTILITY; a failed handoff can still be writing its journal.
+    // Only the child PID crosses the asynchronous boundary.
+    Darwin.dispatch(Darwin.queue(0x11, 0), child.to_u64(), Darwin.reaper())
+}
+
+priv fn reap_internal(fd: i32, child: i32) needs { Native } {
+    let _ = Darwin.close(fd)
+    if child <= 1i32 {
+        return
+    }
+    let state = wait_nohang(child)
+    if state != 0i32 {
+        return
+    }
+    let _ = Darwin.kill(child, SIGKILL)
+    reap_later(child)
+}
+
+/// Close `fd`, then target only this unreaped child: reap it if already exited,
+/// otherwise send SIGKILL and reap it outside the request deadline.
+pub fn reap(fd: i32, pid: i32) needs { Native } {
+    reap_internal(fd, pid)
+}
+
+priv fn spawn_peer(binary: str, mode: str, lock: i32, mut child: i32) -> i32 needs { Native } {
+    if !absolute_path(binary) {
+        return -1i32
+    }
+    let pair = PairFds { first: -1i32, second: -1i32 }
+    if Darwin.socketpair(1i32, 1i32, 0i32, mut pair) != 0i32 {
+        return -1i32
+    }
+    if fcntl_value(pair.first, F_SETFD, FD_CLOEXEC) != 0i32 ||
+        fcntl_value(pair.second, F_SETFD, FD_CLOEXEC) != 0i32 {
+        let _ = Darwin.close(pair.first)
+        let _ = Darwin.close(pair.second)
+        return -1i32
+    }
+    let socket_copy = fcntl_value(pair.second, F_DUPFD_CLOEXEC, 10i32)
+    let lock_copy = if lock < 0i32 { -1i32 } else { fcntl_value(lock, F_DUPFD_CLOEXEC, 10i32) }
+    let attr = SpawnAttrs { words: [0u64; 48] }
+    let actions = SpawnActions { words: [0u64; 12] }
+    let initialized = Darwin.posix_spawnattr_init(mut attr) == 0i32
+    let files = Darwin.posix_spawn_file_actions_init(mut actions) == 0i32
+    let ok = initialized && files && socket_copy >= 0i32
+    if ok {
+        ok = Darwin.posix_spawnattr_setflags(mut attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSID) == 0i32
+    }
+    if ok {
+        ok = Darwin.posix_spawn_file_actions_adddup2(mut actions, socket_copy, CONTROL_FD) == 0i32
+    }
+    if ok && lock >= 0i32 {
+        ok = lock_copy >= 0i32 &&
+            Darwin.posix_spawn_file_actions_adddup2(mut actions, lock_copy, STORE_LOCK_FD) == 0i32
+    }
+    if ok {
+        let fd = 0i32
+        while fd < 3i32 {
+            let flags = if fd == 0i32 { O_RDONLY } else { O_WRONLY }
+            if Darwin.posix_spawn_file_actions_addopen(mut actions, fd, c"/dev/null", flags, 0u16) != 0i32 {
+                ok = false
+                break
+            }
+            fd += 1i32
+        }
+    }
+    let home = home_dir()
+    let temp = temp_dir()
+    let spawned = SpawnPid { value: 0i32 }
+    let binary_raw = cbytes(binary)
+    let spawn_status = if ok {
+        let argv_items: Vec<str> = []
+        argv_items.push(binary.clone())
+        argv_items.push(mode.clone())
+        let envp_items: Vec<str> = []
+        envp_items.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+        envp_items.push("HOME=$home")
+        envp_items.push("TMPDIR=$temp")
+        let argv_array = build_cstr_array(argv_items)
+        let envp_array = build_cstr_array(envp_items)
+        match (argv_array, envp_array) {
+            (.Some(argv_buf), .Some(envp_buf)) => {
+                let status = Darwin.posix_spawn(mut spawned, binary_raw.view_of(), actions, attr, argv_buf.slots, envp_buf.slots)
+                free_cstr_array(move argv_buf)
+                free_cstr_array(move envp_buf)
+                status
+            },
+            (.Some(argv_buf), .None) => {
+                free_cstr_array(move argv_buf)
+                -1i32
+            },
+            (.None, .Some(envp_buf)) => {
+                free_cstr_array(move envp_buf)
+                -1i32
+            },
+            (.None, .None) => -1i32,
+        }
+    } else {
+        -1i32
+    }
+    if initialized {
+        let _ = Darwin.posix_spawnattr_destroy(mut attr)
+    }
+    if files {
+        let _ = Darwin.posix_spawn_file_actions_destroy(mut actions)
+    }
+    let _ = Darwin.close(pair.second)
+    if socket_copy >= 0i32 {
+        let _ = Darwin.close(socket_copy)
+    }
+    if lock_copy >= 0i32 {
+        let _ = Darwin.close(lock_copy)
+    }
+    if spawn_status != 0i32 {
+        let _ = Darwin.close(pair.first)
+        return -1i32
+    }
+    child = spawned.value
+    pair.first
+}
+
+// --- handoff, DNS resolver child, health acknowledgment ---
+
+/// Start the signed supervisor after verifying this app's running image and
+/// the helper identity. Sends the uint64 little-endian ticket length and raw
+/// ticket over the inherited socket, waits for 'R', rechecks the child image,
+/// then sends 'G'. On failure the child is waited for without killing.
+pub fn handoff(path: str, team: str, lock: i32, ticket: str) -> i32 needs { Native, macidentity.Native } {
+    if !text_ok(path) || !absolute_path(path) {
+        return 0i32
+    }
+    let binary = executable(path) ?? return 0i32
+    if !running_matches(Darwin.getpid(), binary) {
+        return 0i32
+    }
+    if ticket.len() == 0u64 || ticket.len() > 65536u64 {
+        return 0i32
+    }
+    let tool = "$path/Contents/Helpers/BloodUpdater"
+    if tool.len() >= PATH_MAX {
+        return 0i32
+    }
+    if macidentity.helper_identity(tool, team) != 1i32 {
+        return 0i32
+    }
+    let child = 0i32
+    let fd = spawn_peer(tool, BLOOD_SUPERVISOR_MODE, lock, mut child)
+    if fd < 0i32 {
+        return 0i32
+    }
+    let limit = millis() + 15000i64
+    let length = ticket.len()
+    let length_bytes: [u8; 8] = [
+        (length & 255u64).to_u8(),
+        ((length >> 8u64) & 255u64).to_u8(),
+        ((length >> 16u64) & 255u64).to_u8(),
+        ((length >> 24u64) & 255u64).to_u8(),
+        ((length >> 32u64) & 255u64).to_u8(),
+        ((length >> 40u64) & 255u64).to_u8(),
+        ((length >> 48u64) & 255u64).to_u8(),
+        ((length >> 56u64) & 255u64).to_u8(),
+    ]
+    let ticket_bytes: [u8] = ticket
+    let ok = send_all(fd, length_bytes, limit) && send_all(fd, ticket_bytes, limit) &&
+        expect_byte(fd, 82u8, 60000i32) && running_matches(child, tool) && signal_byte(fd, 71u8)
+    let _ = Darwin.close(fd)
+    if !ok {
+        reap_later(child)
+    }
+    if ok { 1i32 } else { 0i32 }
+}
+
+/// Start one short-lived signed DNS helper, send the uint64 little-endian host
+/// length followed by the host bytes in one non-blocking write, and return the
+/// socket/child pair for the caller to read, cancel or reap.
+pub fn resolve(app: str, team: str, host: str, mut pair: [i32]) -> i32 needs { Native, macidentity.Native } {
+    if !text_ok(app) || !absolute_path(app) || pair.len() != 2u64 {
+        return 0i32
+    }
+    let host_bytes: [u8] = host
+    let hn = host_bytes.len()
+    if hn == 0u64 || hn > 253u64 {
+        return 0i32
+    }
+    let tool = "$app/Contents/Helpers/BloodUpdater"
+    if tool.len() >= PATH_MAX {
+        return 0i32
+    }
+    if macidentity.helper_identity(tool, team) != 1i32 {
+        return 0i32
+    }
+    let child = 0i32
+    let fd = spawn_peer(tool, BLOOD_DNS_MODE, -1i32, mut child)
+    if fd < 0i32 {
+        return 0i32
+    }
+    let request = [0u8; 261]
+    let i = 0u64
+    while i < 8u64 {
+        request[i] = ((hn >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    let j = 0u64
+    while j < hn {
+        request[8u64 + j] = host_bytes[j]
+        j += 1u64
+    }
+    let total = 8u64 + hn
+    if !set_no_sigpipe(fd) {
+        reap_internal(fd, child)
+        return 0i32
+    }
+    let sent = try {
+        Darwin.send(fd, request[0u64..total], MSG_DONTWAIT)?
+    } catch {
+        std.os.Errno { .. } => -1i64,
+    }
+    if sent != total.to_i64() {
+        reap_internal(fd, child)
+        return 0i32
+    }
+    pair[0] = fd
+    pair[1] = child
+    1i32
+}
+
+priv fn health_argument() -> bool needs { Native } {
+    let index = 0u64
+    loop {
+        let arg = match Darwin.blood_arg(index) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if arg == BLOOD_ARG_HEALTH {
+            return true
+        }
+        index += 1u64
+    }
+}
+
+/// Claim the process-wide one-shot acknowledgment gate before inspecting fd 3.
+priv fn claim_health() -> bool needs { Native } {
+    Gate.claim()
+}
+
+priv fn health_exchange() -> bool needs { Native } {
+    signal_byte(CONTROL_FD, 72u8) && expect_byte(CONTROL_FD, 67u8, 60000i32) &&
+        signal_byte(CONTROL_FD, 65u8) && expect_byte(CONTROL_FD, 85u8, 5000i32)
+}
+
+/// Acknowledge the inherited one-shot health socket (fd 3) only after the
+/// exact health argument, peer-pid, signed running helper and helper identity
+/// checks pass. Returns 0 outside health mode, -1 on failed setup/claim, 1 on a
+/// completed exchange, and 2 when the authenticated peer dies mid-exchange.
+pub fn ack(path: str, team: str) -> i32 needs { Native, macidentity.Native } {
+    if !health_argument() {
+        return 0i32
+    }
+    if !claim_health() {
+        return -1i32
+    }
+    if !text_ok(path) || !absolute_path(path) {
+        return -1i32
+    }
+    let tool = "$path/Contents/Helpers/BloodUpdater"
+    if tool.len() >= PATH_MAX {
+        return -1i32
+    }
+    let peer: i32 = 0i32
+    let length: u32 = 4u32
+    if Darwin.getsockopt(CONTROL_FD, SOL_LOCAL, LOCAL_PEERPID, mut peer, mut length) != 0i32 {
+        return -1i32
+    }
+    if peer != Darwin.getppid() || !running_matches(peer, tool) {
+        return -1i32
+    }
+    if macidentity.helper_identity(tool, team) != 1i32 {
+        return -1i32
+    }
+    if fcntl_value(CONTROL_FD, F_SETFD, FD_CLOEXEC) != 0i32 {
+        return -1i32
+    }
+    let ok = health_exchange()
+    let _ = Darwin.close(CONTROL_FD)
+    if ok { 1i32 } else { 2i32 }
+}
+
+/// Poll one bounded read on a resolver/diagnostic stream socket. Returns the
+/// byte count, 0 at EOF, -2 on timeout/EINTR/EAGAIN, or -1 on invalid bounds
+/// or another poll/socket error. Bounds: 1..4096 bytes, 0..50 ms.
+pub fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 needs { Native } {
+    let n = bytes.len()
+    if n == 0u64 || n > 4096u64 || ms < 0i32 || ms > 50i32 {
+        return -1i32
+    }
+    let ready = poll_fd(fd, POLLIN, ms)
+    if ready == -2i32 || ready == 0i32 {
+        return -2i32
+    }
+    if ready < 0i32 {
+        return -1i32
+    }
+    let result = try {
+        Darwin.recv(fd, mut bytes, MSG_DONTWAIT)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN || code == std.os.EINTR {
+                return -2i32
+            }
+            return -1i32
+        },
+    }
+    result.to_i32()
+}

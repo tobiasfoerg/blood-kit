@@ -1,0 +1,88 @@
+namespace glass_showcase
+
+test "compact live Tab bindings reach enabled Reset below the fold" {
+    provide { glass.GlassMac } {
+        let s = initial()
+        s.login = true
+        let scene = ui.Scene.open<Msg>(320, 560.0, 360.0)
+        scene.prefer(.Instant)
+        let win = ui.Window.headless(.Light)
+        let _ = scene.step_with(s, mut win, ui.OutlineText {}, |state, mut v| live_draw(ui.app.MAIN, state, mut v))
+        let page = ui.key("settings").child("content").child("general")
+        let reset = page.child("form").child("reset").child("reset_all").child("reset")
+        for _i in 0..15u64 {
+            let _ = s.traversal.finish(mut scene)
+            scene.input_with(mut s, .Key { key: .Tab }, |state, mut v| live_draw(ui.app.MAIN, state, mut v), reduce)
+            if s.traversal.finish(mut scene) { scene.invalidate() }
+            let _ = scene.step_with(s, mut win, ui.OutlineText {}, |state, mut v| live_draw(ui.app.MAIN, state, mut v))
+            if scene.focused() == reset { break }
+        }
+        assert scene.focused() == reset && scene.scroll_of(page) > 0.0
+        scene.input_with(mut s, .Key { key: .Space }, |state, mut v| live_draw(ui.app.MAIN, state, mut v), reduce)
+        assert !s.login
+    }
+}
+
+test "Delivery day expands the compact page so Friday accepts a pointer click" {
+    provide { glass.GlassMac, ui.WindowHost } {
+        let s = initial()
+        s.page = 2
+        let scene = ui.Scene.open<Msg>(320, 560.0, 360.0)
+        scene.prefer(.Instant)
+        let win = ui.Window.open(560.0, 360.0, "Picker", .Light, .Headless { scale: .Retina2x })
+        defer win.close()
+        assert win.is_open()
+        let select = ui.key("settings").child("content").child("notifications").child("form")
+            .child("schedule").child("day").child("select")
+        let trigger = select.child("trigger").child("action")
+        let _ = scene.step_host_with(s, mut win, draw)
+        for id in [trigger, select.child("menu").index(2).child("item")] {
+            scene.input_with(mut s, .Wheel { x: 400.0, y: 170.0, dy: 800.0 }, draw, reduce)
+            let _ = scene.step_host_with(s, mut win, draw)
+            let .Some(r) = scene.rect_of(id) else { assert false; return }
+            assert r.y > 53.0 && r.y + r.h <= 360.0
+            let x = r.x + r.w * 0.5
+            let y = r.y + r.h * 0.5
+            scene.input_with(mut s, .Down { x, y }, draw, reduce)
+            scene.input_with(mut s, .Up { x, y }, draw, reduce)
+            let _ = scene.step_host_with(s, mut win, draw)
+        }
+        assert s.day == 2 && !s.day_picker.open && scene.focused() == trigger
+    }
+}
+
+test "reset compares against the last system snapshot" {
+    provide { glass.GlassMac } {
+        let s = initial()
+        let system = glass.Prefs { unified: true, system_colors: true, dark: true,
+            accent_rgb: .Some(0x838383), high_contrast: true, reduced_motion: true }
+        s.prefs = system
+        s.baseline = system
+        let cmds = ui.Cmds.new<Msg>()
+        assert !changed(s)
+        update(mut s, .Dark, mut cmds)
+        assert changed(s)
+        update(mut s, .Reset, mut cmds)
+        assert !changed(s) && s.prefs == system
+    }
+}
+
+test "Down can move through the already selected page without adding history" {
+    provide { glass.GlassMac } {
+        let s = initial()
+        let scene = ui.Scene.open<Msg>(256, 724.0, 628.0)
+        let window = ui.Window.headless(.Light)
+        let rows = ui.key("settings").child("material").child("sidebar").child("nav").child("list")
+        let general = rows.child("nav-row-0").child("action")
+        let appearance = rows.child("nav-row-1").child("action")
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Activate { id: appearance }, draw, reduce)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Focus { id: general }, draw, reduce)
+        scene.input_with(mut s, .Key { key: .Down }, draw, reduce)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        assert s.page == 1 && scene.focused() == appearance
+        scene.input_with(mut s, .Key { key: .Down }, draw, reduce)
+        assert s.page == 2 && glass.back(mut s.history) == .Some(1) && glass.back(mut s.history) == .Some(0)
+    }
+}

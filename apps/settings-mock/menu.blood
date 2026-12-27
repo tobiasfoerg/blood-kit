@@ -1,0 +1,111 @@
+namespace settings_mock
+
+priv fn accessibility(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
+    glass.section(mut v, "display", p, "Display", 4) { mut row, i =>
+        if i == 0 { glass.toggle(mut row, "contrast", p, "Increase contrast", p.high_contrast, !s.host.high_contrast, .Contrast) }
+        if i == 1 { glass.toggle(mut row, "solid", p, "Reduce transparency", glass.solid(p), !s.host.opaque && !p.high_contrast, .Solid) }
+        if i == 2 { glass.toggle(mut row, "marks", p, "Differentiate without color", p.differentiate, !s.host.differentiate, .Marks) }
+        if i == 3 { glass.toggle(mut row, "motion", p, "Reduce motion", p.reduced_motion, !s.host.reduced_motion, .Motion) }
+    }
+    glass.description(mut v, "help", p, "These settings affect only this preview. Accessibility options enabled on your Mac stay on.")
+}
+
+priv fn category(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
+    let labels = ["Wi-Fi", "Bluetooth", "Show network status", "VPN", "Low Power Mode",
+        "Open at login", "", "", "Automatically hide the Dock", "Automatically adjust brightness", "",
+        "Ask Siri", "Show recent searches", "Shuffle wallpaper", "Allow notifications",
+        "Play sound effects", "Do Not Disturb", "App & Website Activity", "Show clock",
+        "Show privacy indicators", "Keyboard navigation", "Natural scrolling", "Tap to click"]
+    glass.section(mut v, "local", p, "", 1) { mut row, _ =>
+        glass.toggle(mut row, "enabled", p, labels[s.page], s.local[s.page], true, .Local(s.page))
+    }
+    glass.description(mut v, "help", p, "This is a local preview. Changes don’t affect your Mac.")
+    glass.button(mut v, "appearance", p, "Appearance", .Normal, true, .Go(APPEARANCE))
+    glass.button(mut v, "menu", p, "Menu Bar", .Normal, true, .Go(MENU))
+}
+
+priv fn tile(mut v: ui.View<Msg>, key: str, symbol: str, rgb: u32) {
+    let st = v.style(ui.Style {
+        radius: 5.0
+        gradient: .Some(ui.Gradient { from: color(rgb).mix_srgb(color(0xffffff), 0.18), to: color(rgb) })
+        shadow_alpha: 0.16, shadow_blur: 1.0
+    })
+    v.stack(key, ui.Box { style: st, ..ui.Box.fixed(20.0, 20.0) }) { mut b =>
+        b.system_symbol("glyph", symbol, 20.0, 13.0, 1, .Color { color: color(0xffffff) })
+    }
+    v.decorative()
+}
+
+priv fn gallery(p: glass.Prefs, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(color(glass.ink(p)).with_alpha(0.10)) })
+    v.col("illustration", ui.Box { w: .Fixed { pt: 88.0 }, gap: 4.0 }) { mut art =>
+        for i in 0..3u64 {
+            art.row("line-$i", ui.Box { gap: 4.0, h: .Fixed { pt: 16.0 } }) { mut line =>
+                line.rect("unit", ui.Box { style: st, ..ui.Box.fixed(16.0, 16.0) })
+                line.rect("unit2", ui.Box { style: st, w: .Fixed { pt: if i == 1 { 48.0 } else { 16.0 } }, h: .Fill })
+                line.rect("wide", ui.Box { style: st, h: .Fill })
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn menu_bar(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
+    // Reserve room for the full label, the longest value and the chevron.
+    let compact = v.width() - layout(s).sidebar < 486.0
+    glass.section(mut v, "options", p, "", 3) { mut row, i =>
+        if i == 0 {
+            glass.picker(mut row, "hide", p, if compact { "Auto-hide" } else { "Automatically hide and show the menu bar" },
+                ["In Full Screen Only", "Always", "Never"], s.hide, true, |a| Msg.Pick(.Hide, a))
+        } else if i == 1 {
+            glass.toggle(mut row, "background", p, "Show menu bar background", s.background, true, .Background)
+        } else {
+            glass.picker(mut row, "recent", p, if compact { "Recent items" } else { "Recent documents, applications, and servers" },
+                ["10", "15", "20", "5"], s.recent, true, |a| Msg.Pick(.Recent, a))
+        }
+    }
+    glass.section(mut v, "gallery", p, "", 1) { mut row, _ =>
+        glass.toggle(mut row, "suggestions", p, "Show suggestions in Control Gallery", s.suggestions, true, .Suggestions)
+    }
+    v.spacer("between", .Fill, .Fixed { pt: 1.0 })
+    glass.section(mut v, "add", p, "Menu Bar Controls", 1) { mut row, _ =>
+        row.row("catalog", ui.Box { align: .Center, pad: ui.Insets.xy(0.0, 10.0), gap: 16.0 }) { mut r =>
+            r.col("intro", ui.Box { gap: 8.0 }) { mut copy =>
+                copy.col("explanation", ui.Box { max_w: 278.0 }) { mut note =>
+                    glass.description(mut note, "explain", p, "System and app controls can be configured to appear in both Control Center and the menu bar.")
+                }
+                glass.button(mut copy, "library", p, if s.library { "Done" } else { "Add Controls…" }, .Normal, true, .Library)
+            }
+            if !compact { gallery(p, mut r) }
+        }
+    }
+    if s.library {
+        glass.section(mut v, "more", p, "", 3) { mut r, i =>
+            let names = ["Sound", "Display", "Screen Time"]
+            glass.checkbox(mut r, "add-$i", p, names[i], s.additional[i], true, .Additional(i))
+        }
+    }
+    let names = ["Siri", "Wi-Fi", "Bluetooth", "Battery", "AirDrop", "Focus"]
+    let icons = ["waveform", "wifi", "antenna.radiowaves.left.and.right", "battery.100percent", "dot.radiowaves.left.and.right", "moon.fill"]
+    let colors: [u32; 6] = [0x8649cd, 0x267dff, 0x267dff, 0x49bd5c, 0x469cff, 0x6050dd]
+    glass.section(mut v, "controls", p, "", 7) { mut row, i =>
+        if i == 0 {
+            row.row("clock", ui.Box { h: .Fixed { pt: 41.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 27.0 } }) { mut r =>
+                tile(mut r, "tile", "clock.fill", 0x898990)
+                label(mut r, "title", p, "Clock")
+                glass.button(mut r, "options", p, if s.clock { "Done" } else { "Clock Options…" }, .Normal, true, .Clock)
+            }
+            if s.clock { glass.toggle(mut row, "format", p, "Use a 24-hour clock", s.military, true, .TimeFormat) }
+        } else {
+            let j = i - 1
+            row.row("item-$j", ui.Box { h: .Fixed { pt: 41.0 }, align: .Center }) { mut item =>
+                glass.checkbox_with_icon(mut item, "check", p, names[j], s.extras[j], true, Msg.Extra(j), 20.0) { mut r =>
+                    tile(mut r, "tile", icons[j], colors[j])
+                }
+                if j == 3 {
+                    glass.button(mut item, "options", p, if compact { "Battery…" } else { "Battery Options…" }, .Normal, true, .Go(4))
+                }
+            }
+        }
+    }
+}

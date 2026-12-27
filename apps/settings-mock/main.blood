@@ -1,0 +1,244 @@
+/// A local settings window. No action in this model writes to the host.
+namespace settings_mock
+
+priv const ACCESS: u64 = 6
+priv const APPEARANCE: u64 = 7
+priv const MENU: u64 = 10
+priv const PAGES: [str; 23] = [
+    "Wi-Fi", "Bluetooth", "Network", "VPN", "Battery",
+    "General", "Accessibility", "Appearance", "Desktop & Dock", "Displays", "Menu Bar",
+    "Siri", "Spotlight", "Wallpaper", "Notifications", "Sound", "Focus", "Screen Time",
+    "Lock Screen", "Privacy & Security", "Keyboard", "Mouse", "Trackpad",
+]
+priv const SYMBOLS: [str; 23] = [
+    "wifi", "antenna.radiowaves.left.and.right", "globe", "network", "battery.100percent",
+    "gearshape", "accessibility", "circle.lefthalf.filled", "dock.rectangle", "sun.max.fill",
+    "switch.2", "waveform", "magnifyingglass", "photo", "bell.fill", "speaker.wave.2.fill",
+    "moon.fill", "hourglass", "lock.fill", "hand.raised.fill", "keyboard", "computermouse", "rectangle",
+]
+
+@derive(Copy, Eq)
+priv enum Mode { Light, Dark, Auto }
+@derive(Copy, Eq)
+priv enum Menu { Highlight, Size, Hide, Recent }
+
+priv enum Msg {
+    Refresh, Find, Clear, Edit(ui.FieldChange), Go(u64), Back, Forward, Tab(bool),
+    Theme(Mode), Tint(glass.Intensity), Accent(u64), Folder(u64), Icons(u64),
+    Pick(Menu, glass.Pick), Wallpaper, Contrast, Solid, Marks, Motion,
+    Background, Suggestions, Library, Clock, TimeFormat, Extra(u64), Additional(u64), Local(u64),
+}
+
+priv struct State {
+    host: glass.Prefs = glass.Prefs {}
+    fd: i32 = -1i32
+    traversal: glass.Traversal = glass.Traversal.new()
+    sidebar_width: f32 = 232.0
+    page: u64 = APPEARANCE
+    history: glass.History = glass.History {}
+    query: ui.TextField = ui.TextField {}
+    guard: glass.Composition = glass.Composition.new()
+    mode: Mode = .Auto
+    accent: u64 = 0
+    folder: u64 = 0
+    icons: u64 = 2
+    tint: glass.Intensity = .Tint(50)
+    highlight: glass.Picker = glass.Picker {}
+    size: glass.Picker = glass.Picker { selected: 1 }
+    hide: glass.Picker = glass.Picker {}
+    recent: glass.Picker = glass.Picker {}
+    wallpaper: bool = true
+    contrast: bool = false
+    solid: bool = false
+    marks: bool = false
+    motion: bool = false
+    background: bool = false
+    suggestions: bool = true
+    library: bool = false
+    clock: bool = false
+    military: bool = true
+    extras: [bool; 6] = [true, true, false, true, false, false]
+    additional: [bool; 3] = [false; 3]
+    local: [bool; 23] = [false; 23]
+}
+
+priv fn initial() -> State {
+    let s = State {}
+    glass.remember(mut s.history, 5)
+    glass.remember(mut s.history, APPEARANCE)
+    s
+}
+
+/// Keep system restrictions in force even when the preview overrides appearance.
+priv fn palette(s: State) -> glass.Prefs {
+    let dark = match s.mode { .Light => false, .Dark => true, .Auto => s.host.dark }
+    let accent: Option<u32> = if s.accent == 0 { s.host.accent_rgb } else { .Some(swatch_rgb(s.accent, dark)) }
+    let selection = if s.accent == 0 {
+        if s.host.system_colors { s.host.selection_rgb } else { Option.Some(0x006be6u32) }
+    } else { accent }
+    let highlight: Option<u32> = if s.highlight.selected == 0 { s.host.highlight_rgb } else { .Some(swatch_rgb(s.highlight.selected, dark)) }
+    let p = glass.Prefs {
+        unified: true, dark, accent_rgb: accent, selection_rgb: selection, highlight_rgb: highlight
+        high_contrast: s.contrast || s.host.high_contrast
+        reduced_motion: s.motion || s.host.reduced_motion
+        opaque: s.solid || s.host.opaque
+        differentiate: s.marks || s.host.differentiate
+        tint_percent: match s.tint { .Tint(n) => .Some(n), .System => .None }
+        ..s.host
+    }
+    p
+}
+
+priv fn nav_id() -> ui.Id { ui.key("root").child("material").child("sidebar").child("nav") }
+priv fn field_id() -> ui.Id { nav_id().child("search-row").child("nav-search") }
+priv fn body_id(page: u64) -> ui.Id { ui.key("root").child("content").child("page-$page") }
+
+priv fn focus_page(mut s: State, page: u64, mut c: ui.Cmds<Msg>) {
+    s.page = page
+    s.guard.reset()
+    s.query.set("")
+    s.traversal.focus(nav_id().child("list").child("nav-row-$page").child("action"), mut c)
+}
+
+priv fn pick(mut s: State, menu: Menu, action: glass.Pick, mut c: ui.Cmds<Msg>) {
+    let form = body_id(s.page)
+    let row = match menu {
+        .Highlight => {
+            let _ = s.highlight.apply(action, 9, true)
+            form.child("theme").child("highlight")
+        }
+        .Size => {
+            let _ = s.size.apply(action, 3, true)
+            form.child("windows").child("size")
+        }
+        .Hide => {
+            let _ = s.hide.apply(action, 3, true)
+            form.child("options").child("hide")
+        }
+        .Recent => {
+            let _ = s.recent.apply(action, 4, true)
+            form.child("options").child("recent")
+        }
+    }
+    s.traversal.focus(row.child("select").child("trigger").child("action"), mut c)
+}
+
+priv fn apply(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    if !(msg is .Refresh) && !(msg is .Tab(_)) {
+        if !(msg is .Pick(.Highlight, _)) { s.highlight.open = false }
+        if !(msg is .Pick(.Size, _)) { s.size.open = false }
+        if !(msg is .Pick(.Hide, _)) { s.hide.open = false }
+        if !(msg is .Pick(.Recent, _)) { s.recent.open = false }
+    }
+    match move msg {
+        .Refresh => {}
+        .Tab(reverse) => s.traversal.tab(reverse, mut c)
+        .Find => s.traversal.focus(field_id(), mut c)
+        .Edit(edit) => s.guard.edit(mut s.query, edit)
+        .Clear => s.guard.clear_and_focus(mut s.query, mut c, field_id())
+        .Go(page) => if page < PAGES.len() {
+            glass.remember(mut s.history, page)
+            focus_page(mut s, page, mut c)
+        }
+        .Back => if glass.back(mut s.history) is .Some(i) { focus_page(mut s, i, mut c) }
+        .Forward => if glass.forward(mut s.history) is .Some(i) { focus_page(mut s, i, mut c) }
+        .Theme(mode) => s.mode = mode
+        .Accent(i) => s.accent = i
+        .Folder(i) => s.folder = i
+        .Icons(i) => s.icons = i
+        .Tint(value) => s.tint = value
+        .Pick(menu, action) => pick(mut s, menu, action, mut c)
+        .Wallpaper => s.wallpaper = !s.wallpaper
+        .Contrast => s.contrast = !s.contrast
+        .Marks => s.marks = !s.marks
+        .Motion => s.motion = !s.motion
+        .Solid => s.solid = !s.solid
+        .Background => s.background = !s.background
+        .Suggestions => s.suggestions = !s.suggestions
+        .Clock => s.clock = !s.clock
+        .TimeFormat => s.military = !s.military
+        .Library => s.library = !s.library
+        .Extra(i) => s.extras[i] = !s.extras[i]
+        .Additional(i) => s.additional[i] = !s.additional[i]
+        .Local(i) => s.local[i] = !s.local[i]
+    }
+}
+
+priv fn sidebar(s: State, p: glass.Prefs, mut v: ui.View<Msg>) {
+    let items = Vec.new<glass.Item>()
+    for i in 0..PAGES.len() {
+        items.push(glass.Item { index: i, label: PAGES[i].clone(), enabled: true })
+    }
+    glass.grouped_navigation(mut v, "nav", p, items, s.page, s.query, s.guard,
+        |move edit| Msg.Edit(move edit), Msg.Clear, |i| Msg.Go(i), [5, 14, 18],
+        |mut head| profile(mut head, p), |mut row, pos| category_icon(mut row, s, p, pos))
+}
+
+priv fn layout(s: State) -> glass.SettingsLayout {
+    glass.SettingsLayout { sidebar: s.sidebar_width, material: s.wallpaper }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s)
+    glass.tab_keys(mut v, |reverse| Msg.Tab(reverse))
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Find)
+    v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
+    v.key(.Char { ch: ']' }, ui.Mods { cmd: true }, .Forward)
+    glass.settings_page_with(mut v, "root", glass.Prefs { tint_percent: .None, ..p }, PAGES[s.page], "page-${s.page}",
+        s.history.can_back(), s.history.can_forward(), Msg.Back, Msg.Forward, layout(s),
+        |mut side| sidebar(s, p, mut side), |mut body| {
+            if s.page == APPEARANCE { appearance(s, p, mut body) }
+            else if s.page == MENU { menu_bar(s, p, mut body) }
+            else if s.page == ACCESS { accessibility(s, p, mut body) }
+            else { category(s, p, mut body) }
+        })
+}
+
+priv fn spec(s: State) -> ui.app.WindowSpec {
+    let p = palette(s)
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(740.0, 624.0)
+            min: .Some(ui.app.Size.new(560.0, 360.0))
+            toolbar: .Unified { sidebar_w: if glass.solid(p) || !s.wallpaper { 0.0 } else { layout(s).sidebar } }
+        }
+        capacity: 1024
+        theme: if p.dark { .Dark } else { .Light }
+        motion: if p.reduced_motion { .Reduced } else { .Full }
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "System Settings · Mock", spec(s))
+    glass.subscribe(mut sh, s.fd, .Refresh)
+}
+
+priv fn update(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { glass.GlassMac } {
+    if msg is .Refresh {
+        s.host = glass.refresh(mut s.fd, s.host)
+    } else {
+        apply(mut s, move msg, mut c)
+    }
+}
+
+priv fn live() -> u8 needs { glass.GlassMac, ui.WindowHost } {
+    let s = initial()
+    s.host = glass.refresh(mut s.fd, s.host)
+    defer glass.watch_stop()
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    while runner.next(mut s, shell, |_id, state, mut v| draw(state, mut v), update) {
+        s.traversal.after_turn(mut runner, ui.app.MAIN)
+    }
+    if runner.has_open_error(ui.app.MAIN) { 2u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { glass.GlassMac, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.is_empty() { return live() }
+        if args.len() == 3 && args[0] == "--render" { return render(args[1], args[2]) }
+        std.sys.Stdio.write_out("Usage: settings-mock [--render light|dark|menu|compact|display|tinted output.png]\n") ?? ()
+        2u8
+    }
+}

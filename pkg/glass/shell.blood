@@ -1,0 +1,73 @@
+namespace glass
+
+pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, text: str) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(ui.Color.from_rgb(ink(p), 1.0))
+    })
+    v.text_box(key, text, .Fill, .Hug, style)
+    v.describe_heading()
+}
+
+pub fn description<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, text: str) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.from_rgb(secondary(p), 1.0))
+    })
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+pub fn destination<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, selected: bool, enabled: bool, move msg: Msg) {
+    let fg = color(if selected { selection_foreground(p) } else { ink(p) })
+    let bg = ui.Color.from_rgb(selection(p), if selected { 1.0 } else { 0.0 })
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 7.0
+        bg: .Some(bg)
+        hover_bg: .Some(if selected { bg } else { fg.with_alpha(0.08) })
+        color: .Some(fg)
+        border: .Some(fg)
+        border_w: if selected && (p.differentiate || p.high_contrast) { 1.0 } else { 0.0 }
+        opacity: if enabled { 1.0 } else { 0.5 }
+        focus_for: v.scope_id().child(key)
+    })
+    let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    v.button_box(key, label, .Fill, .Fixed { pt: 30.0 }, st, move msg)
+    v.describe(if enabled { flags } else { flags | ui.DISABLED }, "")
+}
+
+/// Navigation and detail have independent scroll containers. Keep key stable.
+pub fn workspace<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, title: str, nav: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    workspace_page(mut v, key, p, title, "detail", nav, body)
+}
+
+/// A separate identity per detail viewport keeps scroll offsets independent.
+pub fn workspace_page<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, title: str, page: str, nav: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let tint = wash(p)
+    let background = ui.Color.from_rgb(if p.dark { 0x222328 } else { 0xeceef3 }, 1.0)
+    let base = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(background, tint, tint.a)) })
+    let side = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if p.dark { 0x212126 } else { 0xf2f2f4 }, if solid(p) { 1.0 } else if p.dark { 0.66 } else { 0.65 })) })
+    let width: f32 = if p.unified { 210.0 } else { std.num.min<f32>(210.0, v.width() * 0.36) }
+    let padding = ui.Insets { left: 10.0, right: 10.0, top: if p.unified { 54.0 } else { 14.0 }, bottom: 14.0 }
+    v.row(key, ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        if p.unified {
+            v.stack("material", ui.Box { w: .Fixed { pt: width }, h: .Fill }) { mut v =>
+                if !solid(p) {
+                    let hole = v.style(ui.Style { vibrancy: true })
+                    v.rect("backing", ui.Box { w: .Fill, h: .Fill, style: hole })
+                    v.decorative()
+                }
+                v.scroll("sidebar", ui.Box { w: .Fill, h: .Fill, style: side, pad: padding, gap: 2.0 }, nav)
+            }
+        } else {
+            v.scroll("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: side, pad: padding, gap: 2.0 }, nav)
+        }
+        v.col("content", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 14.0), gap: 14.0 }) { mut v =>
+            heading(mut v, "title", p, title)
+            v.scroll(page, ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}

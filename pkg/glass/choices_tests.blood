@@ -1,0 +1,28 @@
+namespace glass
+
+test "intensity values clamp to the tint range" {
+    assert tint_value(Intensity.System) == 0u8
+    assert tint_value(Intensity.Tint(0u8)) == 0u8
+    assert tint_value(Intensity.Tint(73u8)) == 73u8
+    assert tint_value(Intensity.Tint(255u8)) == 100u8
+}
+
+test "slider values become finite rounded tint percentages" {
+    assert tint_from_slider(0.0) == Intensity.Tint(0u8)
+    assert tint_from_slider(42.4) == Intensity.Tint(42u8)
+    assert tint_from_slider(42.5) == Intensity.Tint(43u8)
+    assert tint_from_slider(-5.0) == Intensity.Tint(0u8)
+    assert tint_from_slider(105.0) == Intensity.Tint(100u8)
+}
+
+test "repeated, disabled and out of range menu picks never report a change" (seed: u64) {
+    let n = 1 + seed % 200
+    let picker = Picker { selected: n - 1 }
+    assert !picker.apply(.Toggle, n, true)
+    assert !picker.apply(.Choose(n), n, true)
+    assert picker.open
+    assert !picker.apply(.Choose(n - 1), n, true)
+    assert !picker.open
+    assert !picker.apply(.Toggle, n, false)
+    assert !picker.open && picker.selected == n - 1
+}

@@ -1,0 +1,200 @@
+namespace glass
+
+priv enum ScrollEvent { Edit(ui.FieldChange), Clear, Select(u64), Flip(u64), ResetPressed, Other }
+
+priv struct ScrollModel {
+    prefs: Prefs = Prefs { unified: true, reduced_motion: true }
+    selected: u64 = 0
+    query: ui.TextField = ui.TextField {}
+    composition: Composition = Composition.new()
+    flips: [bool; 10] = [false, false, false, false, false, false, false, false, false, false]
+    resets: u64 = 0
+}
+
+priv fn scroll_nav() -> ui.Id {
+    ui.key("scrolltest").child("material").child("sidebar").child("nav")
+}
+
+priv fn scroll_page() -> ui.Id {
+    ui.key("scrolltest").child("content").child("page")
+}
+
+priv fn scroll_search() -> ui.Id {
+    scroll_nav().child("search-row").child("nav-search")
+}
+
+priv fn scroll_row(index: u64) -> ui.Id {
+    scroll_nav().child("list").child("nav-row-$index").child("action")
+}
+
+priv fn scroll_list() -> ui.Id {
+    scroll_nav().child("list")
+}
+
+priv fn scroll_switch(index: u64) -> ui.Id {
+    scroll_page().child("sw-$index").child("action")
+}
+
+priv fn scroll_reset() -> ui.Id {
+    scroll_page().child("reset")
+}
+
+priv fn scroll_rows(s: ScrollModel, count: u64, mut v: ui.View<ScrollEvent>) {
+    let items = Vec.new<Item>()
+    for i in 0..count {
+        items.push(Item { index: i, label: "Destination $i", enabled: true })
+    }
+    let symbols = ["gearshape.fill"]
+    settings_navigation(mut v, "nav", s.prefs, items, symbols, s.selected, s.query, s.composition,
+        |move edit| ScrollEvent.Edit(move edit), ScrollEvent.Clear, |i| ScrollEvent.Select(i))
+}
+
+priv fn draw_sidebar(s: ScrollModel, mut v: ui.View<ScrollEvent>) {
+    settings_page(mut v, "scrolltest", s.prefs, "Catalog", "page", false, false,
+        ScrollEvent.Other, ScrollEvent.Other, { mut side => scroll_rows(s, 23, mut side) },
+        { mut body => button(mut body, "details", s.prefs, "Details", .Normal, true, ScrollEvent.Other) })
+}
+
+priv fn draw_form(s: ScrollModel, mut v: ui.View<ScrollEvent>) {
+    settings_page(mut v, "scrolltest", s.prefs, "Settings", "page", false, false,
+        ScrollEvent.Other, ScrollEvent.Other, { mut side => scroll_rows(s, 12, mut side) },
+        { mut body =>
+            for i in 0..10u64 {
+                toggle_row(mut body, "sw-$i", s.prefs, "Switch $i",
+                    if i == 0 { "Detail line" } else { "" }, s.flips[i], i != 3, ScrollEvent.Flip(i))
+            }
+            button(mut body, "reset", s.prefs, "Reset", .Normal, true, ScrollEvent.ResetPressed)
+        })
+}
+
+priv fn scroll_on(mut s: ScrollModel, move msg: ScrollEvent, move cmds: ui.Cmds<ScrollEvent>) -> ui.Cmds<ScrollEvent> {
+    match move msg {
+        .Edit(edit) => s.composition.edit(mut s.query, edit)
+        .Clear => {
+            s.composition.clear_and_focus(mut s.query, mut cmds, scroll_search())
+        }
+        .Select(index) => {
+            s.selected = index
+            cmds.focus(scroll_row(index))
+        }
+        .Flip(index) => s.flips[index] = !s.flips[index]
+        .ResetPressed => s.resets += 1
+        .Other => {}
+    }
+    cmds
+}
+
+test "sidebar reveals 23 destinations on down and up without losing focus" {
+    let s = ScrollModel {}
+    let w = ui.Scene.open<ScrollEvent>(256, 560.0, 360.0)
+    w.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_sidebar)
+    input_with_reveal(mut w, mut s, .Focus { id: scroll_row(7) }, draw_sidebar, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_sidebar)
+    assert w.focused() == scroll_row(7)
+    let .Some(list_rect) = w.rect_of(scroll_list()) else { assert false; return }
+    for i in 8..23u64 {
+        input_with_reveal(mut w, mut s, .Key { key: .Down }, draw_sidebar, scroll_on)
+        let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_sidebar)
+        assert w.focused() == scroll_row(i)
+        assert w.control(scroll_row(i)) is .Some(_)
+        assert w.scroll_of(scroll_list()) > 0.0
+        let .Some(row_rect) = w.rect_of(scroll_row(i)) else { assert false; return }
+        assert row_rect.y >= list_rect.y && row_rect.y + row_rect.h <= list_rect.y + list_rect.h
+    }
+    for i in 0..15u64 {
+        let target = 22u64 - i
+        input_with_reveal(mut w, mut s, .Key { key: .Up }, draw_sidebar, scroll_on)
+        let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_sidebar)
+        assert w.focused() == scroll_row(target - 1)
+    }
+}
+
+test "keyboard tab reaches lower form controls skips disabled and wraps" {
+    let s = ScrollModel {}
+    let w = ui.Scene.open<ScrollEvent>(256, 560.0, 360.0)
+    w.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    input_with_reveal(mut w, mut s, .Focus { id: scroll_switch(0) }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.focused() == scroll_switch(0)
+    let page = scroll_page()
+    // PageDown scrolls the focused control's page and PageUp returns to the top.
+    input_with_reveal(mut w, mut s, .Key { key: .PageDown }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.scroll_of(page) > 0.0
+    input_with_reveal(mut w, mut s, .Key { key: .PageUp }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.scroll_of(page) == 0.0
+    let reached = false
+    for _ in 0..30u64 {
+        input_with_reveal(mut w, mut s, .Key { key: .Tab }, draw_form, scroll_on)
+        let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+        assert w.focused() != scroll_switch(3)
+        if w.focused() == scroll_reset() {
+            reached = true
+            break
+        }
+    }
+    assert reached
+    assert w.scroll_of(page) > 0.0
+    let .Some(rect) = w.rect_of(scroll_reset()) else { assert false; return }
+    assert rect.y >= 53.0 && rect.y + rect.h <= 360.0
+    assert w.control(scroll_reset()) is .Some(_)
+    // Space activates the revealed Reset button.
+    input_with_reveal(mut w, mut s, .Key { key: .Space }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert s.resets == 1
+    // Next Tab wraps to the fixed Search field, and Shift-Tab comes back.
+    input_with_reveal(mut w, mut s, .Key { key: .Tab }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.focused() == scroll_search()
+    input_with_reveal(mut w, mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.focused() == scroll_reset()
+}
+
+test "tab from a clipped focused control still advances to a visible target" {
+    let s = ScrollModel {}
+    let w = ui.Scene.open<ScrollEvent>(256, 560.0, 360.0)
+    w.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    input_with_reveal(mut w, mut s, .Focus { id: scroll_switch(2) }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    // Wheel the page so the focused switch is clipped, then Tab must still advance.
+    input_with_reveal(mut w, mut s, .Wheel { x: 400.0, y: 200.0, dy: 580.0 }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.control(scroll_switch(2)) is .None
+    let target = scroll_switch(4)
+    let found = false
+    for _ in 0..4u64 {
+        input_with_reveal(mut w, mut s, .Key { key: .Tab }, draw_form, scroll_on)
+        let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+        if w.focused() == target { found = true; break }
+    }
+    assert found
+}
+
+test "shrinking the window keeps a focused below-fold control revealable" {
+    let s = ScrollModel {}
+    let w = ui.Scene.open<ScrollEvent>(256, 724.0, 628.0)
+    w.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    input_with_reveal(mut w, mut s, .Focus { id: scroll_reset() }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.focused() == scroll_reset()
+    assert w.scroll_of(scroll_page()) == 0.0
+    input_with_reveal(mut w, mut s, .Resize { width: 560.0, height: 360.0 }, draw_form, scroll_on)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.focused() == scroll_reset()
+    assert reveal_focus(mut w)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
+    assert w.scroll_of(scroll_page()) > 0.0
+    let .Some(rect) = w.rect_of(scroll_reset()) else { assert false; return }
+    assert rect.y >= 53.0 && rect.y + rect.h <= 360.0
+    assert w.control(scroll_reset()) is .Some(_)
+}

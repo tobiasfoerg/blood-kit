@@ -1,0 +1,191 @@
+namespace updater
+
+/// Only application-specific decisions cross this boundary. Quiesce must
+/// drain existing work and expire pending approvals after user approval.
+@derive(Copy, Eq)
+pub enum Event { CanQuit, Quiesce, StillIdle, CancelPause, Ready, InspectPause, FinishPause }
+
+@derive(Copy, Eq)
+pub enum ServiceState { Inactive, PausedForUpdate, UserPaused, UserStopped, Busy }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    NoTransaction, Declined, Busy, QuitNow, NeedsRecovery, RolledBack, Healthy, ServicePending
+}
+
+/// Never ask for a restart after an explicit Pause/Stop. FinishPause and
+/// CancelPause must themselves compare-and-set while holding the daemon lock.
+priv fn finish_service(event: Event, lifecycle: |Event| -> ServiceState) -> bool {
+    let before = lifecycle(.InspectPause)
+    if before != .PausedForUpdate { return before != .Busy }
+    let state = lifecycle(event)
+    state != .Busy && state != .PausedForUpdate
+}
+
+@derive(std.Json)
+priv struct Ticket {
+    bundle: str
+    app: str
+    team: str
+    cli: str
+    guard: str
+    root: str
+    previous: u64
+    health_ms: u64
+    maximum: u64
+    key: str
+    origin: str
+    dev: bool
+    raw: str
+    signature: str
+    before: str
+    after: str
+}
+
+priv fn ticket(a: App, u: Update) -> str needs { Native } fails { Error } {
+    std.json.encode(Ticket {
+        bundle: a.bundle.clone(), app: a.trust.app_id.clone(), team: a.team.clone()
+        cli: a.cli.clone(), guard: a.service_lock.clone(), root: a.trust.root.clone()
+        previous: a.installed, health_ms: a.health_ms, maximum: a.trust.maximum
+        key: std.enc.hex_32(a.trust.public_key), origin: u.origin(), dev: u.channel == .Dev
+        raw: std.json.encode(u.data), signature: std.enc.hex_str(u.signature)
+        before: std.enc.hex_32(image(a.bundle)?), after: std.enc.hex_32(image(candidate(a, u)?)?)
+    })
+}
+
+priv fn transaction(a: App, u: Update) -> Record needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if u.build() <= a.installed { fail Error.StaleBuild }
+    let tx = Record { previous: a.installed, candidate: u.build(), phase: .Prepared, offer: u.fingerprint,
+        site: site(a), before: [0u8; 32], after: [0u8; 32] }
+    if load(store(a.trust))? is .Some(old) {
+        if pending_phase(old.phase) { fail Error.Conflict }
+        if !valid(old, tx) { fail Error.StaleBuild }
+    }
+    tx
+}
+
+/// Called only after an online final check matched the exact displayed offer.
+priv fn handoff(a: App, u: Update, lock: i32, lifecycle: |Event| -> ServiceState)
+    -> Outcome needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = transaction(a, u)?
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    if lifecycle(.CanQuit) == .Busy { return .Busy }
+    unpack(a, u)?
+    let plan = ticket(a, u)?
+    let service = lifecycle(.Quiesce)
+    if service == .Busy {
+        if !finish_service(.CancelPause, lifecycle) { return .ServicePending }
+        return .Busy
+    }
+    if lifecycle(.StillIdle) == .Busy || Native.handoff(a.bundle, a.team, lock, plan) != 1 {
+        if !finish_service(.CancelPause, lifecycle) { return .ServicePending }
+        return .Busy
+    }
+    // The independently verified supervisor now owns the lock. The old UI
+    // must exit promptly; no update is attempted if it stays alive.
+    .QuitNow
+}
+
+priv fn site(a: App) -> [u8; 32] {
+    std.crypto.sha256("${a.team}:${a.trust.app_id}:${a.bundle}")
+}
+
+/// Decide only from a verified running image and its canonical install site.
+/// Only a durable health receipt can admit the replacement. No recovery
+/// path initiates a second exchange.
+priv fn reconcile(tx: Record, location: [u8; 32], build: u64, running: [u8; 32]) -> Outcome {
+    if tx.site != location { return .NeedsRecovery }
+    if build > tx.candidate && !pending_phase(tx.phase) { return .NoTransaction }
+    if build == tx.previous && running == tx.before && tx.phase != .Healthy { return .RolledBack }
+    // Replaced without a terminal receipt can also mean the disk failed
+    // while recording a rejected health probe. Never infer success there.
+    // Prepared is durable before the exchange. If the candidate is live while
+    // the journal still says Prepared, the supervisor never recorded the
+    // exchange and therefore could not have completed its health handshake.
+    if build == tx.candidate && running == tx.after && tx.phase == .Healthy {
+        return .Healthy
+    }
+    .NeedsRecovery
+}
+
+priv fn cleanup_record(t: Trust, tx: Record) needs { Native } {
+    let _ = Native.cleanup(store(t), std.enc.hex_32(tx.offer))
+}
+
+/// Deliberate recovery after installing a newer, independently verified
+/// complete app at the same path. Never execute the interrupted candidate.
+pub fn recover(a: App, confirmed: bool, lifecycle: |Event| -> ServiceState)
+    -> Outcome needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !confirmed { return .Declined }
+    let fd = acquire(a.trust)?
+    defer Native.close(fd)
+    let root = store(a.trust)
+    let .Some(tx) = load(root)? else { return .NoTransaction }
+    if !pending_phase(tx.phase) { return .NoTransaction }
+    if tx.site != site(a) || a.installed <= tx.candidate { return .NeedsRecovery }
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    let running = image(a.bundle)?
+    if lifecycle(.Ready) == .Busy { return .NeedsRecovery }
+    // Product readiness can run arbitrary work. Recheck both the signed
+    // process and disk image before replacing the interrupted receipt.
+    if !valid_app(a) || image(a.bundle)? != running { fail Error.InvalidIdentity }
+    advance_recovery(root, tx, site(a), a.installed, running)?
+    cleanup_record(a.trust, tx)
+    if !finish_service(.FinishPause, lifecycle) { return .ServicePending }
+    .Healthy
+}
+
+/// A durable terminal receipt is also the anti-replay floor. A crash before
+/// the receipt is reconciled from the actual running image, never a PID file.
+pub fn startup(a: App, lifecycle: |Event| -> ServiceState)
+    -> Outcome needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    ensure_trust(a.trust)?
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    if lifecycle(.Ready) == .Busy { return .NeedsRecovery }
+    // A replacement may be waiting for its supervisor to commit and unlock.
+    let root = store(a.trust)
+    let interrupted = false
+    if load(root)? is .Some(receipt) {
+        if receipt.site != site(a) { return .NeedsRecovery }
+        let helper_app = if a.installed == receipt.candidate {
+            std.path.join(std.path.join(root, std.enc.hex_32(receipt.offer)), "unpacked/Candidate.app")
+        } else { a.bundle.clone() }
+        let ack = Native.ack(helper_app, a.team)
+        if ack < 0 { return .NeedsRecovery }
+        interrupted = ack == 2
+    }
+    let fd = acquire(a.trust)?
+    defer Native.close(fd)
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    reconcile_locked(a, image(a.bundle)?, interrupted, lifecycle)?
+}
+
+// Ready and the one-shot handoff can both block. Use the verified image
+// and the receipt read *after* obtaining exclusive ownership.
+priv fn reconcile_locked(a: App, running: [u8; 32], interrupted: bool, lifecycle: |Event| -> ServiceState)
+    -> Outcome needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let root = store(a.trust)
+    let .Some(tx) = load(root)? else {
+        if interrupted { return .NeedsRecovery }
+        // A crash during quiescence may precede the first durable receipt.
+        if !finish_service(.FinishPause, lifecycle) { return .ServicePending }
+        return .NoTransaction
+    }
+    let outcome = reconcile(tx, site(a), a.installed, running)
+    if interrupted && (pending_phase(tx.phase) || outcome == .NoTransaction) { return .NeedsRecovery }
+    if outcome == .NeedsRecovery { return outcome }
+    if outcome == .NoTransaction {
+        save(root, Record { previous: tx.candidate, candidate: a.installed, phase: .Healthy,
+            before: tx.after, after: running, ..tx })?
+    }
+    if outcome == .RolledBack {
+        if tx.phase == .Prepared { save(root, Record { phase: .Aborted, ..tx })? }
+        if tx.phase == .Replaced || tx.phase == .Restoring { save(root, Record { phase: .RolledBack, ..tx })? }
+    }
+    // A previous writer may have died between rename and directory sync.
+    // A visible terminal receipt alone cannot authorize deleting the backup.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    cleanup_record(a.trust, tx)
+    if !finish_service(.FinishPause, lifecycle) { return .ServicePending }
+    outcome
+}

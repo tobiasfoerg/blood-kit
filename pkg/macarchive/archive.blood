@@ -1,0 +1,1093 @@
+/// Safe bounded extraction of a signed code-only macOS update ZIP.
+///
+/// The archive must contain one top-level `<name>.app` directory and may contain
+/// ditto's top-level `__MACOSX` AppleDouble metadata directory (ignored). The app
+/// is extracted privately and exposed as `<dest>/Candidate.app`. Paths, links,
+/// special files, duplicates, encryption, permission bits and size/count bounds
+/// are checked before and during extraction. No shell or system extraction helper
+/// is used and no process is started.
+namespace macarchive
+
+/// Narrow typed bindings to the macOS libarchive, Darwin libc and CoreFoundation
+/// entry points used by [[extract]]. Wire `provide { Native }` at the root.
+pub shareable extern service Native {
+    // libarchive
+    priv fn archive_read_new() -> Option<std.ffi.Ptr<u8>> = "archive_read_new";
+    priv fn archive_read_support_format_zip(archive: std.ffi.Ptr<u8>) -> i32 = "archive_read_support_format_zip";
+    priv fn archive_read_set_options(archive: std.ffi.Ptr<u8>, options: std.ffi.CStr) -> i32 = "archive_read_set_options";
+    priv fn archive_read_open_fd(archive: std.ffi.Ptr<u8>, fd: i32, block_size: std.ffi.CSize) -> i32 = "archive_read_open_fd";
+    priv fn archive_read_next_header(archive: std.ffi.Ptr<u8>, mut entry: Option<std.ffi.Ptr<u8>>) -> i32 = "archive_read_next_header";
+    priv fn archive_read_data(archive: std.ffi.Ptr<u8>, @ptr mut buf: [u8], want: std.ffi.CSize) -> i64 = "archive_read_data";
+    priv fn archive_read_data_skip(archive: std.ffi.Ptr<u8>) -> i32 = "archive_read_data_skip";
+    priv fn archive_read_close(archive: std.ffi.Ptr<u8>) -> i32 = "archive_read_close";
+    priv fn archive_read_free(archive: std.ffi.Ptr<u8>) -> i32 = "archive_read_free";
+    priv fn archive_entry_pathname(entry: std.ffi.Ptr<u8>) -> Option<std.ffi.CStr> = "archive_entry_pathname";
+    priv fn archive_entry_symlink(entry: std.ffi.Ptr<u8>) -> Option<std.ffi.CStr> = "archive_entry_symlink";
+    priv fn archive_entry_hardlink(entry: std.ffi.Ptr<u8>) -> Option<std.ffi.CStr> = "archive_entry_hardlink";
+    priv fn archive_entry_filetype(entry: std.ffi.Ptr<u8>) -> u32 = "archive_entry_filetype";
+    priv fn archive_entry_perm(entry: std.ffi.Ptr<u8>) -> u32 = "archive_entry_perm";
+    priv fn archive_entry_size(entry: std.ffi.Ptr<u8>) -> i64 = "archive_entry_size";
+    priv fn archive_entry_is_encrypted(entry: std.ffi.Ptr<u8>) -> i32 = "archive_entry_is_encrypted";
+
+    // CoreFoundation: NSString decomposedStringWithCanonicalMapping +
+    // lowercaseStringWithLocale:en_US_POSIX + strict UTF-8 data conversion.
+    priv fn cf_string_create_with_bytes(alloc: Option<std.ffi.Ptr<u8>>, @ptr bytes: [u8], num_bytes: i64, encoding: u32, external: u8) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithBytes";
+    priv fn cf_string_create_mutable_copy(alloc: Option<std.ffi.Ptr<u8>>, max_length: i64, source: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateMutableCopy";
+    priv fn cf_string_normalize(mutable: std.ffi.Ptr<u8>, form: i64) = "CFStringNormalize";
+    priv fn cf_string_create_with_c_string(alloc: Option<std.ffi.Ptr<u8>>, text: std.ffi.CStr, encoding: u32) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateWithCString";
+    priv fn cf_locale_create(alloc: Option<std.ffi.Ptr<u8>>, identifier: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFLocaleCreate";
+    priv fn cf_string_lowercase(mutable: std.ffi.Ptr<u8>, locale: std.ffi.Ptr<u8>) = "CFStringLowercase";
+    priv fn cf_string_create_external_representation(alloc: Option<std.ffi.Ptr<u8>>, source: std.ffi.Ptr<u8>, encoding: u32, loss_byte: u8) -> Option<std.ffi.Ptr<u8>> = "CFStringCreateExternalRepresentation";
+    priv fn cf_data_get_length(data: std.ffi.Ptr<u8>) -> i64 = "CFDataGetLength";
+    priv fn cf_data_get_byte_ptr(data: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "CFDataGetBytePtr";
+    priv fn cf_release(value: std.ffi.Ptr<u8>) = "CFRelease";
+    priv fn memcpy(@ptr mut out: [u8], source: std.ffi.Ptr<u8>, count: std.ffi.CSize) = "memcpy";
+
+    // Darwin libc
+    priv fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn openat(dirfd: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+    priv fn uid() -> u32 = "geteuid"
+    priv fn fstatat(dirfd: i32, name: std.ffi.CStr, mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    priv fn mkdirat(dirfd: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    priv fn unlinkat(dirfd: i32, name: std.ffi.CStr, flags: i32) -> i32 = "unlinkat";
+    priv fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+    priv fn fchmodat(dirfd: i32, name: std.ffi.CStr, mode: u32, flags: i32) -> i32 = "fchmodat";
+    priv fn fsync(fd: i32) -> i32 = "fsync";
+    priv fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    priv fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    priv fn symlinkat(target: std.ffi.CStr, dirfd: i32, name: std.ffi.CStr) -> i32 = "symlinkat";
+    priv fn getdirentries64(fd: i32, mut buf: [u8], mut base: i64) -> i64 = "__getdirentries64";
+}
+
+const ARCHIVE_OK: i32 = 0
+const ARCHIVE_EOF: i32 = 1
+const MAX_ENTRIES: u64 = 16384
+const MAX_PATH_BYTES: u64 = 4096
+const MAX_NAME_BYTES: u64 = 255
+const MAX_COMPONENTS: u64 = 128
+const MAX_TRIE_NODES: u64 = 65536
+const IO_CHUNK: u64 = 65536
+const DIRENT_BUFFER_BYTES: u64 = 32768
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+const O_NOFOLLOW: i32 = 0x0000_0100
+const O_CREAT: i32 = 0x0000_0200
+const O_EXCL: i32 = 0x0000_0800
+const O_DIRECTORY: i32 = 0x0010_0000
+const O_CLOEXEC: i32 = 0x0100_0000
+const O_NOFOLLOW_ANY: i32 = 0x2000_0000
+const F_DUPFD_CLOEXEC: i32 = 67
+const SEEK_SET: i32 = 0
+const AT_SYMLINK_NOFOLLOW: i32 = 0x0020
+const AT_REMOVEDIR: i32 = 0x0080
+
+const S_IFMT: u32 = 0o170000
+const S_IFDIR: u32 = 0o040000
+const S_IFREG: u32 = 0o100000
+const S_IFLNK: u32 = 0o120000
+const SPECIAL_PERM_MASK: u32 = 0o7000
+const MAX_RAW_PERM: u32 = 0o777
+
+const CF_UTF8: u32 = 0x0800_0100
+const CF_NORMALIZATION_FORM_D: i64 = 0
+const NO_INDEX: u32 = 0xffff_ffffu32
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Extracts `fd` (a regular ZIP file positioned anywhere) into the fresh
+/// directory `dest`, exposing its single `<name>.app` as `<dest>/Candidate.app`.
+/// Returns 1 on complete verified extraction, 0 on any validation, limit or
+/// filesystem failure. `maximum` bounds total declared and actual expansion
+/// (files, directory entries and symlink targets); 0 is refused. On failure any
+/// partially created `dest` tree is removed.
+pub fn extract(fd: i32, dest: str, maximum: u64) -> i32 needs { Native } {
+    if extract_impl(fd, dest, maximum) { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Byte/path validation
+// ---------------------------------------------------------------------------
+
+priv fn valid_utf8(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len {
+        let c: u8 = bytes[i]
+        i += 1
+        if c < 0x80u8 {
+            if c == 0u8 { return false }
+            continue
+        }
+        if c >= 0xC2u8 && c <= 0xDFu8 {
+            if i >= bytes.len || (bytes[i] & 0xC0u8) != 0x80u8 { return false }
+            i += 1
+        } else if c >= 0xE0u8 && c <= 0xEFu8 {
+            if i + 1u64 >= bytes.len { return false }
+            let b1: u8 = bytes[i]
+            let b2: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if c == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if c == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            i += 2u64
+        } else if c >= 0xF0u8 && c <= 0xF4u8 {
+            if i + 2u64 >= bytes.len { return false }
+            let b1: u8 = bytes[i]
+            let b2: u8 = bytes[i + 1u64]
+            let b3: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if c == 0xF0u8 && b1 < 0x90u8 { return false }
+            if c == 0xF4u8 && b1 >= 0x90u8 { return false }
+            i += 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_control(bytes: [u8]) -> bool {
+    for i in 0..bytes.len {
+        let c: u8 = bytes[i]
+        if c < 0x20u8 || c == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv struct DestPath {
+    parent: str
+    name: str
+}
+
+priv fn prepare_host_path(path: str) -> Option<DestPath> {
+    let bytes: [u8] = path
+    let n: u64 = bytes.len
+    if n == 0u64 || n > MAX_PATH_BYTES { return .None }
+    if bytes[0] != '/' || n == 1u64 || bytes[n - 1u64] == '/' { return .None }
+    if has_control(bytes) || !valid_utf8(bytes) { return .None }
+    let slash: u64 = 0
+    for i in 0..n {
+        if bytes[i] == '/' { slash = i }
+    }
+    let base_len: u64 = n - slash - 1u64
+    if base_len == 0u64 { return .None }
+    if (base_len == 1u64 && bytes[slash + 1u64] == '.') ||
+        (base_len == 2u64 && bytes[slash + 1u64] == '.' && bytes[slash + 2u64] == '.') {
+        return .None
+    }
+    let parent_len: u64 = if slash == 0u64 { 1u64 } else { slash }
+    let parent: str = path[0..parent_len].clone()
+    let name: str = path[slash + 1u64..n].clone()
+    .Some(DestPath { parent, name })
+}
+
+priv fn split_archive(path: str, is_dir: bool) -> Option<Vec<str>> {
+    let bytes: [u8] = path
+    let len: u64 = bytes.len
+    if len == 0u64 || len > MAX_PATH_BYTES { return .None }
+    if bytes[0] == '/' { return .None }
+    if has_control(bytes) || !valid_utf8(bytes) { return .None }
+    for i in 0..len {
+        if bytes[i] == '\\' { return .None }
+    }
+    if bytes[len - 1u64] == '/' {
+        if !is_dir { return .None }
+        len -= 1u64
+        if len == 0u64 || bytes[len - 1u64] == '/' { return .None }
+    }
+    if len == 0u64 { return .None }
+    let comps: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || bytes[i] == '/' {
+            if i == start { return .None }
+            let clen: u64 = i - start
+            if clen > MAX_NAME_BYTES || comps.len() >= MAX_COMPONENTS { return .None }
+            if (clen == 1u64 && bytes[start] == '.') ||
+                (clen == 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.') {
+                return .None
+            }
+            comps.push(path[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if comps.len() == 0u64 { return .None }
+    .Some(comps)
+}
+
+priv fn validate_symlink_target(target: str, parent_depth: u64) -> bool {
+    let bytes: [u8] = target
+    let len: u64 = bytes.len
+    if len == 0u64 || len > MAX_PATH_BYTES { return false }
+    if bytes[0] == '/' || bytes[len - 1u64] == '/' { return false }
+    if has_control(bytes) || !valid_utf8(bytes) { return false }
+    for i in 0..len {
+        if bytes[i] == '\\' { return false }
+    }
+    let depth: u64 = parent_depth
+    let comps: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || bytes[i] == '/' {
+            let clen: u64 = i - start
+            if clen == 0u64 || clen > MAX_NAME_BYTES { return false }
+            comps += 1u64
+            if comps > MAX_COMPONENTS { return false }
+            if clen == 2u64 && bytes[start] == '.' && bytes[start + 1u64] == '.' {
+                if depth == 0u64 { return false }
+                depth -= 1u64
+            } else if !(clen == 1u64 && bytes[start] == '.') {
+                if depth >= MAX_PATH_BYTES { return false }
+                depth += 1u64
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// CoreFoundation NFD + en_US_POSIX lowercase normalization
+// ---------------------------------------------------------------------------
+
+priv fn cf_release_opt(value: Option<std.ffi.Ptr<u8>>) needs { Native } {
+    if value is .Some(ptr) { Native.cf_release(ptr) }
+}
+
+priv fn normalize_key(raw: str) -> Option<str> needs { Native } {
+    let bytes: [u8] = raw
+    if bytes.len == 0u64 { return .None }
+    let alloc: Option<std.ffi.Ptr<u8>> = .None
+    let source_opt = Native.cf_string_create_with_bytes(
+        alloc, bytes, bytes.len.to_i64(), CF_UTF8, 0u8)
+    let .Some(source) = source_opt else { return .None }
+    let mutable_opt = Native.cf_string_create_mutable_copy(alloc, 0i64, source)
+    Native.cf_release(source)
+    let .Some(mutable) = mutable_opt else { return .None }
+    Native.cf_string_normalize(mutable, CF_NORMALIZATION_FORM_D)
+    let locale_str_opt = Native.cf_string_create_with_c_string(
+        alloc, c"en_US_POSIX", CF_UTF8)
+    let .Some(locale_str) = locale_str_opt else {
+        Native.cf_release(mutable)
+        return .None
+    }
+    let locale_opt = Native.cf_locale_create(alloc, locale_str)
+    Native.cf_release(locale_str)
+    let .Some(locale) = locale_opt else {
+        Native.cf_release(mutable)
+        return .None
+    }
+    Native.cf_string_lowercase(mutable, locale)
+    Native.cf_release(locale)
+    let data_opt = Native.cf_string_create_external_representation(
+        alloc, mutable, CF_UTF8, 0u8)
+    Native.cf_release(mutable)
+    let .Some(data) = data_opt else { return .None }
+    let length_i64: i64 = Native.cf_data_get_length(data)
+    if length_i64 <= 0i64 {
+        Native.cf_release(data)
+        return .None
+    }
+    let length: u64 = length_i64.to_u64()
+    let ptr_opt = Native.cf_data_get_byte_ptr(data)
+    let .Some(ptr) = ptr_opt else {
+        Native.cf_release(data)
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(length)
+    let slice: [u8] = out.slice_mut(0u64, length)
+    Native.memcpy(mut slice, ptr, std.ffi.CSize.from_u64(length))
+    Native.cf_release(data)
+    if out.len() == 0u64 { return .None }
+    let key: str = out.to_str() ?? return .None
+    .Some(key)
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate-detecting trie (case/Unicode-folded keys, raw output names)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum NodeKind {
+    Implicit,
+    Dir,
+    File,
+    Symlink,
+}
+
+priv struct Node {
+    key: str
+    raw: str
+    perm: u32
+    kind: NodeKind
+    explicit_entry: bool
+    parent: u32
+    children: Vec<u32>
+}
+
+priv struct Trie {
+    nodes: Vec<Node>
+    slots: Vec<u32>
+}
+
+priv struct Scan {
+    app_tree: Trie
+    meta_tree: Trie
+    expansion_limit: u64
+    entries: u64
+    declared_total: u64
+    actual_total: u64
+    have_root: bool
+    root_name: str
+    have_app_entry: bool
+    app_root_explicit: bool
+    meta_root_explicit: bool
+}
+
+@overflow(wrap)
+priv fn trie_hash(parent: u32, key: str) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    let p: u64 = parent.to_u64()
+    for i: u64 in 0..8u64 {
+        h ^= (p >> (i * 8u64)) & 0xFFu64
+        h *= 1099511628211u64
+    }
+    let bytes: [u8] = key
+    for i in 0..bytes.len {
+        h ^= bytes[i].to_u64()
+        h *= 1099511628211u64
+    }
+    h
+}
+
+priv fn trie_init(root_key: str, root_raw: str) -> Trie {
+    let nodes: Vec<Node> = Vec.with_capacity(64)
+    nodes.push(Node {
+        key: root_key.clone()
+        raw: root_raw.clone()
+        perm: 0o755u32
+        kind: .Dir
+        explicit_entry: false
+        parent: NO_INDEX
+        children: Vec.new()
+    })
+    let slots: Vec<u32> = Vec.with_capacity(256)
+    for _ in 0..256u64 { slots.push(NO_INDEX) }
+    Trie { nodes, slots }
+}
+
+priv fn trie_rehash(mut trie: Trie, new_cap: u32) -> bool {
+    let cap_u: u64 = new_cap.to_u64()
+    if cap_u == 0u64 { return false }
+    let slots: Vec<u32> = Vec.with_capacity(cap_u)
+    for _ in 0..cap_u { slots.push(NO_INDEX) }
+    let mask: u32 = new_cap - 1u32
+    for i in 1..trie.nodes.len() {
+        let parent: u32 = trie.nodes[i].parent
+        let h: u64 = trie_hash(parent, trie.nodes[i].key)
+        let pos: u32 = (h & mask.to_u64()).to_u32()
+        while slots[pos.to_u64()] != NO_INDEX {
+            pos = (pos + 1u32) & mask
+        }
+        slots[pos.to_u64()] = i.to_u32()
+    }
+    trie.slots = slots
+    true
+}
+
+priv fn trie_lookup(trie: Trie, parent: u32, key: str) -> Option<u32> {
+    let slot_count: u64 = trie.slots.len()
+    if slot_count == 0u64 { return .None }
+    let mask: u32 = slot_count.to_u32() - 1u32
+    let h: u64 = trie_hash(parent, key)
+    let pos: u32 = (h & mask.to_u64()).to_u32()
+    for _ in 0..slot_count {
+        let idx: u32 = trie.slots[pos.to_u64()]
+        if idx == NO_INDEX { return .None }
+        let node = trie.nodes[idx.to_u64()]
+        if node.parent == parent && node.key == key { return .Some(idx) }
+        pos = (pos + 1u32) & mask
+    }
+    .None
+}
+
+priv fn trie_add_node(mut trie: Trie, parent: u32, key: str, raw: str,
+                     kind: NodeKind, perm: u32) -> Option<u32> {
+    let count: u64 = trie.nodes.len()
+    if count >= MAX_TRIE_NODES { return .None }
+    if parent != NO_INDEX && parent.to_u64() >= count { return .None }
+    if trie.slots.len() == 0u64 {
+        if !trie_rehash(mut trie, 256u32) { return .None }
+    } else if (count + 1u64) * 10u64 >= trie.slots.len() * 7u64 {
+        let next_cap: u64 = trie.slots.len() * 2u64
+        if next_cap > 0x8000_0000u64 { return .None }
+        if !trie_rehash(mut trie, next_cap.to_u32()) { return .None }
+    }
+    let idx: u32 = trie.nodes.len().to_u32()
+    if parent != NO_INDEX {
+        trie.nodes[parent.to_u64()].children.push(idx)
+    }
+    trie.nodes.push(Node {
+        key: key.clone()
+        raw: raw.clone()
+        perm
+        kind
+        explicit_entry: kind != .Implicit
+        parent
+        children: Vec.new()
+    })
+    if parent != NO_INDEX {
+        let mask: u32 = trie.slots.len().to_u32() - 1u32
+        let h: u64 = trie_hash(parent, key)
+        let pos: u32 = (h & mask.to_u64()).to_u32()
+        while trie.slots[pos.to_u64()] != NO_INDEX {
+            pos = (pos + 1u32) & mask
+        }
+        trie.slots[pos.to_u64()] = idx
+    }
+    .Some(idx)
+}
+
+priv fn trie_add_path(mut trie: Trie, comps: Vec<str>,
+                      entry_kind: NodeKind, perm: u32) -> bool needs { Native } {
+    let count: u64 = comps.len()
+    let current: u32 = 0u32
+    for i in 1..count {
+        let raw: str = comps[i]
+        let key: str = normalize_key(raw) ?? return false
+        let last: bool = i + 1u64 == count
+        if trie_lookup(trie, current, key) is .Some(next) {
+            let existing_kind: NodeKind = trie.nodes[next.to_u64()].kind
+            if !last {
+                if existing_kind != .Implicit && existing_kind != .Dir { return false }
+            } else {
+                if existing_kind != .Implicit { return false }
+                if entry_kind == .Dir {
+                    trie.nodes[next.to_u64()].kind = .Dir
+                    trie.nodes[next.to_u64()].explicit_entry = true
+                    trie.nodes[next.to_u64()].perm = perm
+                } else {
+                    if trie.nodes[next.to_u64()].children.len() != 0u64 { return false }
+                    trie.nodes[next.to_u64()].kind = entry_kind
+                    trie.nodes[next.to_u64()].explicit_entry = true
+                    trie.nodes[next.to_u64()].perm = perm
+                }
+            }
+            current = next
+        } else {
+            let kind: NodeKind = if last { entry_kind } else { .Implicit }
+            let next_perm: u32 = if last { perm } else { 0o755u32 }
+            let next: u32 = trie_add_node(mut trie, current, key, raw, kind, next_perm)
+                ?? return false
+            current = next
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Small CStr/Libarchive wrappers
+// ---------------------------------------------------------------------------
+
+priv fn open_host_dir(path: str) -> i32 needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(path) ?? return -1
+        let flags: i32 = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+        let fd: i32 = try {
+            Native.open(c, flags, 0u32)?
+        } catch {
+            std.os.Errno { .. } => return -1,
+        }
+        fd
+    }
+}
+
+priv fn open_at_fd(parent_fd: i32, name: str, flags: i32, mode: u32) -> i32 needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return -1
+        let fd: i32 = try {
+            Native.openat(parent_fd, c, flags, mode)?
+        } catch {
+            std.os.Errno { .. } => return -1,
+        }
+        fd
+    }
+}
+
+priv fn open_or_make_dir(parent_fd: i32, name: str) -> i32 needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return -1
+        let flags: i32 = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let first: i32 = try {
+            Native.openat(parent_fd, c, flags, 0u32)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { -2i32 } else { return -1 },
+        }
+        if first >= 0i32 { return first }
+        if first != -2i32 { return -1 }
+        let mk: i32 = try {
+            let _ = Native.mkdirat(parent_fd, c, 0o700u32)?
+            0i32
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { 0i32 } else { return -1 },
+        }
+        if mk != 0i32 { return -1 }
+        let second: i32 = try {
+            Native.openat(parent_fd, c, flags, 0u32)?
+        } catch {
+            std.os.Errno { .. } => return -1,
+        }
+        second
+    }
+}
+
+priv fn path_status(parent_fd: i32, name: str) -> i32 needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return -1
+        let st = std.sys.zero_stat()
+        try {
+            let _ = Native.fstatat(parent_fd, c, mut st, AT_SYMLINK_NOFOLLOW)?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+}
+
+priv fn mkdir_named(parent_fd: i32, name: str, mode: u32) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return false
+        try {
+            let _ = Native.mkdirat(parent_fd, c, mode)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+}
+
+priv fn symlink_named(parent_fd: i32, target: str, name: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        let target_c: std.ffi.CStr = std.ffi.CStr.from_str(target) ?? return false
+        let name_c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return false
+        Native.symlinkat(target_c, parent_fd, name_c) == 0i32
+    }
+}
+
+priv fn fstat_fd(fd: i32, mut st: std.sys.CStat) -> bool needs { Native } {
+    Native.fstat(fd, mut st) == 0i32
+}
+
+priv fn stat_same(left: std.sys.CStat, right: std.sys.CStat) -> bool {
+    if std.sys.stat_dev(left) != std.sys.stat_dev(right) { return false }
+    if std.sys.stat_ino(left) != std.sys.stat_ino(right) { return false }
+    if std.sys.stat_size(left) != std.sys.stat_size(right) { return false }
+    let lm = std.sys.stat_mtime(left)
+    let rm = std.sys.stat_mtime(right)
+    if lm.sec != rm.sec || lm.nsec != rm.nsec { return false }
+    let lc = std.sys.stat_ctime(left)
+    let rc = std.sys.stat_ctime(right)
+    if lc.sec != rc.sec || lc.nsec != rc.nsec { return false }
+    true
+}
+
+priv fn stat_is_regular(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st).to_u32() & S_IFMT) == S_IFREG
+}
+
+priv fn stat_is_dir(st: std.sys.CStat) -> bool {
+    (std.sys.stat_mode(st).to_u32() & S_IFMT) == S_IFDIR
+}
+
+priv fn close_fd(fd: i32) needs { Native } {
+    if fd >= 0i32 { let _ = Native.close(fd) }
+}
+
+// ---------------------------------------------------------------------------
+// Extraction primitives
+// ---------------------------------------------------------------------------
+
+priv fn open_output_chain(dest_fd: i32, comps: Vec<str>, count: u64) -> i32 needs { Native } {
+    if count == 0u64 { return -1 }
+    let current: i32 = -1
+    for i in 0..count {
+        let parent: i32 = if i == 0u64 { dest_fd } else { current }
+        let next: i32 = if i == 0u64 {
+            open_or_make_dir(parent, "Candidate.app")
+        } else {
+            open_or_make_dir(parent, comps[i])
+        }
+        if next < 0i32 {
+            if current >= 0i32 { close_fd(current) }
+            return -1
+        }
+        if current >= 0i32 { close_fd(current) }
+        current = next
+    }
+    current
+}
+
+priv fn make_dirs(dest_fd: i32, comps: Vec<str>) -> bool needs { Native } {
+    let count: u64 = comps.len()
+    let fd: i32 = open_output_chain(dest_fd, comps, count)
+    if fd < 0i32 { return false }
+    Native.close(fd) == 0i32
+}
+
+priv fn write_symlink(dest_fd: i32, comps: Vec<str>, target: str) -> bool needs { Native } {
+    let count: u64 = comps.len()
+    if count < 2u64 { return false }
+    let parent_fd: i32 = open_output_chain(dest_fd, comps, count - 1u64)
+    if parent_fd < 0i32 { return false }
+    let ok: bool = symlink_named(parent_fd, target, comps[count - 1u64])
+    let close_ok: bool = Native.close(parent_fd) == 0i32
+    ok && close_ok
+}
+
+priv fn write_all(fd: i32, buf: [u8]) -> bool needs { Native } {
+    let done: u64 = 0
+    while done < buf.len {
+        let n: i64 = try {
+            Native.write(fd, buf[done..buf.len])?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return false
+            },
+        }
+        if n <= 0i64 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+priv fn write_file(mut scan: Scan, dest_fd: i32, archive: std.ffi.Ptr<u8>,
+                   comps: Vec<str>, declared: u64, perm: u32) -> bool needs { Native } {
+    let count: u64 = comps.len()
+    if count < 2u64 { return false }
+    let parent_fd: i32 = open_output_chain(dest_fd, comps, count - 1u64)
+    if parent_fd < 0i32 { return false }
+    let final_name: str = comps[count - 1u64]
+    let flags: i32 = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+    let fd: i32 = open_at_fd(parent_fd, final_name, flags, 0o600u32)
+    let close_parent_ok: bool = Native.close(parent_fd) == 0i32
+    if close_parent_ok == false || fd < 0i32 {
+        if fd >= 0i32 { close_fd(fd) }
+        return false
+    }
+    let ok: bool = true
+    let written: u64 = 0
+    let buf: [u8; 65536] = [0u8; 65536]
+    while ok {
+        let remaining: u64 = scan.expansion_limit - scan.actual_total
+        let want: u64 = IO_CHUNK
+        if remaining < want { want = remaining + 1u64 }
+        let n: i64 = Native.archive_read_data(archive, mut buf, std.ffi.CSize.from_u64(want))
+        if n < 0i64 { ok = false; break }
+        if n == 0i64 { break }
+        let amount: u64 = n.to_u64()
+        if amount > remaining || written > declared || amount > declared - written {
+            ok = false
+            break
+        }
+        let chunk_len: u64 = amount
+        if !write_all(fd, buf[0..chunk_len]) {
+            ok = false
+            break
+        }
+        written += amount
+        scan.actual_total += amount
+    }
+    if ok && written != declared { ok = false }
+    if ok && Native.fchmod(fd, perm) != 0i32 { ok = false }
+    if ok && Native.fsync(fd) != 0i32 { ok = false }
+    if Native.close(fd) != 0i32 { ok = false }
+    ok
+}
+
+priv fn apply_dir_perms(parent_fd: i32, trie: Trie, idx: u32) -> bool needs { Native } {
+    let raw: str = trie.nodes[idx.to_u64()].raw
+    let flags: i32 = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    let dir_fd: i32 = open_at_fd(parent_fd, raw, flags, 0u32)
+    if dir_fd < 0i32 { return false }
+    let ok: bool = true
+    let child_count: u64 = trie.nodes[idx.to_u64()].children.len()
+    let i: u64 = 0
+    while i < child_count && ok {
+        let child_idx: u32 = trie.nodes[idx.to_u64()].children[i]
+        let child_kind: NodeKind = trie.nodes[child_idx.to_u64()].kind
+        if child_kind == .Implicit || child_kind == .Dir {
+            ok = apply_dir_perms(dir_fd, trie, child_idx)
+        }
+        i += 1u64
+    }
+    if ok && Native.fchmod(dir_fd, trie.nodes[idx.to_u64()].perm) != 0i32 { ok = false }
+    if ok && Native.fsync(dir_fd) != 0i32 { ok = false }
+    if Native.close(dir_fd) != 0i32 { ok = false }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup tree removal (never follows symlinks)
+// ---------------------------------------------------------------------------
+
+priv fn remove_entry_bytes(parent_fd: i32, name_bytes: [u8]) needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_bytes(name_bytes) ?? return
+        remove_tree(parent_fd, c)
+    }
+}
+
+priv fn remove_tree(parent_fd: i32, name: std.ffi.CStr) needs { Native } {
+    let st = std.sys.zero_stat()
+    let got: bool = try {
+        let _ = Native.fstatat(parent_fd, name, mut st, AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !got { return }
+    if stat_is_dir(st) {
+        if std.sys.stat_uid(st) != Native.uid() { return }
+        let flags: i32 = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let dir_fd: i32 = try {
+            Native.openat(parent_fd, name, flags, 0u32)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if dir_fd < 0i32 {
+            let _ = Native.fchmodat(parent_fd, name, 0o700u32, AT_SYMLINK_NOFOLLOW)
+            dir_fd = try {
+                Native.openat(parent_fd, name, flags, 0u32)?
+            } catch {
+                std.os.Errno { .. } => -1i32,
+            }
+        }
+        if dir_fd >= 0i32 {
+            let opened = std.sys.zero_stat()
+            if !fstat_fd(dir_fd, mut opened) || std.sys.stat_uid(opened) != Native.uid() ||
+                std.sys.stat_dev(opened) != std.sys.stat_dev(st) || std.sys.stat_ino(opened) != std.sys.stat_ino(st) ||
+                Native.fchmod(dir_fd, 0o700) != 0 {
+                let _ = Native.close(dir_fd)
+                return
+            }
+            let buf: Vec<u8> = std.Vec.zeroed_u8(DIRENT_BUFFER_BYTES)
+            let base: i64 = 0
+            loop {
+                let block: [u8] = buf.slice_mut(0u64, DIRENT_BUFFER_BYTES)
+                let n: i64 = Native.getdirentries64(dir_fd, mut block, mut base)
+                if n <= 0i64 { break }
+                let total: u64 = n.to_u64()
+                if total > DIRENT_BUFFER_BYTES { break }
+                let at: u64 = 0
+                while at < total {
+                    if total - at < 21u64 { break }
+                    let rec_len: u64 = block[at + 16u64].to_u64()
+                        | (block[at + 17u64].to_u64() << 8u64)
+                    let name_len: u64 = block[at + 18u64].to_u64()
+                        | (block[at + 19u64].to_u64() << 8u64)
+                    if rec_len < 21u64 || rec_len > total - at || name_len > rec_len - 21u64 {
+                        break
+                    }
+                    let name_at: u64 = at + 21u64
+                    let dot: bool = name_len == 1u64 && block[name_at] == '.'
+                    let dotdot: bool = name_len == 2u64 && block[name_at] == '.'
+                        && block[name_at + 1u64] == '.'
+                    if !dot && !dotdot {
+                        remove_entry_bytes(dir_fd, block[name_at..name_at + name_len])
+                    }
+                    at += rec_len
+                }
+            }
+            let _ = Native.close(dir_fd)
+        }
+        let _ = Native.unlinkat(parent_fd, name, AT_REMOVEDIR)
+    } else {
+        let _ = Native.unlinkat(parent_fd, name, 0i32)
+    }
+}
+
+priv fn remove_tree_named(parent_fd: i32, name: str) needs { Native } {
+    provide { std.mem.Arena } {
+        let c: std.ffi.CStr = std.ffi.CStr.from_str(name) ?? return
+        remove_tree(parent_fd, c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Archive scan and extraction
+// ---------------------------------------------------------------------------
+
+priv fn scan_init(limit: u64) -> Scan {
+    Scan {
+        app_tree: trie_init("candidate.app", "Candidate.app")
+        meta_tree: trie_init("__macosx", "__MACOSX")
+        expansion_limit: limit
+        entries: 0u64
+        declared_total: 0u64
+        actual_total: 0u64
+        have_root: false
+        root_name: ""
+        have_app_entry: false
+        app_root_explicit: false
+        meta_root_explicit: false
+    }
+}
+
+priv fn open_zip(zip_fd: i32) -> Option<std.ffi.Ptr<u8>> needs { Native } {
+    if Native.lseek(zip_fd, 0i64, SEEK_SET) < 0i64 { return .None }
+    let archive_opt = Native.archive_read_new()
+    let .Some(archive) = archive_opt else { return .None }
+    let setup_ok: bool = Native.archive_read_support_format_zip(archive) == ARCHIVE_OK
+        && Native.archive_read_set_options(archive, c"zip:!mac-ext") == ARCHIVE_OK
+        && Native.archive_read_open_fd(archive, zip_fd,
+            std.ffi.CSize.from_u64(IO_CHUNK)) == ARCHIVE_OK
+    if !setup_ok {
+        let _ = Native.archive_read_free(archive)
+        return .None
+    }
+    .Some(archive)
+}
+
+priv fn close_zip(archive: std.ffi.Ptr<u8>, require_ok: bool) -> bool needs { Native } {
+    let close_rc: i32 = Native.archive_read_close(archive)
+    let free_rc: i32 = Native.archive_read_free(archive)
+    if !require_ok { return true }
+    close_rc == ARCHIVE_OK && free_rc == ARCHIVE_OK
+}
+
+priv fn process_entry(mut scan: Scan, archive: std.ffi.Ptr<u8>,
+                      entry: std.ffi.Ptr<u8>, extract_mode: bool,
+                      dest_fd: i32) -> bool needs { Native } {
+    let path_opt = Native.archive_entry_pathname(entry)
+    let .Some(path_c) = path_opt else { return false }
+    let path: str = path_c.to_str() ?? return false
+
+    if Native.archive_entry_hardlink(entry).is_some() { return false }
+    if Native.archive_entry_is_encrypted(entry) != 0i32 { return false }
+
+    let raw_perm: u32 = Native.archive_entry_perm(entry) & 0xFFFFu32
+    if (raw_perm & SPECIAL_PERM_MASK) != 0u32 { return false }
+
+    let path_len: u64 = path.len
+    let ft: u32 = Native.archive_entry_filetype(entry) & 0xFFFFu32
+    let is_dir: bool = false
+    let is_reg: bool = false
+    let is_lnk: bool = false
+    if ft == S_IFDIR {
+        is_dir = true
+    } else if ft == S_IFREG {
+        is_reg = true
+    } else if ft == S_IFLNK {
+        is_lnk = true
+    } else if ft == 0u32 {
+        if path_len > 0u64 && path.byte(path_len - 1u64) == '/' {
+            is_dir = true
+        } else {
+            is_reg = true
+        }
+    } else {
+        return false
+    }
+
+    let target_opt = Native.archive_entry_symlink(entry)
+    let target: str = ""
+    if is_lnk {
+        let .Some(target_c) = target_opt else { return false }
+        target = target_c.to_str() ?? return false
+    } else {
+        if target_opt.is_some() { return false }
+    }
+
+    let kind: NodeKind = if is_dir { .Dir } else if is_reg { .File } else { .Symlink }
+    let perm: u32 = raw_perm & MAX_RAW_PERM
+    if perm == 0u32 {
+        perm = if is_dir { 0o755u32 } else if is_lnk { 0o777u32 } else { 0o644u32 }
+    }
+
+    let comps: Vec<str> = split_archive(path, is_dir) ?? return false
+    let size: i64 = Native.archive_entry_size(entry)
+    if size < 0i64 { return false }
+
+    let meta: bool = comps[0] == "__MACOSX"
+    if meta {
+        if is_lnk { return false }
+    } else {
+        if !scan.have_root {
+            let root_len: u64 = comps[0].len
+            if root_len <= 4u64 || root_len > MAX_NAME_BYTES ||
+                !comps[0].ends_with(".app") {
+                return false
+            }
+            scan.root_name = comps[0].clone()
+            scan.have_root = true
+        } else if comps[0] != scan.root_name {
+            return false
+        }
+    }
+
+    if is_lnk {
+        if comps.len() < 2u64 { return false }
+        let parent_depth: u64 = comps.len() - 2u64
+        if !validate_symlink_target(target, parent_depth) { return false }
+    }
+
+    let declared: u64 = if is_dir {
+        if size != 0i64 { return false }
+        0u64
+    } else if is_reg {
+        size.to_u64()
+    } else {
+        let target_len: u64 = target.len
+        if target_len == 0u64 || target_len > MAX_PATH_BYTES { return false }
+        target_len
+    }
+    if declared > scan.expansion_limit ||
+        scan.declared_total > scan.expansion_limit - declared {
+        return false
+    }
+    scan.declared_total += declared
+
+    if meta {
+        if comps.len() == 1u64 {
+            if !is_dir || scan.meta_root_explicit { return false }
+            scan.meta_root_explicit = true
+        } else if !trie_add_path(mut scan.meta_tree, comps, kind, perm) {
+            return false
+        }
+    } else {
+        scan.have_app_entry = true
+        if comps.len() == 1u64 {
+            if !is_dir || scan.app_root_explicit { return false }
+            scan.app_root_explicit = true
+            scan.app_tree.nodes[0u64].kind = .Dir
+            scan.app_tree.nodes[0u64].explicit_entry = true
+            scan.app_tree.nodes[0u64].perm = perm
+        } else if !trie_add_path(mut scan.app_tree, comps, kind, perm) {
+            return false
+        }
+    }
+
+    let ok: bool = true
+    if extract_mode {
+        if meta {
+            ok = Native.archive_read_data_skip(archive) == ARCHIVE_OK
+        } else if is_dir {
+            ok = make_dirs(dest_fd, comps)
+            if ok { ok = Native.archive_read_data_skip(archive) == ARCHIVE_OK }
+        } else if is_lnk {
+            ok = write_symlink(dest_fd, comps, target)
+            if ok { ok = Native.archive_read_data_skip(archive) == ARCHIVE_OK }
+        } else {
+            ok = write_file(mut scan, dest_fd, archive, comps, declared, perm)
+        }
+    }
+    ok
+}
+
+priv fn scan_archive(mut scan: Scan, archive: std.ffi.Ptr<u8>,
+                     extract_mode: bool, dest_fd: i32) -> bool needs { Native } {
+    let entry: Option<std.ffi.Ptr<u8>> = .None
+    loop {
+        let rc: i32 = Native.archive_read_next_header(archive, mut entry)
+        if rc == ARCHIVE_EOF { break }
+        if rc != ARCHIVE_OK { return false }
+        scan.entries += 1u64
+        if scan.entries > MAX_ENTRIES { return false }
+        let .Some(entry_ptr) = entry else { return false }
+        if !process_entry(mut scan, archive, entry_ptr, extract_mode, dest_fd) {
+            return false
+        }
+    }
+    scan.have_root && scan.have_app_entry
+}
+
+priv fn validate_zip(zip_fd: i32, limit: u64) -> bool needs { Native } {
+    let scan: Scan = scan_init(limit)
+    let archive_opt = open_zip(zip_fd)
+    let .Some(archive) = archive_opt else { return false }
+    let ok: bool = scan_archive(mut scan, archive, false, -1i32)
+    if !close_zip(archive, ok) { ok = false }
+    ok
+}
+
+priv fn extract_zip(zip_fd: i32, dest_fd: i32, limit: u64) -> bool needs { Native } {
+    let scan: Scan = scan_init(limit)
+    let archive_opt = open_zip(zip_fd)
+    let .Some(archive) = archive_opt else { return false }
+    let ok: bool = scan_archive(mut scan, archive, true, dest_fd)
+    if !close_zip(archive, ok) { ok = false }
+    if ok && !apply_dir_perms(dest_fd, scan.app_tree, 0u32) { ok = false }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Extraction driver with private staging, input-stability checks and cleanup
+// ---------------------------------------------------------------------------
+
+priv fn extract_impl(input_fd: i32, dest: str, limit: u64) -> bool needs { Native } {
+    if limit == 0u64 { return false }
+    let dp: DestPath = prepare_host_path(dest) ?? return false
+    let parent_fd: i32 = open_host_dir(dp.parent)
+    if parent_fd < 0i32 { return false }
+
+    let ok: bool = false
+    let dest_created: bool = false
+    let dest_fd: i32 = -1i32
+    let zip_fd: i32 = -1i32
+    defer {
+        if !ok && dest_created {
+            if dest_fd >= 0i32 {
+                let _ = Native.close(dest_fd)
+                dest_fd = -1i32
+            }
+            remove_tree_named(parent_fd, dp.name)
+        }
+        if dest_fd >= 0i32 { let _ = Native.close(dest_fd) }
+        if zip_fd >= 0i32 { let _ = Native.close(zip_fd) }
+        let _ = Native.close(parent_fd)
+    }
+
+    if path_status(parent_fd, dp.name) != std.os.ENOENT { return false }
+
+    zip_fd = Native.fcntl(input_fd, F_DUPFD_CLOEXEC, 0i32)
+    if zip_fd < 0i32 { return false }
+    let zip_stat = std.sys.zero_stat()
+    if !fstat_fd(zip_fd, mut zip_stat) || !stat_is_regular(zip_stat) ||
+        std.sys.stat_size(zip_stat) <= 0i64 {
+        return false
+    }
+
+    if !validate_zip(zip_fd, limit) { return false }
+    let after_validate = std.sys.zero_stat()
+    if !fstat_fd(zip_fd, mut after_validate) || !stat_same(zip_stat, after_validate) {
+        return false
+    }
+
+    if !mkdir_named(parent_fd, dp.name, 0o700u32) { return false }
+    dest_created = true
+    dest_fd = open_at_fd(parent_fd, dp.name,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0u32)
+    if dest_fd < 0i32 { return false }
+    if Native.fchmod(dest_fd, 0o700u32) != 0i32 { return false }
+
+    if !extract_zip(zip_fd, dest_fd, limit) { return false }
+    if Native.fsync(dest_fd) != 0i32 { return false }
+    if Native.fsync(parent_fd) != 0i32 { return false }
+    let after_extract = std.sys.zero_stat()
+    if !fstat_fd(zip_fd, mut after_extract) || !stat_same(zip_stat, after_extract) {
+        return false
+    }
+    ok = true
+    true
+}

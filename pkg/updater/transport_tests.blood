@@ -1,0 +1,901 @@
+namespace updater
+
+// Disposable synthetic fixture (expires 2036) for loopback tests only. No production key.
+priv const LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn root_der() -> Vec<u8> { hex(ROOT) }
+
+priv fn make_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key: Vec<u8> = hex(KEY)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [hex(LEAF)], key, names: ["example.test"] }],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    })?
+}
+
+priv fn t_close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn srv_poll_wait(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    loop {
+        if std.sys.Clock.now() >= deadline { return false }
+        let modified: bool = try {
+            std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !modified { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let slice: u64 = std.num.min<u64>(50_000_000u64, deadline - now)
+        let n: u64 = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
+        } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 { return true }
+    }
+}
+
+priv fn srv_has_head_end(bs: [u8]) -> bool {
+    if bs.len < 4u64 { return false }
+    for i in 0..bs.len - 3u64 {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn srv_read_request(
+    move initial: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline: u64,
+) -> (tls.io.Stream, Option<std.bytes.Bytes>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop (cur: tls.io.Stream = initial) {
+        let (next, flow) = cur.read(mut buf)
+        match flow {
+            .Moved { .. } => {
+                if srv_has_head_end(buf.view_of()) { break (next, Option.Some { value: buf }) }
+                if buf.len() > 16384u64 { break (next, Option.None) }
+                continue(next)
+            },
+            .Blocked => {
+                let ok: bool = srv_poll_wait(next.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Readable), deadline)
+                if !ok { break (next, Option.None) }
+                continue(next)
+            },
+            .Ended | .Failed { .. } => break (next, Option.None),
+        }
+    }
+}
+
+priv fn srv_write_all(
+    move initial: tls.io.Stream,
+    data: [u8],
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline: u64,
+) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (cur: tls.io.Stream = initial, off: u64 = 0u64) {
+        if off >= data.len() {
+            if !cur.wants_write() { break (cur, true) }
+            match cur.flush() {
+                .Done => break (cur, true),
+                .Pending => {
+                    let ok: bool = srv_poll_wait(cur.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)
+                    if !ok { break (cur, false) }
+                    continue(cur, off)
+                },
+                .Failed { .. } => break (cur, false),
+            }
+        }
+        let (next, flow) = cur.write(data[off..data.len()])
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { break (next, false) }
+                continue(next, off + n)
+            },
+            .Blocked => {
+                let ok: bool = srv_poll_wait(next.borrow_fd(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline)
+                if !ok { break (next, false) }
+                continue(next, off)
+            },
+            .Ended | .Failed { .. } => break (next, false),
+        }
+    }
+}
+
+priv fn server_run(
+    listener_raw: i32,
+    response: str,
+    expected_path: str,
+    stall_ms: u64,
+    expect_hs_fail: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener: std.os.Fd = std.os.from_raw(listener_raw)
+    let accepted_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch { err => Result.Err(err) }
+    std.sys.Net.close(listener) ?? ()
+    let fd: std.os.Fd = match accepted_res {
+        .Ok(value) => value,
+        .Err(_) => return "server accept failed",
+    }
+    let nonblock: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !nonblock {
+        std.sys.Net.close(fd) ?? ()
+        return "server nonblocking failed"
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch { err => Result.Err(err) }
+    let poll: std.sys.Poller = match poll_res {
+        .Ok(value) => value,
+        .Err(_) => {
+            std.sys.Net.close(fd) ?? ()
+            return "server poll failed"
+        },
+    }
+    let registered: bool = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !registered {
+        t_close_poll(mut poll)
+        std.sys.Net.close(fd) ?? ()
+        return "server register failed"
+    }
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try {
+        Result.Ok(make_server()?)
+    } catch { err => Result.Err(err) }
+    let srv: tls.TlsServer = match srv_res {
+        .Ok(value) => value,
+        .Err(_) => {
+            t_close_poll(mut poll)
+            std.sys.Net.close(fd) ?? ()
+            return "server config failed"
+        },
+    }
+    let handshake: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move fd, [7u8; 32])
+    srv.close()
+    let events: Vec<std.sys.PollEvent> = []
+    let opened: Result<tls.io.Stream, str> = loop (hs: tls.io.Handshake = handshake) {
+        let advanced: Result<tls.io.Drive, tls.Error> = try {
+            Result.Ok(hs.advance()?)
+        } catch { err => Result.Err(err) }
+        match advanced {
+            .Ok(tls.io.Drive.Open { stream }) => break Result.Ok(stream),
+            .Ok(tls.io.Drive.Waiting { hs: next }) => {
+                let want: std.sys.Interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ready: bool = srv_poll_wait(next.borrow_fd(), mut poll, mut events, want, deadline)
+                if !ready {
+                    next.close()
+                    break Result.Err("server handshake timeout")
+                }
+                continue(next)
+            },
+            .Err(_) => break Result.Err("server handshake rejected"),
+        }
+    }
+    let stream: tls.io.Stream = match opened {
+        .Ok(value) => value,
+        .Err(msg) => {
+            t_close_poll(mut poll)
+            if expect_hs_fail { return "" }
+            return msg
+        },
+    }
+    if expect_hs_fail {
+        stream.close()
+        t_close_poll(mut poll)
+        return "server handshake unexpectedly succeeded"
+    }
+    let (after_req, req_opt) = srv_read_request(move stream, mut poll, mut events, deadline)
+    let req_buf: std.bytes.Bytes = match move req_opt {
+        .Some(value) => value,
+        .None => {
+            after_req.close()
+            t_close_poll(mut poll)
+            return "server request read failed"
+        },
+    }
+    let req_text: str = req_buf.to_str() ?? ""
+    let want_prefix: str = "GET ${expected_path} HTTP/1.1\r\nHost: example.test\r\n"
+    if !req_text.starts_with(want_prefix)
+        || !req_text.contains("\r\nAccept-Encoding: identity\r\n")
+        || !req_text.contains("\r\nConnection: close\r\n") {
+        after_req.close()
+        t_close_poll(mut poll)
+        return "server request mismatch"
+    }
+    if stall_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(stall_ms.to_i64()))
+    }
+    if response.is_empty() {
+        after_req.close()
+        t_close_poll(mut poll)
+        return ""
+    }
+    let resp_bytes: [u8] = response
+    let (after_resp, sent_ok) = srv_write_all(move after_req, resp_bytes, mut poll, mut events, deadline)
+    after_resp.close()
+    t_close_poll(mut poll)
+    if !sent_ok { return "server write failed" }
+    ""
+}
+
+priv fn join_task(move task: std.tasks.Task<str, std.tasks.NoError>) -> str needs { std.tasks.Tasks } {
+    match std.tasks.Task.join<str, std.tasks.NoError>(move task) {
+        .Ok(msg) => msg,
+        .Err(_) => "server task failed",
+    }
+}
+
+priv fn listen_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { backlog: 1i32 })?;
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch { err => Result.Err(err) }
+    match port_res {
+        .Ok(port) => (listener, port),
+        .Err(err) => {
+            std.sys.Net.close(listener) ?? ()
+            fail err
+        },
+    }
+}
+
+priv fn run_get_at_simple(
+    response: str,
+    stall_ms: u64,
+    expect_hs_fail: bool,
+    origin: str,
+    path: str,
+    maximum: u64,
+    timeout_ms: u64,
+) -> (Result<Vec<u8>, TransportError>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (listener, port) = listen_loopback()?
+    let raw: i32 = std.os.into_raw(move listener)
+    let resp: str = response.clone()
+    let expect_path: str = path.clone()
+    scope {
+        let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+            server_run(raw, resp, expect_path, stall_ms, expect_hs_fail)
+        }
+        let out: Vec<u8> = []
+        let result: Result<Vec<u8>, TransportError> = try {
+            get_with_port(origin, path, port, maximum, timeout_ms,
+                |chunk: [u8]| -> Option<TransportError> {
+                    out.push_bytes(chunk)
+                    Option.None
+                },
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(out)
+        } catch { err => Result.Err(err) }
+        let msg: str = join_task(move task)
+        (result, msg)
+    }
+}
+
+priv fn t_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.exists(path)?)
+    } catch { err => Result.Err(err) }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn http_response(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(_host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.Clock.sleep(std.time.millis(300i64))
+        ["127.0.0.1"]
+    }
+}
+
+test "loopback HTTPS GET accepts bounded chunked and content-length responses" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+
+        let (listener1, port1) = listen_loopback()?
+        let raw1: i32 = std.os.into_raw(move listener1)
+        let (got1, msg1) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw1, http_response("hello world"), "/artifact.bin", 0u64, false)
+            }
+            let res: Result<Vec<u8>, TransportError> = try {
+                Result.Ok(feed_port("https://example.test", "/artifact.bin", port1, 64u64, 3000u64)?)
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert msg1 == ""
+        assert got1 is .Ok(body1) && body1.len() == 11u64 && body1[0] == 'h' && body1[10] == 'd'
+
+        let chunked: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        let (listener2, port2) = listen_loopback()?
+        let raw2: i32 = std.os.into_raw(move listener2)
+        let (got2, msg2) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw2, chunked, "/feed?x=1", 0u64, false)
+            }
+            let res: Result<Vec<u8>, TransportError> = try {
+                Result.Ok(feed_port("https://example.test", "/feed?x=1", port2, 64u64, 3000u64)?)
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert msg2 == ""
+        assert got2 is .Ok(body2) && body2.len() == 11u64 && body2[0] == 'h' && body2[10] == 'd'
+
+        let big: str = ""
+        for _i in 0..20000u64 { big.push("a") }
+        let (listener3, port3) = listen_loopback()?
+        let raw3: i32 = std.os.into_raw(move listener3)
+        let response3: str = http_response(big)
+        let (got3, msg3) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw3, response3, "/large", 0u64, false)
+            }
+            let res: Result<Vec<u8>, TransportError> = try {
+                Result.Ok(feed_port("https://example.test", "/large", port3, 25000u64, 5000u64)?)
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert msg3 == ""
+        assert got3 is .Ok(body3) && body3.len() == 20000u64 && body3[19999] == 'a'
+    }
+}
+
+priv fn run_simple(response: str, path: str, maximum: u64, timeout_ms: u64) -> (Result<(), TransportError>, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (res, msg) = run_get_at_simple(response, 0u64, false, "https://example.test", path, maximum, timeout_ms)?
+    let mapped: Result<(), TransportError> = match res {
+        .Ok(_) => Result.Ok(()),
+        .Err(err) => Result.Err(err),
+    }
+    (mapped, msg)
+}
+
+priv fn run_get_cancel(
+    response: str,
+    stall_ms: u64,
+    cancel_after_ms: u64,
+    timeout_ms: u64,
+) -> (Result<(), TransportError>, str, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (listener, port) = listen_loopback()?
+    let raw: i32 = std.os.into_raw(move listener)
+    let resp: str = response.clone()
+    scope {
+        let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+            server_run(raw, resp, "/x", stall_ms, false)
+        }
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let canceler: std.tasks.Task<(), std.tasks.NoError> = fork {
+            std.sys.Clock.sleep(std.time.millis(cancel_after_ms.to_i64()))
+            tok.cancel()
+        }
+        let start: u64 = std.sys.Clock.now()
+        let result: Result<(), TransportError> = try {
+            get_with_port("https://example.test", "/x", port, 64u64, timeout_ms,
+                |_chunk: [u8]| -> Option<TransportError> { Option.None },
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        let elapsed: u64 = std.sys.Clock.now() - start
+        tok.cancel()
+        match std.tasks.Task.join<(), std.tasks.NoError>(move canceler) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        let msg: str = join_task(move task)
+        (result, msg, elapsed)
+    }
+}
+
+test "validation rejects non-approved origins, paths, limits, timeouts and existing files" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+    } {
+        let bad_origin: Result<(), TransportError> = try {
+            let _ = feed("http://example.test", "/x", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert bad_origin is .Err(.InvalidOrigin)
+        let with_port: Result<(), TransportError> = try {
+            let _ = feed("https://example.test:443", "/x", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert with_port is .Err(.InvalidOrigin)
+        let upper: Result<(), TransportError> = try {
+            let _ = feed("https://Example.test", "/x", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert upper is .Err(.InvalidOrigin)
+        let slash: Result<(), TransportError> = try {
+            let _ = feed("https://example.test/x", "/x", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert slash is .Err(.InvalidOrigin)
+        let bad_label: Result<(), TransportError> = try {
+            let _ = feed("https://-bad.test", "/x", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert bad_label is .Err(.InvalidOrigin)
+        let bad_path: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "relative", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert bad_path is .Err(.InvalidPath)
+        let crlf: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/x\r\nHost: evil", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert crlf is .Err(.InvalidPath)
+        let space_path: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/a b", 10u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert space_path is .Err(.InvalidPath)
+        let too_large_feed: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/x", 65537u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert too_large_feed is .Err(.InvalidLimit)
+        let zero_max: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/x", 0u64, 1000u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert zero_max is .Err(.InvalidLimit)
+        let zero_timeout: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/x", 10u64, 0u64)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert zero_timeout is .Err(.InvalidTimeout)
+        let huge_timeout: Result<(), TransportError> = try {
+            let _ = feed("https://example.test", "/x", 10u64, std.u64.MAX)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert huge_timeout is .Err(.InvalidTimeout)
+
+        let td = std.r#test.TempDir.with_prefix("kit-transport")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dest: str = std.r#test.TempDir.join(td, "out.bin")?
+        std.sys.Fs.write(dest, b"keep")?
+        let exists_err: Result<(), TransportError> = try {
+            to_file("https://example.test", "/x", dest.clone(), 10u64, 1000u64,
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert exists_err is .Err(.Io)
+        assert std.sys.Fs.read_text(dest)? == "keep"
+        let would_create: str = std.r#test.TempDir.join(td, "never.bin")?
+        let bad_timeout_file: Result<(), TransportError> = try {
+            to_file("https://example.test", "/x", would_create.clone(), 10u64, 0u64,
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert bad_timeout_file is .Err(.InvalidTimeout)
+        assert !t_exists(would_create)
+    }
+}
+
+test "loopback TLS rejects wrong hostname and untrusted peer certificate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("wrong.test", ["127.0.0.1"])
+        let (wrong_res, wrong_msg) = run_get_at_simple("", 0u64, true, "https://wrong.test", "/x", 64u64, 3000u64)?;
+        assert wrong_msg == ""
+        assert wrong_res is .Err(.Tls)
+
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+        let empty: Vec<Vec<u8>> = []
+        std.sys.TlsRoots.Test.set_der(empty)
+        let (trust_res, trust_msg) = run_get_at_simple("", 0u64, true, "https://example.test", "/x", 64u64, 3000u64)?;
+        assert trust_msg == ""
+        assert trust_res is .Err(.Tls)
+    }
+}
+
+test "loopback HTTPS rejects bad statuses, framing and encodings and bounds the body" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+
+        let (r302, m302) = run_simple("HTTP/1.1 302 Found\r\nLocation: https://evil.test/x\r\nContent-Length: 0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert m302 == "" || m302 == "server write failed"
+        assert r302 is .Err(.Status(302))
+        let (r404, m404) = run_simple("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert m404 == "" || m404 == "server write failed"
+        assert r404 is .Err(.Status(404))
+        let (r204, m204) = run_simple("HTTP/1.1 204 No Content\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert m204 == "" || m204 == "server write failed"
+        assert r204 is .Err(.Status(204))
+        let (rclose, mclose) = run_simple("HTTP/1.1 200 OK\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mclose == "" || mclose == "server write failed"
+        assert rclose is .Err(.Framing)
+        let (rtecl, mtecl) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mtecl == "" || mtecl == "server write failed"
+        assert rtecl is .Err(.Framing)
+        let (rdupcl, mdupcl) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mdupcl == "" || mdupcl == "server write failed"
+        assert rdupcl is .Err(.Framing)
+        let (rgzip, mgzip) = run_simple("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 3\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mgzip == "" || mgzip == "server write failed"
+        assert rgzip is .Err(.Encoding)
+        let (rid, mid) = run_simple("HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mid == ""
+        assert rid is .Ok(_)
+        let (rbadchunk, mbadchunk) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mbadchunk == "" || mbadchunk == "server write failed"
+        assert rbadchunk is .Err(.Framing)
+        let (rtrunc, mtrunc) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", "/x", 64u64, 3000u64)?
+        assert mtrunc == ""
+        assert rtrunc is .Err(.Framing)
+        let (rshort, mshort) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mshort == ""
+        assert rshort is .Err(.Framing)
+        let (rbigcl, mbigcl) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mbigcl == "" || mbigcl == "server write failed"
+        assert rbigcl is .Err(.TooLarge)
+        let (rbigchunk, mbigchunk) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "/x", 3u64, 3000u64)?
+        assert mbigchunk == "" || mbigchunk == "server write failed"
+        assert rbigchunk is .Err(.TooLarge)
+        let (rextra, mextra) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcEXTRA", "/x", 64u64, 3000u64)?
+        assert mextra == ""
+        assert rextra is .Err(.Framing)
+        let (rext, mext) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=bar\r\nhello\r\n0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mext == "" || mext == "server write failed"
+        assert rext is .Err(.Framing)
+        let (rtrailer, mtrailer) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mtrailer == ""
+        assert rtrailer is .Ok(_)
+        for field in ["Content-Length: 1", "Transfer-Encoding: gzip", "CONTENT-encoding: gzip"] {
+            let (bad, _) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n$field\r\n\r\n", "/x", 64, 3000)?
+            assert bad is .Err(.Framing)
+        }
+        let (rhttp10, mhttp10) = run_simple("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mhttp10 == "" || mhttp10 == "server write failed"
+        assert rhttp10 is .Err(.Framing)
+        let (rmalformed, mmalformed) = run_simple("HTTP/1.1 200 OK\nX: y\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mmalformed == "" || mmalformed == "server write failed"
+        assert rmalformed is .Err(.Framing)
+        let (rdupce, mdupce) = run_simple("HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\nContent-Length: 3\r\n\r\nabc", "/x", 64u64, 3000u64)?
+        assert mdupce == "" || mdupce == "server write failed"
+        assert rdupce is .Err(.Encoding)
+        let (rtegzip, mtegzip) = run_simple("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mtegzip == "" || mtegzip == "server write failed"
+        assert rtegzip is .Err(.Framing)
+        let (rzero, mzero) = run_simple("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "/x", 64u64, 3000u64)?
+        assert mzero == ""
+        assert rzero is .Ok(_)
+    }
+}
+
+test "loopback HTTPS timeout, progress cancellation, ambient cancellation and DNS/connect errors" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+
+        let (listener_t, port_t) = listen_loopback()?
+        let raw_t: i32 = std.os.into_raw(move listener_t)
+        let (timeout_res, timeout_msg, elapsed) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw_t, "", "/x", 1200u64, false)
+            }
+            let start: u64 = std.sys.Clock.now()
+            let res: Result<(), TransportError> = try {
+                get_with_port("https://example.test", "/x", port_t, 64u64, 250u64,
+                    |_chunk: [u8]| -> Option<TransportError> { Option.None },
+                    |_received: u64, _expected: u64| -> bool { true })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let took: u64 = std.sys.Clock.now() - start
+            let msg: str = join_task(move task)
+            (res, msg, took)
+        }
+        assert timeout_msg == ""
+        assert timeout_res is .Err(.Timeout)
+        assert elapsed >= 200_000_000u64 && elapsed < 1_000_000_000u64
+
+        let progress_calls: Vec<u64> = []
+        let (listener_p, port_p) = listen_loopback()?
+        let raw_p: i32 = std.os.into_raw(move listener_p)
+        let (cancel_progress, progress_msg) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw_p, http_response("abcdef"), "/x", 0u64, false)
+            }
+            let res: Result<(), TransportError> = try {
+                get_with_port("https://example.test", "/x", port_p, 64u64, 3000u64,
+                    |_chunk: [u8]| -> Option<TransportError> { Option.None },
+                    |received: u64, _expected: u64| -> bool {
+                        progress_calls.push(received)
+                        false
+                    })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert progress_msg == "" || progress_msg == "server write failed"
+        assert cancel_progress is .Err(.Cancelled)
+        assert progress_calls.len() == 1u64 && progress_calls[0] == 6u64
+
+        let (ambient_res, ambient_msg, ambient_elapsed) = run_get_cancel("", 1200u64, 80u64, 4000u64)?
+        assert ambient_msg == ""
+        assert ambient_res is .Err(.Cancelled)
+        assert ambient_elapsed < 1_000_000_000u64
+
+        std.sys.DnsTable.set("missing.test", Vec.new<str>())
+        let dns_missing: Result<Vec<u8>, TransportError> = try {
+            Result.Ok(feed_port("https://missing.test", "/x", 443u16, 64u64, 1000u64)?)
+        } catch { err => Result.Err(err) }
+        assert dns_missing is .Err(.Dns)
+
+        std.sys.DnsTable.set("badaddr.test", ["not-an-ip"])
+        let bad_addr: Result<Vec<u8>, TransportError> = try {
+            Result.Ok(feed_port("https://badaddr.test", "/x", 443u16, 64u64, 1000u64)?)
+        } catch { err => Result.Err(err) }
+        assert bad_addr is .Err(.Connect)
+
+        let (closed_listener, closed_port) = listen_loopback()?
+        std.sys.Net.close(closed_listener) ?? ()
+        let refused: Result<(), TransportError> = try {
+            get_with_port("https://example.test", "/x", closed_port, 64u64, 1000u64,
+                |_chunk: [u8]| -> Option<TransportError> { Option.None },
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert refused is .Err(.Connect)
+    }
+}
+
+test "to_file streams to a private file, reports progress, and removes partial files" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("example.test", ["127.0.0.1"])
+        let td = std.r#test.TempDir.with_prefix("kit-transport-file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dest: str = std.r#test.TempDir.join(td, "artifact.bin")?
+        let (listener, port) = listen_loopback()?
+        let raw: i32 = std.os.into_raw(move listener)
+        let received_log: Vec<u64> = []
+        let expected_log: Vec<u64> = []
+        let (file_res, file_msg) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw, http_response("hello world"), "/x", 0u64, false)
+            }
+            let res: Result<(), TransportError> = try {
+                to_file_port("https://example.test", "/x", port, dest.clone(), 64u64, 3000u64,
+                    |received: u64, expected: u64| -> bool {
+                        received_log.push(received)
+                        expected_log.push(expected)
+                        true
+                    })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert file_msg == ""
+        assert file_res is .Ok(_)
+        assert std.sys.Fs.read_text(dest)? == "hello world"
+        let st = std.sys.Fs.stat(dest)?
+        assert (st.mode & 63u16) == 0u16
+        assert received_log == [11u64] && expected_log == [11u64]
+
+        let dest_cancel: str = std.r#test.TempDir.join(td, "partial.bin")?
+        let (listener2, port2) = listen_loopback()?
+        let raw2: i32 = std.os.into_raw(move listener2)
+        let (cancel_res, cancel_msg) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw2, http_response("abcdef"), "/x", 0u64, false)
+            }
+            let res: Result<(), TransportError> = try {
+                to_file_port("https://example.test", "/x", port2, dest_cancel.clone(), 64u64, 3000u64,
+                    |_received: u64, _expected: u64| -> bool { false })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert cancel_msg == "" || cancel_msg == "server write failed"
+        assert cancel_res is .Err(.Cancelled)
+        assert !t_exists(dest_cancel)
+
+        let dest_big: str = std.r#test.TempDir.join(td, "too-large.bin")?
+        let (listener3, port3) = listen_loopback()?
+        let raw3: i32 = std.os.into_raw(move listener3)
+        let (big_res, big_msg) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw3, http_response("abcdef"), "/x", 0u64, false)
+            }
+            let res: Result<(), TransportError> = try {
+                to_file_port("https://example.test", "/x", port3, dest_big.clone(), 3u64, 3000u64,
+                    |_received: u64, _expected: u64| -> bool { true })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert big_msg == "" || big_msg == "server write failed"
+        assert big_res is .Err(.TooLarge)
+        assert !t_exists(dest_big)
+
+        let chunked: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        let dest_chunks: str = std.r#test.TempDir.join(td, "chunks.bin")?
+        let got_chunk_progress: Vec<u64> = []
+        let (listener4, port4) = listen_loopback()?
+        let raw4: i32 = std.os.into_raw(move listener4)
+        let (chunk_res, chunk_msg) = scope {
+            let task: std.tasks.Task<str, std.tasks.NoError> = fork {
+                server_run(raw4, chunked, "/x", 0u64, false)
+            }
+            let res: Result<(), TransportError> = try {
+                to_file_port("https://example.test", "/x", port4, dest_chunks.clone(), 64u64, 3000u64,
+                    |received: u64, _expected: u64| -> bool {
+                        got_chunk_progress.push(received)
+                        true
+                    })?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            let msg: str = join_task(move task)
+            (res, msg)
+        }
+        assert chunk_msg == ""
+        assert chunk_res is .Ok(_)
+        assert std.sys.Fs.read_text(dest_chunks)? == "hello world"
+        assert got_chunk_progress == [5u64, 11u64]
+    }
+}
+
+test "dial attempts split the remaining deadline fairly" {
+    assert fair_attempt_deadline(100u64, 1000u64, 1u64) == 1000u64
+    assert fair_attempt_deadline(100u64, 1000u64, 2u64) == 550u64
+    assert fair_attempt_deadline(100u64, 1000u64, 4u64) == 325u64
+    assert fair_attempt_deadline(100u64, 1000u64, 0u64) == 100u64
+    assert fair_attempt_deadline(1000u64, 1000u64, 2u64) == 1000u64
+    let first: u64 = fair_attempt_deadline(100u64, 400u64, 4u64)
+    assert first == 175u64
+    let second: u64 = fair_attempt_deadline(first, 400u64, 3u64)
+    assert second == 250u64
+    assert fair_attempt_deadline(second, 400u64, 2u64) == 325u64
+    assert fair_attempt_deadline(325u64, 400u64, 1u64) == 400u64
+}
+
+test "loopback HTTPS dial falls back across DNS addresses" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Memory,
+        std.sys.TlsRoots.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        std.sys.TlsRoots.Test.set_der([root_der()])
+        std.sys.DnsTable.set("example.test", ["127.0.0.2", "127.0.0.1"])
+        let (res, msg) = run_get_at_simple(http_response("fallback"), 0u64, false,
+            "https://example.test", "/x", 64u64, 3000u64)?
+        assert msg == ""
+        assert res is .Ok(body) && body.len() == 8u64 && body[0] == 'f'
+    }
+}
+
+test "DNS answer arriving after the deadline fails Timeout" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        SlowDns,
+    } {
+        let start: u64 = std.sys.Clock.now()
+        let res: Result<(), TransportError> = try {
+            get_with_port("https://example.test", "/x", 1u16, 64u64, 150u64,
+                |_chunk: [u8]| -> Option<TransportError> { Option.None },
+                |_received: u64, _expected: u64| -> bool { true })?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        let elapsed: u64 = std.sys.Clock.now() - start
+        assert res is .Err(.Timeout)
+        assert elapsed >= 250_000_000u64 && elapsed < 1_000_000_000u64
+    }
+}

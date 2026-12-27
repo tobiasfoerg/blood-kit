@@ -1,0 +1,201 @@
+namespace glass
+
+priv struct SearchFixture {
+    field: ui.TextField = ui.TextField {}
+    composition: Composition = Composition.new()
+}
+
+priv enum SearchEvent { Edit(ui.FieldChange), Clear, Page }
+
+priv fn search_draw(s: SearchFixture, mut v: ui.View<SearchEvent>) {
+    let items = [Item { index: 0, label: "東京", enabled: true }]
+    navigation(mut v, "cities", Prefs {}, "Cities", items, 0, s.field, s.composition,
+        |move change| SearchEvent.Edit(move change), SearchEvent.Clear, |_i| SearchEvent.Page)
+}
+
+priv fn search_update(mut s: SearchFixture, move msg: SearchEvent, move cmds: ui.Cmds<SearchEvent>) -> ui.Cmds<SearchEvent> {
+    match move msg {
+        .Edit(change) => s.composition.edit(mut s.field, change)
+        .Clear => {
+            s.composition.clear_and_focus(mut s.field, mut cmds, ui.key("cities").child("search-row").child("cities-search"))
+        }
+        .Page => s.composition.reset()
+    }
+    cmds
+}
+
+priv struct BlurFixture {
+    field: ui.TextField = ui.TextField {}
+    composition: Composition = Composition.new()
+    selected: u64 = 0
+}
+
+priv enum BlurEvent { Edit(ui.FieldChange), Clear, Select(u64), Other }
+
+priv fn blur_draw(s: BlurFixture, mut v: ui.View<BlurEvent>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        navigation(mut v, "cities", Prefs {}, "Cities", [
+            Item { index: 0, label: "App", enabled: true },
+            Item { index: 1, label: "Email", enabled: true },
+            Item { index: 2, label: "Privacy", enabled: true },
+        ], s.selected, s.field, s.composition,
+            |move change| BlurEvent.Edit(move change), BlurEvent.Clear, |i| BlurEvent.Select(i))
+        button(mut v, "other", Prefs {}, "Other", .Normal, true, BlurEvent.Other)
+    }
+}
+
+priv fn blur_update(mut s: BlurFixture, move msg: BlurEvent, move cmds: ui.Cmds<BlurEvent>) -> ui.Cmds<BlurEvent> {
+    match move msg {
+        .Edit(change) => s.composition.edit(mut s.field, change)
+        .Clear => s.composition.clear(mut s.field)
+        .Select(index) => s.selected = index
+        .Other => {}
+    }
+    cmds
+}
+
+test "navigation clears stale preedit after pointer blur and Clear" {
+    let s = BlurFixture {}
+    let scene = ui.Scene.open<BlurEvent>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let search = ui.key("root").child("cities").child("search-row")
+    let field = search.child("cities-search")
+    let clear = search.child("clear")
+    let other = ui.key("root").child("other")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    scene.input_with(mut s, .Focus { id: field }, blur_draw, blur_update)
+    scene.input_with(mut s, .Commit { text: "App", composed: false }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    assert s.field.value == "App"
+    assert scene.eph.preedit_text().len() == 3
+    let .Some(rect) = scene.rect_of(other) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    scene.input_with(mut s, .Up { x, y }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    assert scene.focused() == other
+    assert scene.eph.preedit.is_none()
+    assert s.field.value == "App"
+    scene.input_with(mut s, .Activate { id: clear }, blur_draw, blur_update)
+    assert s.field.value.is_empty()
+}
+
+test "navigation arrows follow a focused row when selection is hidden" {
+    let s = BlurFixture {}
+    let scene = ui.Scene.open<BlurEvent>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let nav = ui.key("root").child("cities")
+    let field = nav.child("search-row").child("cities-search")
+    let row = nav.child("list").child("cities-row-1")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    scene.input_with(mut s, .Focus { id: field }, blur_draw, blur_update)
+    scene.input_with(mut s, .Commit { text: "i", composed: false }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    assert s.field.value == "i"
+    scene.input_with(mut s, .Focus { id: row }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    scene.input_with(mut s, .Key { key: .Down }, blur_draw, blur_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, blur_draw)
+    assert s.selected == 2
+}
+
+test "navigation protects IME from stale Clear activation and pointer release" (seed: u64) {
+    let s = SearchFixture {}
+    let scene = ui.Scene.open<SearchEvent>(96, 360.0, 320.0)
+    let window = ui.Window.headless(.Light)
+    let search = ui.key("cities").child("search-row")
+    let field = search.child("cities-search")
+    let clear = search.child("clear")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+    scene.input_with(mut s, .Focus { id: field }, search_draw, search_update)
+    scene.input_with(mut s, .Commit { text: "東京", composed: false }, search_draw, search_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, search_draw, search_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+    scene.input_with(mut s, .Activate { id: clear }, search_draw, search_update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+    assert s.field.value == "東京" && scene.focused() == field
+    assert scene.eph.preedit_text().len() == 3
+    if seed % 2 == 0 {
+        scene.input_with(mut s, .Commit { text: "日", composed: true }, search_draw, search_update)
+        assert s.field.value == "東京日"
+    } else {
+        let .Some(rect) = scene.rect_of(clear) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        scene.input_with(mut s, .Down { x, y }, search_draw, search_update)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+        scene.input_with(mut s, .Up { x, y }, search_draw, search_update)
+        assert s.field.value == "東京に"
+    }
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, search_draw)
+    assert scene.focused() == field && scene.eph.preedit.is_none()
+    scene.input_with(mut s, .Activate { id: clear }, search_draw, search_update)
+    assert s.field.value.is_empty()
+}
+
+test "search preserves original indices and ignores ASCII case" (seed: u64) {
+    assert matches("Überblick", "  ÜBER  ")
+    assert matches("Résumé", " ÉS ")
+    let items = [
+        Item { index: seed % 3, label: "Alpha", enabled: true },
+        Item { index: seed % 3 + 2, label: "disabled ALPHA", enabled: false },
+        Item { index: seed % 3 + 5, label: "Beta", enabled: true },
+        Item { index: seed % 3 + 8, label: "alphabet", enabled: true },
+    ]
+    let got = search(items, "aLpH")
+    assert got.len() == 3
+    assert got[0] == seed % 3
+    assert got[1] == seed % 3 + 2
+    assert got[2] == seed % 3 + 8
+}
+
+test "navigation skips disabled rows and never wraps" (seed: u64) {
+    let base = seed % 10
+    let items = [
+        Item { index: base, label: "One", enabled: true },
+        Item { index: base + 1, label: "Two", enabled: false },
+        Item { index: base + 2, label: "Three", enabled: true },
+    ]
+    assert next(items, "", base) == .Some(base + 2)
+    assert next(items, "", base + 2) == .None
+    assert previous(items, "", base + 2) == .Some(base)
+    assert previous(items, "", base) == .None
+}
+
+test "filtering chooses first enabled match but preserves selected identity" {
+    let items = [
+        Item { index: 4, label: "General", enabled: false },
+        Item { index: 9, label: "Email", enabled: true },
+    ]
+    assert first_enabled(items, "ema") == .Some(9)
+    assert first_enabled(items, "missing") == .None
+    let selected: u64 = 4
+    let filtered = search(items, "ema")
+    assert filtered.len() == 1
+    assert filtered[0] == 9
+    assert selected == 4
+}
+
+test "history back forward and branch truncation" (seed: u64) {
+    let a = seed % 10
+    let b = a + 10
+    let c = b + 10
+    let d = c + 10
+    let history = History {}
+    remember(mut history, a)
+    remember(mut history, b)
+    remember(mut history, b)
+    remember(mut history, c)
+    assert back(mut history) == .Some(b)
+    assert back(mut history) == .Some(a)
+    assert back(mut history) == .None
+    assert forward(mut history) == .Some(b)
+    remember(mut history, d)
+    assert forward(mut history) == .None
+    assert back(mut history) == .Some(b)
+}

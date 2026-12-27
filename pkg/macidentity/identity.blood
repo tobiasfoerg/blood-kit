@@ -1,0 +1,1199 @@
+namespace macidentity
+
+// Fail-closed macOS code identity verification.
+//
+// This package is read-only: it inspects existing files and never signs, copies,
+// launches, installs or modifies them. It uses no shell, subprocess, Objective-C
+// runtime or C shim. Every malformed input, missing proof, unsupported host or
+// Security API error returns 0.
+
+priv const PATH_MAX: u64 = 1024u64
+priv const NAME_MAX: u64 = 255u64
+priv const MAX_FILE_BYTES: u64 = 1073741824u64
+priv const MAX_INFO_PLIST_BYTES: u64 = 8388608u64
+priv const MAX_NESTED_DEPTH: u64 = 64u64
+
+priv const S_IFMT: u16 = 61440u16
+priv const S_IFDIR: u16 = 16384u16
+priv const S_IFREG: u16 = 32768u16
+priv const S_IFLNK: u16 = 40960u16
+priv const EXEC_BITS: u16 = 73u16
+
+priv const CPU_TYPE_X86_64: u32 = 16777223u32
+priv const CPU_TYPE_ARM64: u32 = 16777228u32
+
+priv const MH_MAGIC: u32 = 0xfeedfaceu32
+priv const MH_CIGAM: u32 = 0xcefaedfeu32
+priv const MH_MAGIC_64: u32 = 0xfeedfacfu32
+priv const MH_CIGAM_64: u32 = 0xcffaedfeu32
+priv const FAT_MAGIC: u32 = 0xcafebabeu32
+priv const FAT_CIGAM: u32 = 0xbebafecau32
+priv const FAT_MAGIC_64: u32 = 0xcafebabfu32
+priv const FAT_CIGAM_64: u32 = 0xbfbafecau32
+priv const MH_EXECUTE: u32 = 2u32
+priv const LC_VERSION_MIN_MACOSX: u32 = 0x24u32
+priv const LC_VERSION_MIN_IPHONEOS: u32 = 0x25u32
+priv const LC_VERSION_MIN_TVOS: u32 = 0x2fu32
+priv const LC_VERSION_MIN_WATCHOS: u32 = 0x30u32
+priv const LC_BUILD_VERSION: u32 = 0x32u32
+priv const PLATFORM_MACOS: u32 = 1u32
+
+priv const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100u32
+priv const K_CF_NUMBER_SINT64_TYPE: i64 = 4i64
+priv const K_CF_COMPARE_EQUAL_TO: i64 = 0i64
+
+priv const K_SEC_CS_DEFAULT_FLAGS: u32 = 0u32
+priv const K_SEC_CS_SIGNING_INFORMATION: u32 = 2u32
+priv const K_SEC_CS_STATIC_FLAGS: u32 = 25u32
+priv const K_SEC_CODE_SIGNATURE_RUNTIME: u64 = 0x00010000u64
+priv const K_SEC_CODE_SIGNATURE_ADHOC: u64 = 0x00000002u64
+
+priv const HELPER_IDENTIFIER: str = "dev.blood-kit.updater"
+priv const MINIMUM_OS_VERSION: str = "15.0"
+
+@derive(Copy)
+@repr(C)
+priv struct CfRange {
+    location: i64
+    length: i64
+}
+
+@derive(Copy)
+@repr(C)
+priv struct DirSeek {
+    pos: i64
+}
+
+@derive(Copy)
+priv struct SecKeys {
+    identifier: u64
+    team: u64
+    timestamp: u64
+    flags: u64
+}
+
+@derive(Copy)
+priv struct Prefix {
+    count: u64
+    bytes: [u8; 4]
+}
+
+/// Narrow typed bindings to macOS Security, CoreFoundation and POSIX C APIs.
+/// Wire `provide { macidentity.Native }` at the program root or test.
+pub shareable extern service Native {
+    @c_symbol("kSecCodeInfoIdentifier") priv fn identifier() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecCodeInfoTeamIdentifier") priv fn team() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecCodeInfoTimestamp") priv fn timestamp() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecCodeInfoFlags") priv fn flags() -> std.ffi.Ptr<u8>
+    fn memcpy(@ptr mut dst: [u8], src: Option<std.ffi.Ptr<u8>>, n: std.ffi.CSize) -> Option<std.ffi.Ptr<u8>> = "memcpy"
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut oldp: [u8], mut oldlenp: u64, newp: Option<std.ffi.Ptr<u8>>, newlen: u64) -> i32 = "sysctlbyname"
+    fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn lstat(path: std.ffi.CStr, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
+    fn getdirentries(fd: i32, mut buf: [u8], mut base: DirSeek) -> i64 fails { std.os.Errno } = "__getdirentries64"
+
+    fn cf_release(cf: u64) = "CFRelease"
+    fn cf_get_type_id(cf: u64) -> u64 = "CFGetTypeID"
+    fn cf_string_get_type_id() -> u64 = "CFStringGetTypeID"
+    fn cf_array_get_type_id() -> u64 = "CFArrayGetTypeID"
+    fn cf_dictionary_get_type_id() -> u64 = "CFDictionaryGetTypeID"
+    fn cf_date_get_type_id() -> u64 = "CFDateGetTypeID"
+    fn cf_number_get_type_id() -> u64 = "CFNumberGetTypeID"
+    fn cf_string_create_with_bytes(alloc: u64, @ptr bytes: [u8], length: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn cf_string_get_length(s: u64) -> i64 = "CFStringGetLength"
+    fn cf_string_compare(a: u64, b: u64, flags: u64) -> i64 = "CFStringCompare"
+    fn cf_string_get_bytes(s: u64, move range: CfRange, encoding: u32, loss: u8, external: u8, @ptr mut buffer: [u8], max_len: i64, mut used: i64) -> i64 = "CFStringGetBytes"
+    fn cf_url_create_from_fs(alloc: u64, @ptr bytes: [u8], length: i64, is_directory: u8) -> u64 = "CFURLCreateFromFileSystemRepresentation"
+    fn cf_data_create(alloc: u64, @ptr bytes: [u8], length: i64) -> u64 = "CFDataCreate"
+    fn cf_property_list_create_with_data(alloc: u64, data: u64, options: u64, format: Option<std.ffi.Ptr<u64>>, error: Option<std.ffi.Ptr<u64>>) -> u64 = "CFPropertyListCreateWithData"
+    fn cf_dictionary_get_value(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn cf_array_get_count(arr: u64) -> i64 = "CFArrayGetCount"
+    fn cf_array_get_value_at_index(arr: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn cf_number_get_value(num: u64, ty: i64, mut value: i64) -> u8 = "CFNumberGetValue"
+
+    fn sec_requirement_create_with_string(text: u64, flags: u32, mut requirement: u64) -> i32 = "SecRequirementCreateWithString"
+    fn sec_static_code_create_with_path(url: u64, flags: u32, mut code: u64) -> i32 = "SecStaticCodeCreateWithPath"
+    fn sec_static_code_check_validity(code: u64, flags: u32, requirement: u64) -> i32 = "SecStaticCodeCheckValidity"
+    fn sec_code_copy_signing_information(code: u64, flags: u32, mut info: u64) -> i32 = "SecCodeCopySigningInformation"
+}
+
+/// Verify a staged application bundle and its canonical updater helper.
+/// Returns 1 only for a complete valid signed identity, otherwise 0.
+pub fn identity(path: str, id: str, team: str, build: u64) -> i32 needs { Native } {
+    let ok = verify_app_entry(path, id, team, build)
+    if ok { 1i32 } else { 0i32 }
+}
+
+/// Verify a canonical signed updater helper executable.
+/// Returns 1 only for a complete valid signed identity, otherwise 0.
+pub fn helper_identity(path: str, team: str) -> i32 needs { Native } {
+    let ok = verify_helper_entry(path, team)
+    if ok { 1i32 } else { 0i32 }
+}
+
+priv fn valid_utf8_no_nul(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        if b[i] == 0u8 {
+            return false
+        }
+    }
+    let ok = try {
+        std.bytes.validate_utf8(b)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    ok
+}
+
+priv fn valid_bundle_id(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len
+    if n == 0u64 || n > 255u64 {
+        return false
+    }
+    let segment = false
+    for i in 0u64..n {
+        let c = b[i]
+        let alnum = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if alnum || c == 45u8 {
+            segment = true
+        } else if c == 46u8 {
+            if !segment || i + 1u64 >= n {
+                return false
+            }
+            segment = false
+        } else {
+            return false
+        }
+    }
+    segment
+}
+
+priv fn valid_team_id(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 10u64 {
+        return false
+    }
+    for i in 0u64..b.len {
+        let c = b[i]
+        if !((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_build(build: u64) -> bool {
+    build != 0u64 && build < 1000000000000000000u64
+}
+
+priv fn valid_path_input(path: str, require_app_suffix: bool) -> bool {
+    let b: [u8] = path
+    let n = b.len
+    if n == 0u64 || n >= PATH_MAX {
+        return false
+    }
+    if b[0] != 47u8 {
+        return false
+    }
+    if require_app_suffix {
+        if n < 5u64 || b[n - 4u64] != 46u8 || b[n - 3u64] != 97u8 || b[n - 2u64] != 112u8 || b[n - 1u64] != 112u8 {
+            return false
+        }
+    }
+    valid_utf8_no_nul(path)
+}
+
+priv fn join_path(base: str, name: str) -> Option<str> {
+    if base.len == 0u64 || name.len == 0u64 || base.len >= PATH_MAX || name.len >= PATH_MAX {
+        return Option.None
+    }
+    if base.len + name.len + 2u64 > PATH_MAX {
+        return Option.None
+    }
+    let out: str = std.text.with_capacity(base.len + name.len + 1u64)
+    out.push(base)
+    out.push("/")
+    out.push(name)
+    Option.Some(out)
+}
+
+priv fn cf_release_safe(cf: u64) needs { Native } {
+    if cf != 0u64 {
+        Native.cf_release(cf)
+    }
+}
+
+priv fn cf_string_from_bytes(bytes: [u8]) -> u64 needs { Native } {
+    if bytes.len == 0u64 || bytes.len > 2147483647u64 {
+        return 0u64
+    }
+    Native.cf_string_create_with_bytes(0u64, bytes, bytes.len.to_i64(), K_CF_STRING_ENCODING_UTF8, 0u8)
+}
+
+priv fn cf_string_from_str(text: str) -> u64 needs { Native } {
+    let bytes: [u8] = text
+    cf_string_from_bytes(bytes)
+}
+
+priv fn cf_string_equals(value: u64, expected: str) -> bool needs { Native } {
+    if value == 0u64 {
+        return false
+    }
+    if Native.cf_get_type_id(value) != Native.cf_string_get_type_id() {
+        return false
+    }
+    let expected_cf = cf_string_from_str(expected)
+    if expected_cf == 0u64 {
+        return false
+    }
+    defer cf_release_safe(expected_cf)
+    Native.cf_string_compare(value, expected_cf, 0u64) == K_CF_COMPARE_EQUAL_TO
+}
+
+priv fn dict_get_string(dict: u64, key: str) -> u64 needs { Native } {
+    let key_cf = cf_string_from_str(key)
+    if key_cf == 0u64 {
+        return 0u64
+    }
+    defer cf_release_safe(key_cf)
+    Native.cf_dictionary_get_value(dict, key_cf)
+}
+
+priv fn dict_get_cf_string(dict: u64, key: str) -> Option<u64> needs { Native } {
+    let value = dict_get_string(dict, key)
+    if value == 0u64 {
+        return Option.None
+    }
+    if Native.cf_get_type_id(value) != Native.cf_string_get_type_id() {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+priv fn dict_get_cf_array(dict: u64, key: str) -> Option<u64> needs { Native } {
+    let value = dict_get_string(dict, key)
+    if value == 0u64 {
+        return Option.None
+    }
+    if Native.cf_get_type_id(value) != Native.cf_array_get_type_id() {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+priv fn component_name_bytes(bytes: [u8]) -> Option<str> {
+    let n = bytes.len
+    if n == 0u64 || n >= NAME_MAX {
+        return Option.None
+    }
+    if bytes[0] == 45u8 || bytes[0] == 47u8 {
+        return Option.None
+    }
+    if n == 1u64 && bytes[0] == 46u8 {
+        return Option.None
+    }
+    if n == 2u64 && bytes[0] == 46u8 && bytes[1] == 46u8 {
+        return Option.None
+    }
+    for i in 0u64..n {
+        let c = bytes[i]
+        if c < 0x20u8 || c == 0x7fu8 || c == 47u8 {
+            return Option.None
+        }
+    }
+    let name = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some(name)
+}
+
+priv fn executable_component_from_cf(value: u64) -> Option<str> needs { Native } {
+    if value == 0u64 {
+        return Option.None
+    }
+    if Native.cf_get_type_id(value) != Native.cf_string_get_type_id() {
+        return Option.None
+    }
+    let utf16_len = Native.cf_string_get_length(value)
+    if utf16_len <= 0i64 || utf16_len > 255i64 {
+        return Option.None
+    }
+    let max_size = utf16_len * 3i64 + 1i64
+    if max_size <= 0i64 || max_size > 4096i64 {
+        return Option.None
+    }
+    let cap = max_size.to_u64()
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let range = CfRange { location: 0i64, length: utf16_len }
+    let used: i64 = 0i64
+    let converted = Native.cf_string_get_bytes(value, move range, K_CF_STRING_ENCODING_UTF8, 0u8, 0u8, mut buf.slice_mut(0u64, cap), max_size, mut used)
+    if converted != utf16_len || used <= 0i64 || used.to_u64() >= NAME_MAX || used.to_u64() > cap {
+        return Option.None
+    }
+    component_name_bytes(buf.view_range(0u64, used.to_u64()))
+}
+
+priv fn has_bundle_suffix(name: str) -> bool {
+    name.ends_with(".app") || name.ends_with(".framework") || name.ends_with(".xpc") || name.ends_with(".appex") || name.ends_with(".bundle") || name.ends_with(".plugin")
+}
+
+priv fn load_global(raw: std.ffi.Ptr<u8>) -> Option<u64> needs { Native } {
+    if std.ffi.Ptr.is_null(raw) {
+        return Option.None
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    let result = Native.memcpy(mut buf, Option.Some(raw), std.ffi.CSize.from_u64(8u64))
+    let _ = result
+    let value = std.bytes.load_u64_le(buf[0u64..8u64], 0u64)
+    if value == 0u64 {
+        return Option.None
+    }
+    Option.Some(value)
+}
+
+priv fn load_sec_keys() -> Option<SecKeys> needs { Native } {
+    let identifier = load_global(Native.identifier())?
+    let team = load_global(Native.team())?
+    let timestamp = load_global(Native.timestamp())?
+    let flags = load_global(Native.flags())?
+    Option.Some(SecKeys { identifier: identifier, team: team, timestamp: timestamp, flags: flags })
+}
+
+priv fn requirement_text(has_identifier: bool, identifier: str, team: str, require_notarized: bool) -> str {
+    let text: str = std.text.with_capacity(256u64)
+    text.push("anchor apple generic")
+    if has_identifier {
+        text.push(" and identifier \"")
+        text.push(identifier)
+        text.push("\"")
+    }
+    text.push(" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+    text.push(" and certificate leaf[subject.OU] = \"")
+    text.push(team)
+    text.push("\"")
+    if require_notarized {
+        text.push(" and notarized")
+    }
+    text
+}
+
+priv fn create_requirement(has_identifier: bool, identifier: str, team: str, require_notarized: bool) -> u64 needs { Native } {
+    let text = requirement_text(has_identifier, identifier, team, require_notarized)
+    let text_cf = cf_string_from_str(text)
+    if text_cf == 0u64 {
+        return 0u64
+    }
+    defer cf_release_safe(text_cf)
+    let requirement: u64 = 0u64
+    let status = Native.sec_requirement_create_with_string(text_cf, K_SEC_CS_DEFAULT_FLAGS, mut requirement)
+    if status != 0i32 || requirement == 0u64 {
+        cf_release_safe(requirement)
+        return 0u64
+    }
+    requirement
+}
+
+priv fn check_code(path: str, is_directory: bool, requirement: u64, has_expected_identifier: bool, expected_identifier: str, expected_team: str, keys: SecKeys) -> bool needs { Native } {
+    let path_bytes: [u8] = path
+    if path_bytes.len == 0u64 || path_bytes.len >= PATH_MAX {
+        return false
+    }
+    let url = Native.cf_url_create_from_fs(0u64, path_bytes, path_bytes.len.to_i64(), if is_directory { 1u8 } else { 0u8 })
+    if url == 0u64 {
+        return false
+    }
+    defer cf_release_safe(url)
+    let code: u64 = 0u64
+    let create_status = Native.sec_static_code_create_with_path(url, K_SEC_CS_DEFAULT_FLAGS, mut code)
+    if create_status != 0i32 || code == 0u64 {
+        cf_release_safe(code)
+        return false
+    }
+    defer cf_release_safe(code)
+    if Native.sec_static_code_check_validity(code, K_SEC_CS_STATIC_FLAGS, requirement) != 0i32 {
+        return false
+    }
+    let info: u64 = 0u64
+    let info_status = Native.sec_code_copy_signing_information(code, K_SEC_CS_SIGNING_INFORMATION, mut info)
+    if info_status != 0i32 || info == 0u64 {
+        cf_release_safe(info)
+        return false
+    }
+    defer cf_release_safe(info)
+    if Native.cf_get_type_id(info) != Native.cf_dictionary_get_type_id() {
+        return false
+    }
+    let identifier = Native.cf_dictionary_get_value(info, keys.identifier)
+    let team = Native.cf_dictionary_get_value(info, keys.team)
+    let timestamp = Native.cf_dictionary_get_value(info, keys.timestamp)
+    let flags_value = Native.cf_dictionary_get_value(info, keys.flags)
+    if identifier == 0u64 || Native.cf_get_type_id(identifier) != Native.cf_string_get_type_id() {
+        return false
+    }
+    if Native.cf_string_get_length(identifier) <= 0i64 {
+        return false
+    }
+    if has_expected_identifier && !cf_string_equals(identifier, expected_identifier) {
+        return false
+    }
+    if team == 0u64 || !cf_string_equals(team, expected_team) {
+        return false
+    }
+    if timestamp == 0u64 || Native.cf_get_type_id(timestamp) != Native.cf_date_get_type_id() {
+        return false
+    }
+    if flags_value == 0u64 || Native.cf_get_type_id(flags_value) != Native.cf_number_get_type_id() {
+        return false
+    }
+    let signed_flags: i64 = 0i64
+    if Native.cf_number_get_value(flags_value, K_CF_NUMBER_SINT64_TYPE, mut signed_flags) == 0u8 {
+        return false
+    }
+    let flag_bits = signed_flags.to_u64()
+    (flag_bits & K_SEC_CODE_SIGNATURE_RUNTIME) != 0u64 && (flag_bits & K_SEC_CODE_SIGNATURE_ADHOC) == 0u64
+}
+
+priv fn host_version() -> Option<(u64, u64, u64)> needs { Native } {
+    let buf: [u8; 64] = [0u8; 64]
+    let length: u64 = 64u64
+    let rc = Native.sysctlbyname(std.ffi.cstr_static("kern.osproductversion"), mut buf, mut length, Option.None, 0u64)
+    if rc != 0i32 || length == 0u64 {
+        return Option.None
+    }
+    let limit = if length > 64u64 { 64u64 } else { length }
+    let part: u64 = 0u64
+    let digits: u64 = 0u64
+    let components: [u64; 3] = [0u64, 0u64, 0u64]
+    let seen: bool = false
+    for i in 0u64..limit {
+        let c = buf[i]
+        if c >= 48u8 && c <= 57u8 {
+            if digits >= 9u64 {
+                return Option.None
+            }
+            components[part] = components[part] * 10u64 + (c - 48u8).to_u64()
+            digits += 1u64
+            seen = true
+        } else if c == 46u8 {
+            if digits == 0u64 || part >= 2u64 {
+                return Option.None
+            }
+            part += 1u64
+            digits = 0u64
+        } else if c == 0u8 || c == 10u8 || c == 13u8 || c == 32u8 {
+            break
+        } else {
+            return Option.None
+        }
+    }
+    if !seen || digits == 0u64 {
+        return Option.None
+    }
+    Option.Some((components[0], components[1], components[2]))
+}
+
+priv fn host_os_supported() -> bool needs { Native } {
+    let version = host_version() ?? return false
+    let major = version.0
+    major >= 15u64
+}
+
+priv fn minimum_os_supported(packed: u32) -> bool needs { Native } {
+    let major = (packed >> 16u32).to_u64()
+    let minor_u32 = (packed >> 8u32) & 0xffu32
+    let minor = minor_u32.to_u64()
+    let patch = (packed & 0xffu32).to_u64()
+    if major == 0u64 {
+        return false
+    }
+    let host = host_version() ?? return false
+    let host_major = host.0
+    let host_minor = host.1
+    let host_patch = host.2
+    if major != host_major {
+        return major < host_major
+    }
+    if minor != host_minor {
+        return minor < host_minor
+    }
+    patch <= host_patch
+}
+
+priv fn open_fd(path: str, flags: i32) -> Option<i32> needs { Native } {
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return Option.None
+        }
+        let fd = try {
+            Native.open(cpath, flags, 0u32)?
+        } catch {
+            std.os.Errno { .. } => return Option.None
+        }
+        if fd < 0i32 {
+            return Option.None
+        }
+        Option.Some(fd)
+    }
+}
+
+priv fn close_fd(fd: i32) needs { Native } {
+    let _ = try {
+        Native.close(fd)?
+    } catch {
+        std.os.Errno { .. } => 0i32
+    }
+}
+
+priv fn fstat_fd(fd: i32) -> Option<std.sys.CStat> needs { Native } {
+    let st = std.sys.zero_stat()
+    let rc = try {
+        Native.fstat(fd, mut st)?
+    } catch {
+        std.os.Errno { .. } => return Option.None
+    }
+    if rc != 0i32 {
+        return Option.None
+    }
+    Option.Some(st)
+}
+
+priv fn read_fd(fd: i32, mut buf: [u8]) -> Option<u64> needs { Native } {
+    loop {
+        let attempt: Result<i64, i32> = try {
+            Result.Ok(Native.read(fd, mut buf)?)
+        } catch {
+            std.os.Errno { code } => Result.Err(code)
+        }
+        match attempt {
+            .Ok(got) => {
+                if got < 0i64 {
+                    return Option.None
+                }
+                return Option.Some(got.to_u64())
+            },
+            .Err(code) => if code == std.os.EINTR {
+                continue
+            } else {
+                return Option.None
+            },
+        }
+    }
+}
+
+priv fn lstat_path(path: str) -> Option<std.sys.CStat> needs { Native } {
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return Option.None
+        }
+        let st = std.sys.zero_stat()
+        let rc = try {
+            Native.lstat(cpath, mut st)?
+        } catch {
+            std.os.Errno { .. } => return Option.None
+        }
+        if rc != 0i32 {
+            return Option.None
+        }
+        Option.Some(st)
+    }
+}
+
+priv fn mode_type(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & S_IFMT
+}
+
+priv fn realpath_matches(path: str) -> bool needs { Native } {
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return false
+        }
+        let resolved: [u8; 1024] = [0u8; 1024]
+        let answer = Native.realpath(cpath, mut resolved)
+        if answer is Option.None {
+            return false
+        }
+        let r: [u8] = resolved
+        let n = std.bytes.find_byte(r, 0u64, 1024u64, 0u8)
+        if n == 1024u64 {
+            return false
+        }
+        let pb: [u8] = path
+        if n != pb.len {
+            return false
+        }
+        for i in 0u64..n {
+            if r[i] != pb[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+priv fn canonical_existing(path: str, want_directory: bool, want_regular: bool) -> bool needs { Native } {
+    if !realpath_matches(path) {
+        return false
+    }
+    let st = lstat_path(path) ?? return false
+    let kind = mode_type(st)
+    if kind == S_IFLNK {
+        return false
+    }
+    if want_directory {
+        return kind == S_IFDIR
+    }
+    if want_regular {
+        return kind == S_IFREG
+    }
+    false
+}
+
+priv fn read_file_bounded(path: str, maximum: u64) -> Option<std.bytes.Bytes> needs { Native } {
+    let fd = open_fd(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow()) ?? return Option.None
+    defer close_fd(fd)
+    let before = fstat_fd(fd) ?? return Option.None
+    if mode_type(before) != S_IFREG {
+        return Option.None
+    }
+    let before_size = std.sys.stat_size(before)
+    if before_size <= 0i64 {
+        return Option.None
+    }
+    let length = before_size.to_u64()
+    if length > maximum {
+        return Option.None
+    }
+    let buf = std.bytes.Bytes.zeroed(length)
+    let offset: u64 = 0u64
+    while offset < length {
+        let chunk: [u8] = buf.slice_mut(offset, length)
+        let got = read_fd(fd, mut chunk) ?? return Option.None
+        if got == 0u64 {
+            break
+        }
+        if got > length - offset {
+            return Option.None
+        }
+        offset += got
+    }
+    let after = fstat_fd(fd) ?? return Option.None
+    if offset != length || mode_type(after) != S_IFREG || std.sys.stat_size(after) != before_size {
+        return Option.None
+    }
+    Option.Some(buf)
+}
+
+priv fn read_regular_prefix(path: str) -> Option<Prefix> needs { Native } {
+    let fd = open_fd(path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow()) ?? return Option.None
+    defer close_fd(fd)
+    let st = fstat_fd(fd) ?? return Option.None
+    if mode_type(st) != S_IFREG {
+        return Option.None
+    }
+    let buf = std.bytes.Bytes.zeroed(4u64)
+    let count: u64 = 0u64
+    while count < 4u64 {
+        let chunk: [u8] = buf.slice_mut(count, 4u64)
+        let got = read_fd(fd, mut chunk) ?? return Option.None
+        if got == 0u64 {
+            break
+        }
+        if got > 4u64 - count {
+            return Option.None
+        }
+        count += got
+    }
+    let bytes: [u8; 4] = [0u8; 4]
+    if count > 0u64 {
+        let view: [u8] = buf.view_of()
+        for i in 0u64..count {
+            bytes[i] = view[i]
+        }
+    }
+    Option.Some(Prefix { count: count, bytes: bytes })
+}
+
+priv fn in_bounds(bytes: [u8], at: u64, need: u64) -> bool {
+    at <= bytes.len && bytes.len - at >= need
+}
+
+priv fn read_u32_at(bytes: [u8], at: u64, big_endian: bool) -> u32 {
+    if !in_bounds(bytes, at, 4u64) {
+        return 0u32
+    }
+    if big_endian {
+        std.bytes.load_u32_be(bytes, at)
+    } else {
+        std.bytes.load_u32_le(bytes, at)
+    }
+}
+
+priv fn read_u64_at(bytes: [u8], at: u64, big_endian: bool) -> u64 {
+    if !in_bounds(bytes, at, 8u64) {
+        return 0u64
+    }
+    if big_endian {
+        std.bytes.load_u64_be(bytes, at)
+    } else {
+        std.bytes.load_u64_le(bytes, at)
+    }
+}
+
+priv fn host_cpu_type() -> u32 {
+    match std.os.host_cpu() {
+        std.os.CpuArch.Aarch64 => CPU_TYPE_ARM64,
+        std.os.CpuArch.X86_64 => CPU_TYPE_X86_64,
+    }
+}
+
+priv fn macho_magic(bytes: [u8]) -> bool {
+    if bytes.len < 4u64 {
+        return false
+    }
+    let little = read_u32_at(bytes, 0u64, false)
+    little == MH_MAGIC || little == MH_CIGAM || little == MH_MAGIC_64 || little == MH_CIGAM_64 || little == FAT_MAGIC || little == FAT_CIGAM || little == FAT_MAGIC_64 || little == FAT_CIGAM_64
+}
+
+priv fn validate_slice(bytes: [u8], expected_cpu: u32, has_expected_cpu: bool, require_execute: bool, mut saw_host: bool) -> bool needs { Native } {
+    if bytes.len < 28u64 {
+        return false
+    }
+    let magic = read_u32_at(bytes, 0u64, false)
+    let big_endian: bool = if magic == MH_MAGIC {
+        false
+    } else if magic == MH_MAGIC_64 {
+        false
+    } else if magic == MH_CIGAM {
+        true
+    } else if magic == MH_CIGAM_64 {
+        true
+    } else {
+        return false
+    }
+    let is_64 = magic == MH_MAGIC_64 || magic == MH_CIGAM_64
+    let header_size: u64 = if is_64 { 32u64 } else { 28u64 }
+    if bytes.len < header_size {
+        return false
+    }
+    let cpu_type = read_u32_at(bytes, 4u64, big_endian)
+    let file_type = read_u32_at(bytes, 12u64, big_endian)
+    let command_count = read_u32_at(bytes, 16u64, big_endian)
+    let commands_size = read_u32_at(bytes, 20u64, big_endian)
+    if has_expected_cpu && cpu_type != expected_cpu {
+        return false
+    }
+    if cpu_type != CPU_TYPE_ARM64 && cpu_type != CPU_TYPE_X86_64 {
+        return false
+    }
+    if require_execute && file_type != MH_EXECUTE {
+        return false
+    }
+    if command_count == 0u32 || command_count > 100000u32 || commands_size < 8u32 {
+        return false
+    }
+    let commands_end = header_size + commands_size.to_u64()
+    if commands_end > bytes.len {
+        return false
+    }
+    let offset: u64 = header_size
+    let saw_version = false
+    let saw_macos = false
+    let saw_other_platform = false
+    let minimum_os: u32 = 0u32
+    for _ in 0u32..command_count {
+        if offset + 8u64 > commands_end {
+            return false
+        }
+        let command = read_u32_at(bytes, offset, big_endian)
+        let command_size = read_u32_at(bytes, offset + 4u64, big_endian)
+        if command_size < 8u32 || command_size.to_u64() > commands_end - offset {
+            return false
+        }
+        if command == LC_BUILD_VERSION {
+            if command_size < 24u32 {
+                return false
+            }
+            let platform = read_u32_at(bytes, offset + 8u64, big_endian)
+            let minos = read_u32_at(bytes, offset + 12u64, big_endian)
+            if platform == PLATFORM_MACOS {
+                saw_macos = true
+                saw_version = true
+                if minos > minimum_os {
+                    minimum_os = minos
+                }
+            } else {
+                saw_other_platform = true
+            }
+        } else if command == LC_VERSION_MIN_MACOSX {
+            if command_size < 16u32 {
+                return false
+            }
+            let minos = read_u32_at(bytes, offset + 8u64, big_endian)
+            saw_macos = true
+            saw_version = true
+            if minos > minimum_os {
+                minimum_os = minos
+            }
+        } else if command == LC_VERSION_MIN_IPHONEOS || command == LC_VERSION_MIN_TVOS || command == LC_VERSION_MIN_WATCHOS {
+            saw_other_platform = true
+        }
+        offset += command_size.to_u64()
+    }
+    if offset != commands_end {
+        return false
+    }
+    if !saw_version || !saw_macos || saw_other_platform {
+        return false
+    }
+    if !minimum_os_supported(minimum_os) {
+        return false
+    }
+    if cpu_type == host_cpu_type() {
+        saw_host = true
+    }
+    true
+}
+
+priv fn validate_macho_bytes(bytes: [u8], require_execute: bool) -> bool needs { Native } {
+    if bytes.len < 28u64 {
+        return false
+    }
+    let host_cpu = host_cpu_type()
+    if host_cpu == 0u32 {
+        return false
+    }
+    let saw_host = false
+    let magic_big = read_u32_at(bytes, 0u64, true)
+    if magic_big == FAT_MAGIC || magic_big == FAT_MAGIC_64 {
+        let is_64 = magic_big == FAT_MAGIC_64
+        let count = read_u32_at(bytes, 4u64, true)
+        let entry_size: u64 = if is_64 { 32u64 } else { 20u64 }
+        if count == 0u32 || count > 64u32 || 8u64 + count.to_u64() * entry_size > bytes.len {
+            return false
+        }
+        for i in 0u32..count {
+            let entry_at = 8u64 + i.to_u64() * entry_size
+            let cpu_type = read_u32_at(bytes, entry_at, true)
+            let slice_offset: u64 = if is_64 {
+                read_u64_at(bytes, entry_at + 8u64, true)
+            } else {
+                read_u32_at(bytes, entry_at + 8u64, true).to_u64()
+            }
+            let slice_size: u64 = if is_64 {
+                read_u64_at(bytes, entry_at + 16u64, true)
+            } else {
+                read_u32_at(bytes, entry_at + 12u64, true).to_u64()
+            }
+            if slice_offset > bytes.len || slice_size > bytes.len - slice_offset || slice_size < 28u64 {
+                return false
+            }
+            if !validate_slice(bytes[slice_offset..slice_offset + slice_size], cpu_type, true, require_execute, mut saw_host) {
+                return false
+            }
+        }
+        return saw_host
+    }
+    let magic_little = read_u32_at(bytes, 0u64, false)
+    if magic_little != MH_MAGIC && magic_little != MH_MAGIC_64 && magic_little != MH_CIGAM && magic_little != MH_CIGAM_64 {
+        return false
+    }
+    if !validate_slice(bytes, 0u32, false, require_execute, mut saw_host) {
+        return false
+    }
+    saw_host
+}
+
+priv fn validate_macho_file(path: str, require_execute: bool) -> bool needs { Native } {
+    let bytes = read_file_bounded(path, MAX_FILE_BYTES) ?? return false
+    validate_macho_bytes(bytes.view_of(), require_execute)
+}
+
+priv fn walk_entry(directory_path: str, name: str, nested_requirement: u64, team: str, skip_file: str, depth: u64, keys: SecKeys) -> bool needs { Native } {
+    let child = join_path(directory_path, name) ?? return false
+    let st = lstat_path(child) ?? return false
+    let kind = mode_type(st)
+    if kind == S_IFLNK {
+        return true
+    }
+    if kind == S_IFDIR {
+        if has_bundle_suffix(name) {
+            if !check_code(child, true, nested_requirement, false, "", team, keys) {
+                return false
+            }
+        }
+        return walk_nested(child, nested_requirement, team, skip_file, depth + 1u64, keys)
+    }
+    if kind == S_IFREG {
+        if skip_file != "" && child == skip_file {
+            return true
+        }
+        let prefix = read_regular_prefix(child) ?? return false
+        if prefix.count < 4u64 || !macho_magic(prefix.bytes[0u64..4u64]) {
+            return true
+        }
+        if !validate_macho_file(child, false) {
+            return false
+        }
+        return check_code(child, false, nested_requirement, false, "", team, keys)
+    }
+    false
+}
+
+priv fn walk_nested(directory_path: str, nested_requirement: u64, team: str, skip_file: str, depth: u64, keys: SecKeys) -> bool needs { Native } {
+    if depth > MAX_NESTED_DEPTH {
+        return false
+    }
+    let fd = open_fd(directory_path, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory()) ?? return false
+    defer close_fd(fd)
+    let buf = std.bytes.Bytes.zeroed(32768u64)
+    let base = DirSeek { pos: 0i64 }
+    loop {
+        let chunk: [u8] = buf.slice_mut(0u64, 32768u64)
+        let got = try {
+            Native.getdirentries(fd, mut chunk, mut base)?
+        } catch {
+            std.os.Errno { .. } => return false
+        }
+        if got < 0i64 {
+            return false
+        }
+        if got == 0i64 {
+            break
+        }
+        let total = got.to_u64()
+        if total > 32768u64 {
+            return false
+        }
+        let view: [u8] = buf.view_of()
+        let at: u64 = 0u64
+        while at < total {
+            if total - at < 21u64 {
+                return false
+            }
+            let reclen = std.bytes.load_u16_le(view, at + 16u64).to_u64()
+            let namlen = std.bytes.load_u16_le(view, at + 18u64).to_u64()
+            if reclen < 21u64 || reclen > total - at {
+                return false
+            }
+            if namlen == 0u64 || 21u64 + namlen > reclen {
+                return false
+            }
+            let name_at = at + 21u64
+            let name_bytes = view[name_at..name_at + namlen]
+            let dot = (namlen == 1u64 && name_bytes[0] == 46u8) || (namlen == 2u64 && name_bytes[0] == 46u8 && name_bytes[1] == 46u8)
+            if dot {
+                at += reclen
+                continue
+            }
+            let name = try {
+                std.bytes.to_str(name_bytes)?
+            } catch {
+                std.Malformed { .. } => return false
+            }
+            if !walk_entry(directory_path, name, nested_requirement, team, skip_file, depth, keys) {
+                return false
+            }
+            at += reclen
+        }
+    }
+    true
+}
+
+priv fn validate_info_plist(path: str, bundle: str, build: u64) -> Option<str> needs { Native } {
+    let bytes = read_file_bounded(path, MAX_INFO_PLIST_BYTES) ?? return Option.None
+    let view: [u8] = bytes.view_of()
+    if view.len == 0u64 || view.len > 2147483647u64 {
+        return Option.None
+    }
+    let data = Native.cf_data_create(0u64, view, view.len.to_i64())
+    if data == 0u64 {
+        return Option.None
+    }
+    defer cf_release_safe(data)
+    let plist = Native.cf_property_list_create_with_data(0u64, data, 0u64, Option.None, Option.None)
+    if plist == 0u64 {
+        return Option.None
+    }
+    defer cf_release_safe(plist)
+    if Native.cf_get_type_id(plist) != Native.cf_dictionary_get_type_id() {
+        return Option.None
+    }
+    let package_type = dict_get_cf_string(plist, "CFBundlePackageType") ?? return Option.None
+    if !cf_string_equals(package_type, "APPL") {
+        return Option.None
+    }
+    let identifier = dict_get_cf_string(plist, "CFBundleIdentifier") ?? return Option.None
+    if !cf_string_equals(identifier, bundle) {
+        return Option.None
+    }
+    let version = dict_get_cf_string(plist, "CFBundleVersion") ?? return Option.None
+    let expected_version = "${build}"
+    if !cf_string_equals(version, expected_version) {
+        return Option.None
+    }
+    let minimum_os = dict_get_cf_string(plist, "LSMinimumSystemVersion") ?? return Option.None
+    if !cf_string_equals(minimum_os, MINIMUM_OS_VERSION) {
+        return Option.None
+    }
+    let platforms = dict_get_cf_array(plist, "CFBundleSupportedPlatforms") ?? return Option.None
+    if Native.cf_array_get_count(platforms) != 1i64 {
+        return Option.None
+    }
+    let first = Native.cf_array_get_value_at_index(platforms, 0i64)
+    if first == 0u64 || Native.cf_get_type_id(first) != Native.cf_string_get_type_id() {
+        return Option.None
+    }
+    if !cf_string_equals(first, "MacOSX") {
+        return Option.None
+    }
+    let executable = dict_get_cf_string(plist, "CFBundleExecutable") ?? return Option.None
+    executable_component_from_cf(executable)
+}
+
+priv fn verify_helper_full(path: str, team: str, keys: SecKeys) -> bool needs { Native } {
+    if !valid_team_id(team) {
+        return false
+    }
+    if !valid_path_input(path, false) {
+        return false
+    }
+    if !host_os_supported() {
+        return false
+    }
+    if !canonical_existing(path, false, true) {
+        return false
+    }
+    let st = lstat_path(path) ?? return false
+    let mode = std.sys.stat_mode(st)
+    if mode_type(st) == S_IFLNK || mode_type(st) != S_IFREG || (mode & EXEC_BITS) == 0u16 {
+        return false
+    }
+    if !validate_macho_file(path, true) {
+        return false
+    }
+    let requirement = create_requirement(true, HELPER_IDENTIFIER, team, false)
+    if requirement == 0u64 {
+        return false
+    }
+    defer cf_release_safe(requirement)
+    check_code(path, false, requirement, true, HELPER_IDENTIFIER, team, keys)
+}
+
+priv fn verify_app_full(app_path: str, bundle: str, team: str, build: u64, keys: SecKeys) -> bool needs { Native } {
+    if !canonical_existing(app_path, true, false) {
+        return false
+    }
+    let contents_path = join_path(app_path, "Contents") ?? return false
+    let contents_st = lstat_path(contents_path) ?? return false
+    if mode_type(contents_st) == S_IFLNK || mode_type(contents_st) != S_IFDIR {
+        return false
+    }
+    if !canonical_existing(contents_path, true, false) {
+        return false
+    }
+    let info_path = join_path(contents_path, "Info.plist") ?? return false
+    if !canonical_existing(info_path, false, true) {
+        return false
+    }
+    let macos_path = join_path(contents_path, "MacOS") ?? return false
+    let macos_st = lstat_path(macos_path) ?? return false
+    if mode_type(macos_st) == S_IFLNK || mode_type(macos_st) != S_IFDIR {
+        return false
+    }
+    if !canonical_existing(macos_path, true, false) {
+        return false
+    }
+    let helpers_path = join_path(contents_path, "Helpers") ?? return false
+    let helpers_st = lstat_path(helpers_path) ?? return false
+    if mode_type(helpers_st) == S_IFLNK || mode_type(helpers_st) != S_IFDIR {
+        return false
+    }
+    if !canonical_existing(helpers_path, true, false) {
+        return false
+    }
+    let helper_path = join_path(helpers_path, "BloodUpdater") ?? return false
+    if !verify_helper_full(helper_path, team, keys) {
+        return false
+    }
+    let app_requirement = create_requirement(true, bundle, team, true)
+    if app_requirement == 0u64 {
+        return false
+    }
+    defer cf_release_safe(app_requirement)
+    if !check_code(app_path, true, app_requirement, true, bundle, team, keys) {
+        return false
+    }
+    let executable_component = validate_info_plist(info_path, bundle, build) ?? return false
+    let executable_path = join_path(macos_path, executable_component) ?? return false
+    let executable_st = lstat_path(executable_path) ?? return false
+    let executable_mode = std.sys.stat_mode(executable_st)
+    if mode_type(executable_st) == S_IFLNK || mode_type(executable_st) != S_IFREG || (executable_mode & EXEC_BITS) == 0u16 {
+        return false
+    }
+    if !canonical_existing(executable_path, false, true) {
+        return false
+    }
+    if !validate_macho_file(executable_path, true) {
+        return false
+    }
+    let nested_requirement = create_requirement(false, "", team, false)
+    if nested_requirement == 0u64 {
+        return false
+    }
+    defer cf_release_safe(nested_requirement)
+    if !walk_nested(app_path, nested_requirement, team, executable_path, 0u64, keys) {
+        return false
+    }
+    true
+}
+
+priv fn verify_app_entry(path: str, bundle: str, team: str, build: u64) -> bool needs { Native } {
+    if !valid_bundle_id(bundle) {
+        return false
+    }
+    if !valid_team_id(team) {
+        return false
+    }
+    if !valid_build(build) {
+        return false
+    }
+    if !valid_path_input(path, true) {
+        return false
+    }
+    if !host_os_supported() {
+        return false
+    }
+    let keys = load_sec_keys() ?? return false
+    verify_app_full(path, bundle, team, build, keys)
+}
+
+priv fn verify_helper_entry(path: str, team: str) -> bool needs { Native } {
+    if !valid_team_id(team) {
+        return false
+    }
+    if !valid_path_input(path, false) {
+        return false
+    }
+    if !host_os_supported() {
+        return false
+    }
+    let keys = load_sec_keys() ?? return false
+    verify_helper_full(path, team, keys)
+}

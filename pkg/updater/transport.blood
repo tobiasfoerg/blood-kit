@@ -1,0 +1,984 @@
+/// Bounded HTTPS GET for the updater. Experimental; Blood TLS is unaudited.
+/// The host must obtain consent and enforce its own update policy before calling.
+namespace updater
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    InvalidOrigin,
+    InvalidPath,
+    InvalidLimit,
+    InvalidTimeout,
+    Dns,
+    Connect,
+    Tls,
+    Timeout,
+    Cancelled,
+    Status(u16),
+    Framing,
+    Encoding,
+    TooLarge,
+    Io,
+}
+
+priv const MAX_BUFFERED_BODY: u64 = 65536u64;
+priv const MAX_ORIGIN_LEN: u64 = 261u64;
+priv const MAX_PATH_LEN: u64 = 4096u64;
+priv const MAX_HEAD_BYTES: u64 = 65536u64;
+priv const MAX_HEADERS: u64 = 128u64;
+priv const MAX_TRAILER_LINES: u64 = 64u64;
+priv const MAX_TRAILER_BYTES: u64 = 16384u64;
+priv const MAX_CHUNK_LINE: u64 = 64u64;
+priv const POLL_SLICE_NS: u64 = 50_000_000u64;
+
+/// Fetch a small feed body into memory. The limit includes the signature.
+priv fn feed(origin: str, path: str, maximum: u64, timeout_ms: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { TransportError } {
+    feed_port(origin, path, 443u16, maximum, timeout_ms)?
+}
+
+priv fn feed_port(origin: str, path: str, port: u16, maximum: u64, timeout_ms: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { TransportError } {
+    if maximum == 0u64 || maximum > MAX_BUFFERED_BODY { fail .InvalidLimit }
+    let out: Vec<u8> = []
+    get_with_port(origin, path, port, maximum, timeout_ms,
+        |chunk: [u8]| -> Option<TransportError> {
+            out.push_bytes(chunk)
+            .None
+        },
+        |_received: u64, _expected: u64| -> bool { true })?
+    out
+}
+
+/// Stream an artifact body into a new private (0600) file without holding it in memory.
+/// `on_progress(received, expected)` returns false to cancel; expected is 0 when no
+/// Content-Length was supplied. The partial file is removed on every failure.
+priv fn to_file(
+    origin: str,
+    path: str,
+    destination: str,
+    maximum: u64,
+    timeout_ms: u64,
+    on_progress: |u64, u64| -> bool,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs }
+    fails { TransportError } {
+    to_file_port(origin, path, 443u16, destination, maximum, timeout_ms, on_progress)?
+}
+
+priv fn to_file_port(
+    origin: str,
+    path: str,
+    port: u16,
+    destination: str,
+    maximum: u64,
+    timeout_ms: u64,
+    on_progress: |u64, u64| -> bool,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs }
+    fails { TransportError } {
+    if maximum == 0u64 { fail .InvalidLimit }
+    validate_limits(maximum, timeout_ms)?
+    validate_path(path)?
+    let _ = validate_origin(origin)?
+    if destination.is_empty() { fail .Io }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(destination), .CreateNew, 384u32)?)
+    } catch { err => Result.Err(err) }
+    let fd: std.os.Fd = match opened {
+        .Ok(value) => value,
+        .Err(_) => fail .Io,
+    }
+    let outcome: Result<(), TransportError> = try {
+        get_with_port(origin, path, port, maximum, timeout_ms,
+            |chunk: [u8]| -> Option<TransportError> {
+                let wrote: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, chunk)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+                match wrote {
+                    .Ok(_) => Option.None,
+                    .Err(_) => Option.Some { value: TransportError.Io },
+                }
+            },
+            |received: u64, expected: u64| -> bool {
+                if received == 0u64 { true } else { on_progress(received, expected) }
+            })?
+        let synced: Result<(), TransportError> = try {
+            std.sys.Fs.sync(fd, .Stable)?
+            Result.Ok(())
+        } catch { _ => Result.Err(TransportError.Io) }
+        match synced {
+            .Ok(_) => Result.Ok(()),
+            .Err(err) => Result.Err(err),
+        }
+    } catch { err => Result.Err(err) }
+    std.sys.Fs.close_quiet(fd)
+    match outcome {
+        .Ok(_) => (),
+        .Err(err) => {
+            std.sys.Fs.remove(destination) ?? ()
+            fail err
+        },
+    }
+}
+
+priv fn validate_origin(origin: str) -> (str, tls.ServerName) fails { TransportError } {
+    if !origin.starts_with("https://") { fail .InvalidOrigin }
+    if origin.len() <= 8u64 || origin.len() > MAX_ORIGIN_LEN { fail .InvalidOrigin }
+    let host: str = origin[8u64..origin.len()].clone()
+    let labels = host.split(".")
+    for label in labels {
+        if label.len() == 0u64 || label.len() > 63u64 { fail .InvalidOrigin }
+        let bs: [u8] = label
+        if bs[0] == 45u8 || bs[bs.len() - 1u64] == 45u8 { fail .InvalidOrigin }
+        for i in 0..bs.len() {
+            let b: u8 = bs[i]
+            let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+            if !ok { fail .InvalidOrigin }
+        }
+    }
+    let parsed: Option<tls.ServerName> = try {
+        Option.Some { value: tls.ServerName.parse(host)? }
+    } catch { tls.BadServerName { .. } => Option.None }
+    let name: tls.ServerName = match parsed {
+        .Some(value) => value,
+        .None => fail .InvalidOrigin,
+    }
+    (host, name)
+}
+
+priv fn validate_path(path: str) -> () fails { TransportError } {
+    if path.len() == 0u64 || path.len() > MAX_PATH_LEN { fail .InvalidPath }
+    let bs: [u8] = path
+    if bs[0] != 47u8 { fail .InvalidPath }
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == 35u8 || b == 92u8 { fail .InvalidPath }
+    }
+}
+
+priv fn validate_limits(maximum: u64, timeout_ms: u64) fails { TransportError } {
+    if maximum == 0u64 { fail .InvalidLimit }
+    if timeout_ms == 0u64 || timeout_ms > std.u64.MAX / 1_000_000u64 { fail .InvalidTimeout }
+}
+
+priv fn close_poll_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn is_eintr(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn check_state(deadline: u64) needs { std.sys.Clock } fails { TransportError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+}
+
+@derive(Copy)
+priv enum WaitOutcome { Ready, TimedOut, Cancelled }
+
+priv fn wait_ready(
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    fd: std.os.BorrowedFd,
+    want: std.sys.Interest,
+    deadline: u64,
+) -> WaitOutcome
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { TransportError } {
+    loop {
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return .TimedOut }
+        let left: u64 = deadline - now
+        let slice: u64 = if left > POLL_SLICE_NS { POLL_SLICE_NS } else { left }
+        let changed: bool = try {
+            std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+            true
+        } catch {
+            err => {
+                if is_eintr(err) {
+                    false
+                } else if std.tasks.scope_cancelled() {
+                    return .Cancelled
+                } else {
+                    fail .Io
+                }
+            },
+        }
+        if !changed { continue }
+        let n: u64 = try {
+            std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
+        } catch {
+            err => if is_eintr(err) { 0u64 } else { fail .Io },
+        }
+        if std.tasks.scope_cancelled() { return .Cancelled }
+        if n > 0u64 { return .Ready }
+    }
+}
+
+priv fn map_handshake_error(err: tls.Error) -> TransportError {
+    match err {
+        tls.Error.Io { .. } | tls.Error.Truncated { .. } => .Io,
+        _ => .Tls,
+    }
+}
+
+priv fn map_wire_error(err: tls.Error) -> TransportError {
+    match err {
+        tls.Error.Io { .. } => .Io,
+        tls.Error.Truncated { .. } => .Framing,
+        _ => .Tls,
+    }
+}
+
+priv fn connect_socket(
+    addr: std.sys.SocketAddr,
+    deadline: u64,
+) -> (std.os.Fd, std.sys.Poller, Vec<std.sys.PollEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { TransportError } {
+    let poll: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch { _ => fail .Io }
+    let started: std.os.TcpConnectStart = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        _ => {
+            close_poll_quiet(mut poll)
+            fail .Connect
+        },
+    }
+    match started {
+        .Connected { fd } => {
+            let reg: Option<TransportError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Poll.register_fd(
+                    mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                Option.None
+            } catch { _ => Option.Some(TransportError.Io) }
+            if reg is .Some(err) {
+                std.sys.Net.close_quiet(fd)
+                close_poll_quiet(mut poll)
+                fail err
+            }
+            (fd, poll, [])
+        },
+        .InProgress { fd } => {
+            let events: Vec<std.sys.PollEvent> = []
+            let reg: Option<TransportError> = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Poll.register_fd(
+                    mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+                Option.None
+            } catch { _ => Option.Some(TransportError.Io) }
+            if reg is .Some(err) {
+                std.sys.Net.close_quiet(fd)
+                close_poll_quiet(mut poll)
+                fail err
+            }
+            let waited: Result<WaitOutcome, TransportError> = try {
+                Result.Ok(wait_ready(mut poll, mut events, fd.borrow(), std.sys.Interest.of(.Writable), deadline)?)
+            } catch { err => Result.Err(err) }
+            match waited {
+                .Ok(.Ready) => {
+                    let done: Option<TransportError> = try {
+                        std.sys.Net.connect_finish(fd)?
+                        Option.None
+                    } catch {
+                        err => if std.tasks.scope_cancelled() { Option.Some(TransportError.Cancelled) } else if std.sys.Clock.now() >= deadline { Option.Some(TransportError.Timeout) } else { Option.Some(TransportError.Connect) }
+                    }
+                    if done is .Some(err) {
+                        std.sys.Net.close_quiet(fd)
+                        close_poll_quiet(mut poll)
+                        fail err
+                    }
+                    (fd, poll, move events)
+                },
+                .Ok(.TimedOut) => {
+                    std.sys.Net.close_quiet(fd)
+                    close_poll_quiet(mut poll)
+                    fail .Timeout
+                },
+                .Ok(.Cancelled) => {
+                    std.sys.Net.close_quiet(fd)
+                    close_poll_quiet(mut poll)
+                    fail .Cancelled
+                },
+                .Err(err) => {
+                    std.sys.Net.close_quiet(fd)
+                    close_poll_quiet(mut poll)
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+priv fn tls_open(
+    move fd: std.os.Fd,
+    name: tls.ServerName,
+    deadline: u64,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { TransportError } {
+    let configured: Option<TransportError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.None
+    } catch { _ => Option.Some(TransportError.Io) }
+    if configured is .Some(err) {
+        std.sys.Net.close_quiet(fd)
+        fail err
+    }
+    let roots_res: Result<tls.TrustStore, tls.Error> = try {
+        Result.Ok(tls.TrustStore.system()?)
+    } catch { err => Result.Err(err) }
+    let roots: tls.TrustStore = match roots_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            std.sys.Net.close_quiet(fd)
+            fail match err {
+                tls.Error.Io { .. } => TransportError.Io,
+                _ => TransportError.Tls,
+            }
+        },
+    }
+    let seed_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(fd)
+            fail .Io
+        },
+    }
+    if seed_vec.len() != 32u64 {
+        std.sys.Net.close_quiet(fd)
+        fail .Io
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_vec[i] }
+    std.crypto.Wipe.wipe_in_place(mut seed_vec)
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: name.clone(),
+        roots,
+        alpn: ["http/1.1"],
+    }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    for i in 0..32u64 { seed[i] = 0u8 }
+    loop {
+        let pre: Option<TransportError> = try {
+            check_state(deadline)?
+            Option.None
+        } catch { err => Option.Some(err) }
+        if pre is .Some(err) {
+            hs.close()
+            fail err
+        }
+        let advanced: Result<tls.io.Drive, tls.Error> = try {
+            Result.Ok(hs.advance()?)
+        } catch { err => Result.Err(err) }
+        match advanced {
+            .Ok(tls.io.Drive.Open { stream }) => return stream,
+            .Ok(tls.io.Drive.Waiting { hs: next }) => {
+                let want: std.sys.Interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let waited: Result<WaitOutcome, TransportError> = try {
+                    Result.Ok(wait_ready(mut poll, mut events, next.borrow_fd(), want, deadline)?)
+                } catch { err => Result.Err(err) }
+                match waited {
+                    .Ok(.Ready) => {
+                        hs = next
+                        continue
+                    },
+                    .Ok(.TimedOut) => {
+                        next.close()
+                        fail .Timeout
+                    },
+                    .Ok(.Cancelled) => {
+                        next.close()
+                        fail .Cancelled
+                    },
+                    .Err(err) => {
+                        next.close()
+                        fail err
+                    },
+                }
+            },
+            .Err(err) => fail map_handshake_error(err),
+        }
+    }
+}
+
+/// Split the time left before `deadline` fairly across the attempts still
+/// available. Each of `attempts_left` addresses gets an equal slice.
+priv fn fair_attempt_deadline(now: u64, deadline: u64, attempts_left: u64) -> u64 {
+    if attempts_left == 0u64 || now >= deadline { return now }
+    let share: u64 = (deadline - now) / attempts_left
+    if share == 0u64 { now } else { now + share }
+}
+
+priv fn dial(
+    host: str,
+    name: tls.ServerName,
+    port: u16,
+    deadline: u64,
+) -> (tls.io.Stream, std.sys.Poller, Vec<std.sys.PollEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { TransportError } {
+    check_state(deadline)?
+    let addrs: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch { _ => fail .Dns }
+    check_state(deadline)?
+    if addrs.len() == 0u64 { fail .Dns }
+    let targets: Vec<std.sys.SocketAddr> = []
+    for addr_text in addrs {
+        check_state(deadline)?
+        let ip_res: Result<std.sys.IpAddr, std.Malformed> = try {
+            Result.Ok(std.sys.IpAddr.parse(addr_text)?)
+        } catch { err => Result.Err(err) }
+        match ip_res {
+            .Ok(ip) => targets.push(std.sys.SocketAddr.from_ip(ip, port)),
+            .Err(_) => continue,
+        }
+    }
+    if targets.len() == 0u64 { fail .Connect }
+    let index: u64 = 0u64
+    while index < targets.len() {
+        check_state(deadline)?
+        let target: std.sys.SocketAddr = match targets.get_cloned(index) {
+            .Some(value) => value,
+            .None => fail .Connect,
+        }
+        let now: u64 = std.sys.Clock.now()
+        let attempt_deadline: u64 = fair_attempt_deadline(now, deadline, targets.len() - index)
+        if attempt_deadline <= now { fail .Timeout }
+        let connected: Result<(std.os.Fd, std.sys.Poller, Vec<std.sys.PollEvent>), TransportError> = try {
+            Result.Ok(connect_socket(target, attempt_deadline)?)
+        } catch { err => Result.Err(err) }
+        match connected {
+            .Ok(pair) => {
+                let (fd, poll, events) = pair
+                let opened: Result<tls.io.Stream, TransportError> = try {
+                    Result.Ok(tls_open(move fd, name.clone(), deadline, mut poll, mut events)?)
+                } catch { err => Result.Err(err) }
+                match opened {
+                    .Ok(stream) => return (stream, poll, events),
+                    .Err(err) => {
+                        close_poll_quiet(mut poll)
+                        fail err
+                    },
+                }
+            },
+            .Err(err) => match err {
+                .Timeout => {
+                    if std.sys.Clock.now() >= deadline { fail .Timeout }
+                    index += 1u64
+                },
+                .Cancelled => fail .Cancelled,
+                .Io => fail .Io,
+                _ => index += 1u64,
+            },
+        }
+    }
+    check_state(deadline)?
+    fail .Connect
+}
+
+priv fn wipe_bytes(mut b: std.bytes.Bytes) {
+    b.zeroize()
+}
+
+priv fn find_head_end(bs: [u8]) -> Option<u64> {
+    if bs.len() < 4u64 { return .None }
+    for i in 0..bs.len() - 3u64 {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf(bs: [u8]) -> Option<u64> {
+    if bs.len() < 2u64 { return .None }
+    for i in 0..bs.len() - 1u64 {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn eq_ci(a: [u8], b: str) -> bool {
+    let target: [u8] = b
+    if a.len() != target.len() { return false }
+    for i in 0..a.len() {
+        let x: u8 = a[i]
+        let y: u8 = target[i]
+        let xl: u8 = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl: u8 = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8
+        || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8
+        || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn header_line_parts(line: [u8]) -> Option<(u64, u64, u64)> {
+    if line.len() == 0u64 { return .None }
+    let colon: u64 = loop (i: u64 = 0) {
+        if i >= line.len() { break line.len() }
+        if line[i] == 58u8 { break i }
+        continue(i + 1u64)
+    }
+    if colon == 0u64 || colon >= line.len() { return .None }
+    for i in 0..colon {
+        if !is_tchar(line[i]) { return .None }
+    }
+    let value_bytes: [u8] = line[colon + 1u64..line.len()]
+    for b in value_bytes {
+        if !(b == 9u8 || (b >= 32u8 && b <= 126u8)) { return .None }
+    }
+    let start: u64 = loop (i: u64 = colon + 1u64) {
+        if i >= line.len() { break i }
+        let b: u8 = line[i]
+        if b == 32u8 || b == 9u8 { continue(i + 1u64) }
+        break i
+    }
+    let end: u64 = loop (i: u64 = line.len()) {
+        if i <= start { break start }
+        let b: u8 = line[i - 1u64]
+        if b == 32u8 || b == 9u8 { continue(i - 1u64) }
+        break i
+    }
+    .Some((colon, start, end))
+}
+
+@derive(Copy)
+priv enum Framing { Sized { len: u64 }, Chunked }
+
+@derive(Copy)
+priv struct ParsedHead {
+    expected: u64,
+    framing: Framing,
+}
+
+priv fn parse_decimal(bs: [u8]) -> Option<u64> {
+    if bs.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for b in bs {
+        if b < 48u8 || b > 57u8 { return .None }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex(bs: [u8]) -> Option<u64> {
+    if bs.len() == 0u64 || bs.len() > 16u64 { return .None }
+    let acc: u64 = 0u64
+    for b in bs {
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16u64 { return .None }
+        acc = acc * 16u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_head(bytes: [u8], maximum: u64) -> ParsedHead fails { TransportError } {
+    for b in bytes {
+        if !(b == 13u8 || b == 10u8 || b == 9u8 || (b >= 32u8 && b <= 126u8)) { fail .Framing }
+    }
+    let first_end: u64 = match find_crlf(bytes) {
+        .Some(at) => at,
+        .None => fail .Framing,
+    }
+    let status_line: [u8] = bytes[0..first_end]
+    let prefix: [u8] = "HTTP/1.1 "
+    if status_line.len() < 12u64 { fail .Framing }
+    for i in 0..status_line.len() {
+        let b: u8 = status_line[i]
+        if b == 13u8 || b == 10u8 { fail .Framing }
+        if i >= 12u64 && !(b == 9u8 || (b >= 32u8 && b <= 126u8)) { fail .Framing }
+    }
+    for i in 0..prefix.len() {
+        if status_line[i] != prefix[i] { fail .Framing }
+    }
+    let d0: u8 = status_line[9]
+    let d1: u8 = status_line[10]
+    let d2: u8 = status_line[11]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 { fail .Framing }
+    if status_line.len() > 12u64 && status_line[12] != 32u8 { fail .Framing }
+    let status: u16 = ((d0 - 48u8).to_u64() * 100u64 + (d1 - 48u8).to_u64() * 10u64 + (d2 - 48u8).to_u64()).to_u16()
+    if status != 200u16 { fail .Status(status) }
+
+    let pos: u64 = first_end + 2u64
+    let headers: u64 = 0u64
+    let cl_seen: bool = false
+    let cl_len: u64 = 0u64
+    let te_seen: bool = false
+    let ce_seen: bool = false
+    loop {
+        if pos >= bytes.len() { fail .Framing }
+        let end: u64 = match find_crlf(bytes[pos..bytes.len()]) {
+            .Some(rel) => pos + rel,
+            .None => fail .Framing,
+        }
+        if end == pos {
+            pos = end + 2u64
+            break
+        }
+        headers += 1u64
+        if headers > MAX_HEADERS { fail .Framing }
+        let line: [u8] = bytes[pos..end]
+        let (colon, v0, v1) = match header_line_parts(line) {
+            .Some(parts) => parts,
+            .None => fail .Framing,
+        }
+        let name: [u8] = line[0..colon]
+        let value: [u8] = line[v0..v1]
+        if eq_ci(name, "content-length") {
+            if cl_seen { fail .Framing }
+            cl_seen = true
+            cl_len = match parse_decimal(value) {
+                .Some(n) => n,
+                .None => fail .Framing,
+            }
+            if cl_len > maximum { fail .TooLarge }
+        } else if eq_ci(name, "transfer-encoding") {
+            if te_seen || cl_seen { fail .Framing }
+            if !eq_ci(value, "chunked") { fail .Framing }
+            te_seen = true
+        } else if eq_ci(name, "content-encoding") {
+            if ce_seen { fail .Encoding }
+            ce_seen = true
+            if !eq_ci(value, "identity") { fail .Encoding }
+        }
+        pos = end + 2u64
+    }
+    if pos != bytes.len() { fail .Framing }
+    if te_seen && cl_seen { fail .Framing }
+    if te_seen {
+        return ParsedHead { expected: 0u64, framing: Framing.Chunked }
+    }
+    if cl_seen {
+        return ParsedHead { expected: cl_len, framing: Framing.Sized { len: cl_len } }
+    }
+    fail .Framing
+}
+
+@derive(Copy)
+priv enum BodyPhase {
+    Length { remaining: u64 },
+    ChunkSize,
+    ChunkData { remaining: u64 },
+    ChunkDataCrlf,
+    Trailers { lines: u64, bytes: u64 },
+    Done,
+}
+
+priv fn pump_body(
+    mut rx: std.bytes.Bytes,
+    mut phase: BodyPhase,
+    mut received: u64,
+    expected: u64,
+    maximum: u64,
+    on_chunk: |[u8]| -> Option<TransportError>,
+    on_progress: |u64, u64| -> bool,
+) -> bool fails { TransportError } {
+    loop {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        match phase {
+            .Length { remaining } => {
+                if remaining == 0u64 {
+                    if rx.len() != 0u64 { fail .Framing }
+                    phase = .Done
+                    continue
+                }
+                if rx.len() == 0u64 { return false }
+                let n: u64 = if rx.len() < remaining { rx.len() } else { remaining }
+                let view: [u8] = rx.view_of()
+                let chunk: [u8] = view[0..n]
+                match on_chunk(chunk) {
+                    .Some(err) => fail err,
+                    .None => (),
+                }
+                rx.consume(n)
+                received += n
+                phase = .Length { remaining: remaining - n }
+                if !on_progress(received, expected) { fail .Cancelled }
+                if std.tasks.scope_cancelled() { fail .Cancelled }
+                continue
+            },
+            .ChunkSize => {
+                let view: [u8] = rx.view_of()
+                let found: Option<u64> = find_crlf(view)
+                let at: u64 = match found {
+                    .Some(value) => value,
+                    .None => {
+                        if rx.len() > MAX_CHUNK_LINE { fail .Framing }
+                        return false
+                    },
+                }
+                if at == 0u64 || at > 16u64 { fail .Framing }
+                let line: [u8] = view[0..at]
+                let size: u64 = match parse_hex(line) {
+                    .Some(value) => value,
+                    .None => fail .Framing,
+                }
+                rx.consume(at + 2u64)
+                if size > maximum - received { fail .TooLarge }
+                if size == 0u64 {
+                    phase = .Trailers { lines: 0u64, bytes: 0u64 }
+                } else {
+                    phase = .ChunkData { remaining: size }
+                }
+                continue
+            },
+            .ChunkData { remaining } => {
+                if remaining == 0u64 {
+                    phase = .ChunkDataCrlf
+                    continue
+                }
+                if rx.len() == 0u64 { return false }
+                let n: u64 = if rx.len() < remaining { rx.len() } else { remaining }
+                let view: [u8] = rx.view_of()
+                let chunk: [u8] = view[0..n]
+                match on_chunk(chunk) {
+                    .Some(err) => fail err,
+                    .None => (),
+                }
+                rx.consume(n)
+                received += n
+                phase = .ChunkData { remaining: remaining - n }
+                if !on_progress(received, expected) { fail .Cancelled }
+                if std.tasks.scope_cancelled() { fail .Cancelled }
+                continue
+            },
+            .ChunkDataCrlf => {
+                if rx.len() < 2u64 { return false }
+                let view: [u8] = rx.view_of()
+                if view[0] != 13u8 || view[1] != 10u8 { fail .Framing }
+                rx.consume(2u64)
+                phase = .ChunkSize
+                continue
+            },
+            .Trailers { lines, bytes: used } => {
+                if rx.len() >= 2u64 {
+                    let view: [u8] = rx.view_of()
+                    if view[0] == 13u8 && view[1] == 10u8 {
+                        rx.consume(2u64)
+                        phase = .Done
+                        continue
+                    }
+                }
+                let view: [u8] = rx.view_of()
+                let found: Option<u64> = find_crlf(view)
+                let at: u64 = match found {
+                    .Some(value) => value,
+                    .None => {
+                        if rx.len() > 8192u64 || used + rx.len() > MAX_TRAILER_BYTES { fail .Framing }
+                        return false
+                    },
+                }
+                if lines >= MAX_TRAILER_LINES || used + at + 2u64 > MAX_TRAILER_BYTES { fail .Framing }
+                let line: [u8] = view[0..at]
+                let .Some((colon, _, _)) = header_line_parts(line) else { fail .Framing }
+                // Trailers cannot change how the body was framed or decoded.
+                let name = line[0..colon]
+                if eq_ci(name, "content-length") || eq_ci(name, "transfer-encoding") || eq_ci(name, "content-encoding") {
+                    fail .Framing
+                }
+                rx.consume(at + 2u64)
+                phase = .Trailers { lines: lines + 1u64, bytes: used + at + 2u64 }
+                continue
+            },
+            .Done => {
+                if rx.len() != 0u64 { fail .Framing }
+                return true
+            },
+        }
+    }
+}
+
+priv fn make_request(host: str, path: str) -> str {
+    let req: str = std.text.with_capacity(path.len() + host.len() + 128u64)
+    req.push("GET ")
+    req.push(path)
+    req.push(" HTTP/1.1\r\nHost: ")
+    req.push(host)
+    req.push("\r\nUser-Agent: blood-updater/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    req
+}
+
+priv fn transport_exchange(
+    move initial_stream: tls.io.Stream,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    host: str,
+    path: str,
+    maximum: u64,
+    deadline: u64,
+    on_chunk: |[u8]| -> Option<TransportError>,
+    on_progress: |u64, u64| -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { TransportError } {
+    let stream: tls.io.Stream = initial_stream
+    defer stream.close()
+    check_state(deadline)?
+    let req: str = make_request(host, path)
+    let req_bytes: [u8] = req
+    let sent: u64 = 0u64
+    while sent < req_bytes.len() {
+        check_state(deadline)?
+        let partial: [u8] = req_bytes[sent..req_bytes.len()]
+        let (next_stream, flow) = stream.write(partial)
+        stream = next_stream
+        match flow {
+            .Moved { n } => {
+                if n == 0u64 { fail .Io }
+                sent += n
+            },
+            .Blocked => {
+                let waited: WaitOutcome = try {
+                    wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?
+                } catch { err => fail err }
+                match waited {
+                    .Ready => (),
+                    .TimedOut => fail .Timeout,
+                    .Cancelled => fail .Cancelled,
+                }
+            },
+            .Ended => fail .Io,
+            .Failed { error } => fail map_wire_error(error),
+        }
+    }
+    loop {
+        if !stream.wants_write() { break }
+        check_state(deadline)?
+        match stream.flush() {
+            tls.io.Flush.Done => break,
+            tls.io.Flush.Pending => {
+                let waited: WaitOutcome = try {
+                    wait_ready(mut poll, mut events, stream.borrow_fd(), std.sys.Interest.of(.Writable), deadline)?
+                } catch { err => fail err }
+                match waited {
+                    .Ready => (),
+                    .TimedOut => fail .Timeout,
+                    .Cancelled => fail .Cancelled,
+                }
+            },
+            tls.io.Flush.Failed { error } => fail map_wire_error(error),
+        }
+    }
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer wipe_bytes(mut rx)
+    let head: Option<ParsedHead> = .None
+    let phase: BodyPhase = .Done
+    let expected: u64 = 0u64
+    let received: u64 = 0u64
+    loop {
+        check_state(deadline)?
+        let (next_stream, flow) = stream.read(mut rx)
+        stream = next_stream
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if std.sys.Clock.now() >= deadline { fail .Timeout }
+        match flow {
+            .Moved { .. } => {
+                if head is .None {
+                    let view: [u8] = rx.view_of()
+                    match find_head_end(view) {
+                        .Some(total) => {
+                            if total > MAX_HEAD_BYTES { fail .Framing }
+                            let head_bytes: [u8] = view[0..total]
+                            let parsed: ParsedHead = parse_head(head_bytes, maximum)?
+                            rx.consume(total)
+                            expected = parsed.expected
+                            phase = match parsed.framing {
+                                .Sized { len } => BodyPhase.Length { remaining: len },
+                                .Chunked => BodyPhase.ChunkSize,
+                            }
+                            head = .Some(parsed)
+                        },
+                        .None => if rx.len() > MAX_HEAD_BYTES { fail .Framing },
+                    }
+                }
+                if head is .Some(_) {
+                    let done: bool = try {
+                        pump_body(mut rx, mut phase, mut received, expected, maximum, on_chunk, on_progress)?
+                    } catch { err => fail err }
+                    if done { return }
+                }
+            },
+            .Blocked => {
+                if stream.wants_write() {
+                    match stream.flush() {
+                        tls.io.Flush.Done | tls.io.Flush.Pending => (),
+                        tls.io.Flush.Failed { error } => fail map_wire_error(error),
+                    }
+                }
+                let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+                if stream.wants_write() { want = want.with(.Writable) }
+                let waited: WaitOutcome = try {
+                    wait_ready(mut poll, mut events, stream.borrow_fd(), want, deadline)?
+                } catch { err => fail err }
+                match waited {
+                    .Ready => (),
+                    .TimedOut => fail .Timeout,
+                    .Cancelled => fail .Cancelled,
+                }
+            },
+            .Ended => fail .Framing,
+            .Failed { error } => fail map_wire_error(error),
+        }
+    }
+}
+
+/// Private core with an explicit port so tests can use a real ephemeral loopback
+/// listener. Public entry points always pass 443 and origin validation forbids a port.
+priv fn get_with_port(
+    origin: str,
+    path: str,
+    port: u16,
+    maximum: u64,
+    timeout_ms: u64,
+    on_chunk: |[u8]| -> Option<TransportError>,
+    on_progress: |u64, u64| -> bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { TransportError } {
+    validate_limits(maximum, timeout_ms)?
+    validate_path(path)?
+    let (host, name) = validate_origin(origin)?
+    let now: u64 = std.sys.Clock.now()
+    let span: u64 = timeout_ms * 1_000_000u64
+    let deadline: u64 = if now > std.u64.MAX - span { std.u64.MAX } else { now + span }
+    let dialed: (tls.io.Stream, std.sys.Poller, Vec<std.sys.PollEvent>) = dial(host, name, port, deadline)?
+    let (stream, poll, events) = dialed
+    defer close_poll_quiet(mut poll)
+    transport_exchange(move stream, mut poll, mut events, host, path, maximum, deadline, on_chunk, on_progress)?
+}

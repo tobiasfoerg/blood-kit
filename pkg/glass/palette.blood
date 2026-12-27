@@ -1,0 +1,92 @@
+namespace glass
+
+/// Pass the current host snapshot on each draw; no process-global preferences.
+@derive(Copy, Eq)
+pub struct Prefs {
+    pub dark: bool = false
+    pub high_contrast: bool = false
+    pub reduced_motion: bool = false
+    pub differentiate: bool = false
+    pub opaque: bool = false
+    pub accent_rgb: Option<u32> = .None
+    pub focus_rgb: Option<u32> = .None
+    /// Emphasized content (e.g. the current sidebar destination).
+    pub selection_rgb: Option<u32> = .None
+    pub selection_foreground_rgb: Option<u32> = .None
+    /// Text highlight is independently configurable on macOS.
+    pub highlight_rgb: Option<u32> = .None
+    pub highlight_foreground_rgb: Option<u32> = .None
+    /// A native snapshot must not substitute a preview accent for missing colors.
+    pub system_colors: bool = false
+    pub tint_percent: Option<u8> = .None
+    /// Enable for unified toolbars: 210 pt for workspace, SETTINGS_SIDEBAR for settings_page.
+    pub unified: bool = false
+}
+
+pub fn ink(p: Prefs) -> u32 {
+    if p.dark { 0xf6f6f8 } else { 0x19191d }
+}
+
+pub fn secondary(p: Prefs) -> u32 {
+    if p.high_contrast { return ink(p) }
+    if p.dark { 0xc3c3cf } else { 0x57575f }
+}
+
+pub fn accent(p: Prefs) -> u32 {
+    if p.system_colors { return p.accent_rgb ?? p.selection_rgb ?? secondary(p) }
+    p.accent_rgb ?? (if p.dark { 0x0a84ff } else { 0x007aff })
+}
+
+pub fn line(p: Prefs) -> u32 {
+    if p.high_contrast { return ink(p) }
+    if p.dark { 0x49494c } else { 0xdcdce0 }
+}
+
+pub fn surface(p: Prefs) -> u32 {
+    if p.dark { 0x28282a } else { 0xffffff }
+}
+
+pub fn focus(p: Prefs) -> u32 {
+    if p.high_contrast && !p.system_colors { return ink(p) }
+    p.focus_rgb ?? accent(p)
+}
+
+pub fn selection(p: Prefs) -> u32 {
+    p.selection_rgb ?? accent(p)
+}
+
+priv fn luminance(rgb: u32) -> f32 {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+/// Keep AppKit's foreground when readable. For a low-contrast or missing pair,
+/// choose the higher-contrast endpoint using linear sRGB luminance.
+priv fn readable(bg: u32, preferred: Option<u32>, strong: bool) -> u32 {
+    let y = luminance(bg)
+    if preferred is .Some(rgb) {
+        let other = luminance(rgb)
+        let ratio = (std.num.max<f32>(y, other) + 0.05) / (std.num.min<f32>(y, other) + 0.05)
+        if ratio >= (if strong { 7.0 } else { 4.5 }) { return rgb }
+    }
+    if y > 0.1791288 { 0x000000 } else { 0xffffff }
+}
+
+pub fn selection_foreground(p: Prefs) -> u32 {
+    readable(selection(p), p.selection_foreground_rgb, p.high_contrast)
+}
+
+pub fn highlight(p: Prefs) -> u32 {
+    p.highlight_rgb ?? selection(p)
+}
+
+pub fn highlight_foreground(p: Prefs) -> u32 {
+    readable(highlight(p), p.highlight_foreground_rgb, p.high_contrast)
+}
+
+pub fn solid(p: Prefs) -> bool { p.opaque || p.high_contrast }
+
+pub fn wash(p: Prefs) -> ui.Color {
+    let alpha: f32 = if solid(p) { 1.0 } else { std.num.min<u8>(p.tint_percent ?? 0, 100).to_f32() * 0.009 }
+    ui.Color.from_rgb(if p.dark { 0x1d1d1f } else { 0xf6f6f7 }, alpha)
+}

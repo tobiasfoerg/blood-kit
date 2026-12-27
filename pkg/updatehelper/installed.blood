@@ -1,0 +1,61 @@
+namespace updatehelper
+
+// Keep the helper's original implementations isolated from the desktop.
+priv shareable extern service Client {
+    priv fn lock(path: [u8]) -> i32 = "kit_update_lock"
+    priv fn close(fd: i32) = "kit_update_close"
+    priv fn identity(path: [u8], id: [u8], team: [u8], build: u64) -> i32 = "kit_update_identity"
+    priv fn current(path: [u8]) -> i32 = "kit_update_current"
+    priv fn version(path: [u8], version: [u8]) -> i32 = "kit_update_version"
+    priv fn extract(fd: i32, dest: [u8], maximum: u64) -> i32 = "kit_update_extract_fd"
+    priv fn cleanup(root: [u8], hash: [u8]) -> i32 = "kit_update_cleanup"
+    priv fn reset(dir: [u8]) -> i32 = "kit_update_reset"
+    priv fn handoff(path: [u8], team: [u8], lock: i32, ticket: [u8]) -> i32 = "kit_update_handoff"
+    priv fn ack(path: [u8], team: [u8]) -> i32 = "kit_update_ack"
+    priv fn image(path: [u8], mut out: [u8]) -> i32 = "kit_update_image"
+    priv fn resolve(app: [u8], team: [u8], host: [u8], mut pair: [i32]) -> i32 = "kit_update_resolve"
+    priv fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 = "kit_update_read"
+    priv fn reap(fd: i32, pid: i32) = "kit_update_reap"
+}
+
+priv extern service Supervisor {
+    priv fn receive(mut bytes: [u8]) -> u64 = "kit_update_receive"
+    priv fn answer(data: [u8]) -> i32 = "kit_update_answer"
+    priv fn authorize(app: [u8], stage: [u8], root: [u8], team: [u8], cli: [u8], guard: [u8]) -> i32 = "kit_update_authorize"
+    priv fn wait() -> i32 = "kit_update_wait"
+    priv fn exchange(restore: i32) -> i32 = "kit_update_exchange"
+    priv fn launch(timeout_ms: u64) -> i32 = "kit_update_launch"
+    priv fn commit() -> i32 = "kit_update_commit"
+}
+
+priv layer Installed: updater.Native needs { Client } {
+    fn lock(path: str) -> i32 { Client.lock(path) }
+    fn close(fd: i32) { Client.close(fd) }
+    fn identity(path: str, id: str, team: str, build: u64) -> i32 { Client.identity(path, id, team, build) }
+    fn current(path: str) -> i32 { Client.current(path) }
+    fn version(path: str, version: str) -> i32 { Client.version(path, version) }
+    fn extract(fd: i32, dest: str, maximum: u64) -> i32 { Client.extract(fd, dest, maximum) }
+    fn cleanup(root: str, hash: str) -> i32 { Client.cleanup(root, hash) }
+    fn reset(dir: str) -> i32 { Client.reset(dir) }
+    fn handoff(path: str, team: str, lock: i32, ticket: str) -> i32 { Client.handoff(path, team, lock, ticket) }
+    fn ack(path: str, team: str) -> i32 { Client.ack(path, team) }
+    fn image(path: str, mut out: [u8]) -> i32 { Client.image(path, mut out) }
+    fn resolve(app: str, team: str, host: str, mut pair: [i32]) -> i32 { Client.resolve(app, team, host, mut pair) }
+    fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 { Client.read(fd, mut bytes, ms) }
+    fn reap(fd: i32, pid: i32) { Client.reap(fd, pid) }
+}
+
+priv layer Installer: updater.Helper needs { Supervisor } {
+    fn receive(mut bytes: [u8]) -> u64 { Supervisor.receive(mut bytes) }
+    fn answer(data: str) -> i32 { Supervisor.answer(data) }
+    fn authorize(app: str, stage: str, root: str, team: str, cli: str, guard: str) -> i32 {
+        Supervisor.authorize(app, stage, root, team, cli, guard)
+    }
+    fn wait() -> i32 { Supervisor.wait() }
+    fn exchange(restore: i32) -> i32 { Supervisor.exchange(restore) }
+    fn launch(timeout_ms: u64) -> i32 { Supervisor.launch(timeout_ms) }
+    fn commit() -> i32 { Supervisor.commit() }
+}
+
+/// Provide only at the helper executable's entry point.
+pub bundle InstalledMac = { Client, Supervisor, Installed, Installer }

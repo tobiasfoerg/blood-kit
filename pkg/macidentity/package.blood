@@ -1,0 +1,44 @@
+Package {
+    name: "macidentity"
+    src: "."
+    ffi: Ffi {
+        symbols: [
+            "kSecCodeInfoIdentifier", "kSecCodeInfoTeamIdentifier",
+            "kSecCodeInfoTimestamp", "kSecCodeInfoFlags",
+            "memcpy",
+            "sysctlbyname",
+            "realpath",
+            "open",
+            "close",
+            "read",
+            "fstat",
+            "lstat",
+            "__getdirentries64",
+            "CFRelease",
+            "CFGetTypeID",
+            "CFStringGetTypeID",
+            "CFArrayGetTypeID",
+            "CFDictionaryGetTypeID",
+            "CFDateGetTypeID",
+            "CFNumberGetTypeID",
+            "CFStringCreateWithBytes",
+            "CFStringGetLength",
+            "CFStringCompare",
+            "CFStringGetBytes",
+            "CFURLCreateFromFileSystemRepresentation",
+            "CFDataCreate",
+            "CFPropertyListCreateWithData",
+            "CFDictionaryGetValue",
+            "CFArrayGetCount",
+            "CFArrayGetValueAtIndex",
+            "CFNumberGetValue",
+            "SecRequirementCreateWithString",
+            "SecStaticCodeCreateWithPath",
+            "SecStaticCodeCheckValidity",
+            "SecCodeCopySigningInformation",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "Security"]
+        }
+    }
+}

@@ -1,0 +1,278 @@
+namespace glass.starter
+
+priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "search preedit protects committed text, commits and clears" (seed: u64) {
+    let s = State {}
+    let scene = ui.Scene.open<Msg>(160, 760.0, 480.0)
+    let window = ui.Window.headless(.Light)
+    let search = ui.key("root").child("sidebar").child("nav").child("search-row")
+    let field = search.child("nav-search")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "App", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value == "App"
+    assert scene.slab.shown.find(search.child("clear")).is_some()
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    // View.text_field keeps preedit in the scene until the host commits.
+    assert s.query.value == "App"
+    assert scene.eph.preedit.is_some() && scene.eph.preedit_text().len() == 3
+    if seed % 2 == 0 {
+        scene.input_with(mut s, .Key { key: .Escape }, draw, update)
+        assert s.query.value == "App"
+        scene.input_with(mut s, .Preedit { text: "", cursor_start: 0, cursor_end: 0 }, draw, update)
+    } else {
+        scene.input_with(mut s, .Commit { text: "日", composed: true }, draw, update)
+        assert s.query.value == "App日"
+    }
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.eph.preedit.is_none()
+    if seed % 3 == 0 {
+        scene.input_with(mut s, .Focus { id: search.child("clear") }, draw, update)
+        scene.input_with(mut s, .Key { key: .Space }, draw, update)
+    } else {
+        scene.input_with(mut s, .Activate { id: search.child("clear") }, draw, update)
+    }
+    assert s.query.value.is_empty() && !s.appearance
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.eph.focus == field
+}
+
+test "Clear press only suppresses its immediate IME echo" (seed: u64) {
+    let s = State {}
+    let scene = ui.Scene.open<Msg>(160, 760.0, 480.0)
+    let window = ui.Window.headless(.Light)
+    let search = ui.key("root").child("sidebar").child("nav").child("search-row")
+    let field = search.child("nav-search")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "tide", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "かん", cursor_start: 6, cursor_end: 6 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(rect) = scene.rect_of(search.child("clear")) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value == "tideかん" && scene.focused() == field
+    scene.input_with(mut s, .Up { x, y }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value == "tideかん" && scene.focused() == field
+    assert scene.eph.preedit.is_none()
+    if seed % 2 == 0 {
+        scene.input_with(mut s, .Commit { text: "かん", composed: true }, draw, update)
+        assert s.query.value == "tideかん"
+        scene.input_with(mut s, .Commit { text: "かん", composed: false }, draw, update)
+    } else {
+        scene.input_with(mut s, .Focus { id: search.child("clear") }, draw, update)
+        scene.input_with(mut s, .Focus { id: field }, draw, update)
+        scene.input_with(mut s, .Commit { text: "かん", composed: true }, draw, update)
+    }
+    assert s.query.value == "tideかんかん"
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x, y }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Up { x, y }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value.is_empty() && scene.focused() == field
+}
+
+test "Open Appearance retains the filter and focuses search when its row is hidden" {
+    let s = State {}
+    s.query.set("General")
+    let scene = ui.Scene.open<Msg>(160, 760.0, 480.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("root")
+    let open = root.child("content").child("detail").child("settings").child("open")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: open }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.appearance && s.query.value == "General"
+    assert scene.focused() == root.child("sidebar").child("nav").child("search-row").child("nav-search")
+}
+
+test "native workspace routes sidebar and detail independently" {
+    let s = State {}
+    let scene = ui.Scene.open<Msg>(128, 760.0, 480.0)
+    let window = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let root = ui.key("root")
+    let nav = root.child("sidebar").child("nav").child("list")
+    let detail = root.child("content").child("detail")
+    assert scene.slab.shown.find(detail.child("intro")).is_some()
+    scene.input_with(mut s, .Activate { id: nav.child("nav-row-1").child("action") }, draw, update)
+    assert s.appearance
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.slab.shown.find(detail.child("intro")).is_none()
+    let form = detail.child("form")
+    let display = form.child("display")
+    assert scene.slab.shown.find(display.child("divider-1")).is_some()
+    assert scene.slab.shown.find(display.child("divider-2")).is_some()
+    assert scene.slab.shown.find(display.child("divider-3")).is_none()
+    scene.input_with(mut s, .Activate { id: display.child("theme").child("action") }, draw, update)
+    assert s.prefs.dark
+    scene.input_with(mut s, .Activate { id: nav.child("nav-row-0").child("action") }, draw, update)
+    assert !s.appearance && s.prefs.dark
+}
+
+test "row arrows, history and tint keyboard actions stay scoped" {
+    let s = State {}
+    let scene = ui.Scene.open<Msg>(192, 760.0, 540.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("root")
+    let list = root.child("sidebar").child("nav").child("list")
+    let detail = root.child("content").child("detail")
+    let tint = detail.child("form").child("tint")
+    let slider = tint.child("tint-slider").child("action")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: list.child("nav-row-0").child("action") }, draw, update)
+    scene.input_with(mut s, .Key { key: .Down }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.appearance && scene.eph.focus == list.child("nav-row-1").child("action")
+    scene.input_with(mut s, .Focus { id: slider }, draw, update)
+    scene.input_with(mut s, .Key { key: .Right }, draw, update)
+    assert s.prefs.tint_percent == .Some(1u8)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: tint.child("tint-system") }, draw, update)
+    assert s.intensity == .System && s.prefs.tint_percent.is_none()
+    s.prefs.opaque = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: slider }, draw, update)
+    assert s.intensity == .System
+    let history = root.child("content").child("toolbar").child("history")
+    scene.input_with(mut s, .Activate { id: history.child("back").child("action") }, draw, update)
+    assert !s.appearance
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: history.child("forward").child("action") }, draw, update)
+    assert s.appearance
+}
+
+test "picker opens, marks one choice, cancels and commits" (seed: u64) {
+    let s = State { appearance: true }
+    let scene = ui.Scene.open<Msg>(160, 760.0, 540.0)
+    let window = ui.Window.headless(.Light)
+    let form = ui.key("root").child("content").child("detail").child("form")
+    let picker = form.child("accent").child("select")
+    let trigger = picker.child("trigger").child("action")
+    let menu = picker.child("menu")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    for i in 0..4u64 {
+        let before = s.picker.selected
+        scene.input_with(mut s, .Activate { id: trigger }, draw, update)
+        assert s.picker.open
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        for j in 0..3u64 {
+            let .Some(n) = scene.a11y.node(menu.index(j).child("item")) else { assert false; return }
+            assert ((n.flags & ui.SELECTED) != 0) == (before == j)
+            let .Some(box) = scene.rect_of(menu.index(j).child("item")) else { assert false; return }
+            assert box.w > 40.0 && box.h >= 24.0 && box.x + box.w <= 760.0
+        }
+        let target = (seed % 4 + i) % 4
+        if target == 3 {
+            scene.input_with(mut s, .Key { key: .Escape }, draw, update)
+            assert s.picker.selected == before
+        } else {
+            scene.input_with(mut s, .Activate { id: menu.index(target).child("item") }, draw, update)
+            assert s.picker.selected == target
+        }
+        assert !s.picker.open
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        assert scene.slab.shown.find(menu).is_none()
+        assert scene.focused() == trigger
+    }
+}
+
+test "picker Escape is scoped away from the search input method" {
+    let s = State { appearance: true }
+    let scene = ui.Scene.open<Msg>(192, 760.0, 540.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("root")
+    let trigger = root.child("content").child("detail").child("form").child("accent")
+        .child("select").child("trigger").child("action")
+    let field = root.child("sidebar").child("nav").child("search-row").child("nav-search")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: trigger }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.focused() == trigger && s.picker.open
+    scene.input_with(mut s, .Focus { id: field }, draw, update)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    scene.input_with(mut s, .Key { key: .Escape }, draw, update)
+    assert scene.focused() == field && s.query.value.is_empty()
+    scene.input_with(mut s, .Commit { text: "a", composed: false }, draw, update)
+    assert !s.picker.open && s.query.value == "a"
+}
+
+test "open settings resamples semantic colors without losing focus, query or marked text" {
+    let s = State { prefs: glass.Prefs { unified: true, system_colors: true } }
+    let scene = ui.Scene.open<Msg>(256, 724.0, 628.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("root").child("material")
+    let nav = root.child("sidebar").child("nav")
+    let field = nav.child("search-row").child("nav-search")
+    let row = nav.child("list").child("nav-row-0").child("action")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "Gen", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    for dark in [false, true, false] {
+        let selected: u32 = if dark { 0xe9be64 } else { 0x515151 }
+        let foreground: u32 = if dark { 0x121212 } else { 0xffffff }
+        s.prefs = glass.Prefs {
+            dark, reduced_motion: dark, high_contrast: dark, differentiate: dark
+            accent_rgb: .Some(0x838383), focus_rgb: .Some(0x777777)
+            selection_rgb: .Some(selected), selection_foreground_rgb: .Some(foreground)
+            highlight_rgb: .Some(if dark { 0x434343 } else { 0xffe6ea })
+            ..s.prefs
+        }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let .Some(ix) = scene.slab.shown.find(row) else { assert false; return }
+        let .Some(fx) = scene.slab.shown.find(field) else { assert false; return }
+        assert scene.slab.shown.style[ix].bg == .Some(ui.Color.from_rgb(selected, 1.0))
+        assert scene.slab.shown.style[ix].color == .Some(ui.Color.from_rgb(foreground, 1.0))
+        assert scene.slab.shown.style[fx].pressed_border == .Some(ui.Color.from_rgb(0x777777, 1.0))
+        assert scene.slab.shown.find(root.child("backing")).is_some() == !dark
+        assert scene.focused() == field && s.query.value == "Gen"
+        assert scene.eph.preedit_text().len() == 3 && !s.appearance
+    }
+}
+
+test "settings toolbar and sidebar preserve geometry, focus and selected state" {
+    for dark in [false, true] {
+        let s = State { prefs: glass.Prefs { unified: true, dark, opaque: true, high_contrast: dark } }
+        let scene = ui.Scene.open<Msg>(256, 560.0, 360.0)
+        let window = ui.Window.headless(if dark { .Dark } else { .Light })
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let root = ui.key("root")
+        let nav = root.child("material").child("sidebar").child("nav")
+        let history = root.child("content").child("toolbar").child("history")
+        let back = history.child("back").child("action")
+        let first = nav.child("list").child("nav-row-0").child("action")
+        let second = nav.child("list").child("nav-row-1").child("action")
+        let .Some(search) = scene.rect_of(nav.child("search-row")) else { assert false; return }
+        assert search.x == 10.0 && search.y == 61.0 && search.w == 196.0 && search.h == 28.0
+        let .Some(row) = scene.rect_of(second) else { assert false; return }
+        assert row.h == 32.0
+        assert scene.a11y.speak(first).contains("selected")
+        assert scene.a11y.speak(back).contains("dimmed")
+        let x = row.x + 19.0
+        let y = row.y + 16.0
+        scene.input_with(mut s, .Down { x, y }, draw, update)
+        scene.input_with(mut s, .Up { x, y }, draw, update)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        assert s.appearance && scene.focused() == second
+        assert scene.a11y.speak(second).contains("selected")
+        assert !scene.a11y.speak(back).contains("dimmed")
+        scene.input_with(mut s, .Focus { id: back }, draw, update)
+        scene.input_with(mut s, .Key { key: .Space }, draw, update)
+        assert !s.appearance
+    }
+}

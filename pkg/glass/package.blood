@@ -1,0 +1,115 @@
+/// macOS-only Blood Glass package: controls, system preferences and the
+/// read-only AppKit host integration in one `glass` namespace.
+///
+/// `macos_native.blood` binds AppKit/Foundation selectors directly in Blood
+/// with no C/Objective-C source and no exported service C ABI: `MacHost` is a
+/// Blood service, `GlassMacLive` provides it, and the public `GlassMac` bundle
+/// keeps `needs/provide { glass.GlassMac }` wiring. The bridge only reads the
+/// current appearance, accessibility display options, and six independent
+/// system colors under one captured effective appearance, and posts one-byte
+/// wakeups through a private self-pipe when AppKit notifications fire. Nothing
+/// in this package writes user defaults, changes system settings, opens a
+/// window by itself, or stores preferences globally.
+Package {
+    name: "glass"
+    src: "."
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            // Objective-C runtime and POSIX self-pipe calls.
+            "objc_*",
+            "blood_objc_try",
+            "pthread_main_np",
+            "sel_registerName",
+            "class_addMethod",
+            "pipe",
+            "fcntl",
+            "close",
+            "read",
+            "write",
+            // Objective-C guard and watcher callbacks.
+            "glass_watcher_observe_imp",
+            "glass_watcher_signal_imp",
+            "glass_guard_appearance_imp",
+            "glass_guard_flags_imp",
+            "glass_guard_color_imp",
+            "glass_guard_drawing_imp",
+            "glass_drawing_block_imp",
+            "glass_guard_watch_start_imp",
+            "glass_guard_remove_imp",
+            // AppKit / Foundation classes and selectors.
+            "NSApplication",
+            "sharedApplication",
+            "effectiveAppearance",
+            "appearance",
+            "setAppearance:",
+            "appearanceNamed:",
+            "NSAppearanceNameDarkAqua",
+            "addObserver:forKeyPath:options:context:",
+            "removeObserver:forKeyPath:",
+            "NSWorkspace",
+            "sharedWorkspace",
+            "accessibilityDisplayShouldReduceMotion",
+            "accessibilityDisplayShouldReduceTransparency",
+            "accessibilityDisplayShouldIncreaseContrast",
+            "accessibilityDisplayShouldDifferentiateWithoutColor",
+            "notificationCenter",
+            "NSSystemColorsDidChangeNotification",
+            "NSAppearance",
+            "currentDrawingAppearance",
+            "bestMatchFromAppearancesWithNames:",
+            "isEqualToString:",
+            "name",
+            "performAsCurrentDrawingAppearance:",
+            "_NSConcreteStackBlock",
+            "NSData",
+            "dataWithBytes:length:",
+            "bytes",
+            "NSString",
+            "stringWithUTF8String:",
+            "containsString:",
+            "NSColorSpace",
+            "sRGBColorSpace",
+            "NSColor",
+            "controlAccentColor",
+            "keyboardFocusIndicatorColor",
+            "selectedContentBackgroundColor",
+            "alternateSelectedControlTextColor",
+            "selectedTextBackgroundColor",
+            "selectedTextColor",
+            "textBackgroundColor",
+            "colorUsingColorSpace:",
+            "redComponent",
+            "greenComponent",
+            "blueComponent",
+            "alphaComponent",
+            "NSNotificationCenter",
+            "NSDistributedNotificationCenter",
+            "defaultCenter",
+            "postNotificationName:object:",
+            "addObserver:selector:name:object:",
+            "removeObserver:",
+            "performSelectorOnMainThread:withObject:waitUntilDone:",
+            "NSMutableArray",
+            "array",
+            "addObject:",
+            "replaceObjectAtIndex:withObject:",
+            "objectAtIndex:",
+            "count",
+            "NSNumber",
+            "numberWithInt:",
+            "intValue",
+            "numberWithUnsignedInt:",
+            "unsignedIntValue",
+            "numberWithUnsignedLongLong:",
+            "unsignedLongLongValue",
+            "new",
+        ]
+        macos: Link {
+            frameworks: ["AppKit", "Foundation"]
+        }
+    } }
+}

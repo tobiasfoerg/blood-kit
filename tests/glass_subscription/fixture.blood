@@ -1,0 +1,62 @@
+namespace glass_fixture
+
+/// Process-local test controls for the Glass AppKit bridge. Every function
+/// must run on the main thread except `offmain_run`, which invokes the Blood
+/// callback on a worker queue. Hooks only observe/inject failures into
+/// process-local AppKit/Foundation calls; they never write preferences or post
+/// distributed notifications.
+pub extern service Fixture {
+    fn hooks_install() -> i32 = "glass_fixture_hooks_install"
+    fn hooks_reset() -> i32 = "glass_fixture_hooks_reset"
+    fn sample_mode(mode: i32) -> i32 = "glass_fixture_sample_mode"
+    fn fail_add_on(nth: i32) -> i32 = "glass_fixture_fail_add_on"
+    fn fail_lookup(mode: i32) -> i32 = "glass_fixture_fail_lookup"
+    fn fail_kvo_next(on: i32) -> i32 = "glass_fixture_fail_kvo_next"
+    fn captured_count() -> i32 = "glass_fixture_captured_count"
+    fn invoke_captured(index: i32) -> i32 = "glass_fixture_invoke_captured"
+    fn offmain_invoke_captured(index: i32) -> i32 = "glass_fixture_offmain_invoke_captured"
+    fn pump_main() -> i32 = "glass_fixture_pump_main"
+    fn fired_workspace() -> i32 = "glass_fixture_fired_workspace"
+    fn fired_system() -> i32 = "glass_fixture_fired_system"
+    fn fired_theme() -> i32 = "glass_fixture_fired_theme"
+    fn open_fd_count() -> i32 = "glass_fixture_open_fd_count"
+    fn close_fd(fd: i32) -> i32 = "glass_fixture_close_fd"
+    fn post_system(count: i32) -> i32 = "glass_fixture_post_system"
+    fn post_workspace(count: i32) -> i32 = "glass_fixture_post_workspace"
+    fn burst(count: i32) -> i32 = "glass_fixture_burst"
+    fn appearance_begin() -> i32 = "glass_fixture_appearance_begin"
+    fn appearance_set(mode: i32) -> i32 = "glass_fixture_appearance_set"
+    fn appearance_restore() -> i32 = "glass_fixture_appearance_restore"
+    fn offmain_run(callback: std.ffi.CFn<fn() -> i32>) -> i32 = "glass_fixture_offmain_run"
+    @c_symbol("glass_fixture_offmain_imp")
+    fn offmain_callback() -> std.ffi.CFn<fn() -> i32>
+    fn visibility_flags() -> i32 = "glass_fixture_visibility_flags"
+}
+
+@c_fn("glass_fixture_offmain_imp")
+priv fn offmain_imp() -> i32 {
+    provide { glass.GlassMac } { check_offmain() }
+}
+
+priv fn check_offmain() -> i32 needs { glass.GlassMac } {
+    let ok = true
+    if glass.mac_flags() != 0u64 { ok = false }
+    let colors: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    if glass.mac_snapshot(mut colors) != 0u64 { ok = false }
+    for i in 0..6u64 {
+        if colors[i] != glass.RGB_UNAVAILABLE { ok = false }
+    }
+    if glass.mac_accent_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.mac_focus_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.mac_selection_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.mac_selection_foreground_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.mac_highlight_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.mac_highlight_foreground_rgb() != glass.RGB_UNAVAILABLE { ok = false }
+    if glass.available() { ok = false }
+    if glass.snapshot() != (glass.Prefs {}) { ok = false }
+    if glass.watch_start() != -1i32 { ok = false }
+    if glass.watch_drain() != -1i32 { ok = false }
+    glass.watch_stop()
+    if glass.watch_drain() != -1i32 { ok = false }
+    if ok { 1i32 } else { 0i32 }
+}

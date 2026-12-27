@@ -1,0 +1,477 @@
+namespace glass
+
+/// Searchable destination metadata. `index` is always the source-list index,
+/// not the position in the filtered result.
+pub struct Item {
+    pub index: u64
+    pub label: str
+    pub enabled: bool
+}
+
+@derive(Copy)
+priv enum Mark {
+    Idle
+    Active
+    Pressed
+    Committed(u64)
+}
+
+priv const NO_SELECTION_REV: u64 = std.u64.MAX
+
+/// One per text field. Blood's declarative field keeps active preedit in the
+/// scene, outside the TextField passed to draw. Observe it without consuming
+/// the IME event. The macOS host's UI_IME_BUF_CAP is 1024 bytes.
+pub struct Composition {
+    priv bytes: std.cell.Cell<[u8; 1024]> = std.cell.Cell.new<[u8; 1024]>([0u8; 1024])
+    priv length: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    priv mark: std.cell.Cell<Mark> = std.cell.Cell.new<Mark>(.Idle)
+    priv anchor: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    priv caret: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0u64)
+    priv selection_rev: std.cell.Cell<u64> = std.cell.Cell.new<u64>(NO_SELECTION_REV)
+    priv selection_valid: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+    priv pointer_guard: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+}
+
+pub fn Composition.new() -> Composition { Composition {} }
+
+pub fn Composition.reset(c: Composition) {
+    c.forget_edit()
+    c.pointer_guard.set(false)
+}
+
+priv fn Composition.forget_edit(c: Composition) {
+    c.length.set(0)
+    c.mark.set(.Idle)
+}
+
+priv fn Composition.observe(c: Composition, text: str) {
+    c.forget_edit()
+    if text.is_empty() { return }
+    c.mark.set(.Active)
+    c.length.set(text.len())
+    if text.len() > 1024 { return }
+    let bytes = [0u8; 1024]
+    for i in 0..text.len() { bytes[i] = text.byte(i) }
+    c.bytes.set(bytes)
+}
+
+priv fn Composition.text(c: Composition) -> str {
+    let n = c.length.get()
+    if n == 0 || n > 1024 { return "" }
+    let bytes = c.bytes.get()
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}
+
+/// Mirror the model field's selection only when it matches what draw declared.
+priv fn Composition.note(c: Composition, field: ui.TextField) {
+    if c.selection_rev.get() != field.rev { c.sync_from_field(field) }
+}
+
+priv fn Composition.sync_from_field(c: Composition, field: ui.TextField) {
+    c.anchor.set(field.selection.anchor)
+    c.caret.set(field.selection.caret)
+    c.selection_rev.set(field.rev)
+    c.selection_valid.set(true)
+    c.pointer_guard.set(false)
+}
+
+priv fn Composition.invalidate(c: Composition) {
+    c.selection_valid.set(false)
+}
+
+/// A same-field press repositions the scene caret and cancels scene preedit
+/// before any model edit arrives; drop active marked text and distrust the
+/// cached range until a real edit or fresh focus reports it.
+priv fn Composition.field_pointer(c: Composition) {
+    c.forget_edit()
+    c.invalidate()
+    c.pointer_guard.set(true)
+}
+
+priv fn Composition.move_selection(c: Composition, value: str, unit: ui.CaretUnit, right: bool, extend: bool) {
+    let bytes = std.bytes.of_str(value)
+    let raw = bytes.view_of()
+    let length = bytes.len()
+    let anchor = ui.edit_snap(raw, 0, length, c.anchor.get())
+    let caret = ui.edit_snap(raw, 0, length, c.caret.get())
+    let next = ui.edit_step(raw, 0, length, caret, right, unit)
+    if extend {
+        let base = if anchor != caret { anchor } else { caret }
+        if next == base {
+            c.anchor.set(next)
+            c.caret.set(next)
+        } else {
+            c.anchor.set(base)
+            c.caret.set(next)
+        }
+    } else {
+        let target = if unit is .Grapheme && anchor != caret {
+            let lo = if anchor < caret { anchor } else { caret }
+            let hi = if anchor > caret { anchor } else { caret }
+            if right { hi } else { lo }
+        } else {
+            next
+        }
+        c.anchor.set(target)
+        c.caret.set(target)
+    }
+}
+
+priv fn Composition.track_key(c: Composition, value: str, rev: u64, key: ui.KeyIn, mods: ui.Mods) {
+    if c.mark.get() is .Committed(_) { c.forget_edit() }
+    if !c.selection_valid.get() || c.selection_rev.get() != rev { return }
+    let modified = mods.cmd || mods.ctrl || mods.opt
+    if key is .Escape {
+        if !modified { c.anchor.set(c.caret.get()) }
+        return
+    }
+    if key is .Up || key is .Down {
+        if !std.os.macos() || modified { return }
+        c.move_selection(value, .Line, key is .Down, mods.shift)
+        return
+    }
+    match ui.edit_key(key, mods) {
+        ui.EditKey.Move { unit, right, extend } => c.move_selection(value, unit, right, extend)
+        .SelectAll => { c.anchor.set(0); c.caret.set(value.len()) }
+        _ => {}
+    }
+}
+
+/// Ignore only an immediate echo of the pointer-down commit at the same
+/// revision. Ordinary typing and new preedit sessions remain independent.
+pub fn Composition.edit(c: Composition, mut field: ui.TextField, change: ui.FieldChange) {
+    let duplicate = c.mark.get() is .Committed(rev) && rev == field.rev
+        && change.operation is .Commit && change.text == c.text()
+    c.forget_edit()
+    if !duplicate { let _ = field.apply_change(change) }
+    c.sync_from_field(field)
+}
+
+/// Dispatch the Clear message through this method. A pointer down moves
+/// focus off the field and drops scene preedit, so commit it once at the
+/// live replacement range instead of clearing. A stale semantic activation
+/// leaves the active IME alone. Without a trusted live range, keep the
+/// committed text intact and let a second Clear remove it.
+pub fn Composition.clear(c: Composition, mut field: ui.TextField) {
+    match c.mark.get() {
+        .Active => {}
+        .Pressed => {
+            let text = c.text()
+            c.forget_edit()
+            if !text.is_empty() {
+                let trusted = c.selection_valid.get() && c.selection_rev.get() == field.rev
+                if trusted {
+                    field.select(c.anchor.get(), c.caret.get())
+                    let _ = field.commit_ime(text, 0)
+                    c.length.set(text.len())
+                    c.mark.set(.Committed(field.rev))
+                }
+            }
+            c.sync_from_field(field)
+        }
+        _ => {
+            c.forget_edit()
+            if field.marked_line.is_empty() { field.set("") }
+            c.sync_from_field(field)
+        }
+    }
+}
+
+/// Re-focusing an already active IME would restore the model caret and
+/// replace the scene's live selection. Skip that command on stale activation.
+pub fn Composition.clear_and_focus<Msg>(c: Composition, mut field: ui.TextField, mut cmds: ui.Cmds<Msg>, id: ui.Id) {
+    if c.mark.get() is .Active { return }
+    c.clear(mut field)
+    cmds.focus(id)
+}
+
+/// Draw an interactive search field, an optional clear action and the filtered
+/// navigation list. Query edits and clear are delivered to the caller, which
+/// owns the `TextField` and routes changes through `composition.edit` and
+/// `composition.clear`. Selection messages always carry source
+/// indices. The selected index is never changed just because filtering hides it.
+pub fn navigation<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    p: Prefs,
+    label: str,
+    items: [Item],
+    selected: u64,
+    query: ui.TextField,
+    composition: Composition,
+    query_msg: |move ui.FieldChange| -> Msg,
+    move clear_msg: Msg,
+    select_msg: |u64| -> Msg,
+) {
+    navigation_view(mut v, key, p, if label.is_empty() { "Search" } else { "Search $label" }, items, false, selected, query, composition, query_msg, move clear_msg, select_msg, [], |mut _v| {}, |mut _v, _i| {})
+}
+
+/// Symbols follow the source order, even while search hides some destinations.
+/// An empty symbol array explicitly requests the plain navigation layout and IDs.
+pub fn settings_navigation<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, p: Prefs, items: [Item], symbols: [str],
+    selected: u64, query: ui.TextField, composition: Composition,
+    query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,
+) {
+    if symbols.is_empty() {
+        navigation(mut v, key, p, "", items, selected, query, composition, query_msg, move clear_msg, select_msg)
+    } else {
+        grouped_navigation(mut v, key, p, items, selected, query, composition, query_msg, move clear_msg, select_msg, [], |mut _v| {}, |mut row, pos| {
+            destination_icon(mut row, if pos < symbols.len() { symbols[pos] } else { "" }, items[pos].enabled)
+        })
+    }
+}
+
+/// Like settings_navigation with a scrolling header and custom decorative
+/// tiles. `breaks` and `icon` use source positions, not filtered indices.
+pub fn grouped_navigation<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, p: Prefs, items: [Item],
+    selected: u64, query: ui.TextField, composition: Composition,
+    query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,
+    breaks: [u64], header: |mut ui.View<Msg>| -> (), icon: |mut ui.View<Msg>, u64| -> (),
+) {
+    navigation_view(mut v, key, p, "Search", items, true, selected, query, composition, query_msg, move clear_msg, select_msg, breaks, header, icon)
+}
+
+priv fn navigation_view<Msg: std.Clone>(
+    mut v: ui.View<Msg>, key: str, p: Prefs, label: str, items: [Item], settings: bool,
+    selected: u64, query: ui.TextField, composition: Composition,
+    query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,
+    breaks: [u64], header: |mut ui.View<Msg>| -> (), icon: |mut ui.View<Msg>, u64| -> (),
+) {
+    let query_text = query.value
+    let composing = !query.marked_line.is_empty()
+    let search_key = "$key-search"
+    let search_style = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        pad: ui.Insets.xy(9.0, 5.0),
+        radius: if settings { 14.0 } else { 7.0 },
+        bg: .Some(if settings { ui.Color.clear() } else { ui.Color.from_rgb(surface(p), 1.0) }),
+        color: .Some(ui.Color.from_rgb(ink(p), 1.0)),
+        border: .Some(if settings { ui.Color.clear() } else { color(line(p)) }),
+        pressed_border: .Some(color(focus(p))),
+        border_w: if p.high_contrast { 2.0 } else { 1.5 },
+        focus_for: v.scope_id().child(key).child("search-row").child(search_key),
+    })
+    // Blood 0.0.19 rejects the two nested closure captures here (call_aliases).
+    let outer = v.open_col(key, ui.Box { w: .Fill, h: .Fill, gap: if breaks.is_empty() { 8.0 } else { 1.0 } })
+    defer v.end(move outer)
+    let capsule = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(color(if p.dark { 0x383838 } else { 0xf3f3f3 }))
+        border: .Some(color(line(p)))
+        border_w: 1.0
+        focus_for: v.scope_id().child("search-row").child(search_key)
+    })
+    let search_row = v.open_row("search-row", ui.Box {
+        w: .Fill, gap: if settings { 0.0 } else { 6.0 }, h: .Fixed { pt: if settings { 28.0 } else { 32.0 } }
+        align: .Center, pad: ui.Insets.xy(if settings { 9.0 } else { 0.0 }, 0.0)
+        style: if settings { capsule } else { ui.StyleId.none() }
+    })
+    if settings {
+        v.system_symbol("find", "magnifyingglass", 13.0, 13.0, 1, .Color { color: color(secondary(p)) })
+        v.decorative()
+    }
+    v.text_field(
+        search_key,
+        label,
+        query,
+        ui.FieldSpec { style: search_style, h: .Fixed { pt: if settings { 28.0 } else { 34.0 } } },
+        |move change| query_msg(move change),
+    )
+    v.on_input(|move event| {
+        let mods = event.mods
+        match event.kind {
+            .Focus => {
+                if composition.pointer_guard.get() {
+                    composition.pointer_guard.set(false)
+                } else if !(composition.mark.get() is .Pressed) {
+                    composition.sync_from_field(query)
+                }
+            }
+            .Blur => {
+                composition.pointer_guard.set(false)
+                if !(composition.mark.get() is .Pressed) {
+                    composition.reset()
+                    composition.invalidate()
+                }
+            }
+            .Down { button: .Left, .. } => {
+                composition.note(query)
+                composition.field_pointer()
+            }
+            .Composing { text, .. } => {
+                composition.note(query)
+                if !text.is_empty() || !(composition.mark.get() is .Committed(_)) {
+                    composition.observe(text)
+                }
+            }
+            .Key { key: pressed, .. } => {
+                if pressed is .Tab {
+                    composition.reset()
+                } else {
+                    composition.note(query)
+                    composition.track_key(query.value, query.rev, pressed, mods)
+                }
+            }
+            _ => {}
+        }
+        .Pass
+    })
+    if !query_text.is_empty() && !composing {
+        // The scene owns IME preedit independently of query.marked_line.
+        // A field Escape binding would erase committed text during composition.
+        let clear_style = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 6.0,
+            bg: .Some(ui.Color.from_rgb(surface(p), 1.0)),
+            color: .Some(ui.Color.from_rgb(secondary(p), 1.0)),
+            border: .Some(ui.Color.from_rgb(line(p), 1.0)),
+            border_w: 1.0,
+            focus_for: v.scope_id().child("clear"),
+        })
+        v.button_styled("clear", "Clear", clear_style, clear_msg.clone())
+        v.on_input(|move event| {
+            if event.kind is .Down { button: .Left, .. } && composition.mark.get() is .Active {
+                composition.mark.set(.Pressed)
+                return .Send(clear_msg.clone())
+            }
+            .Pass
+        })
+    }
+    v.end(move search_row)
+    let list = v.open_scroll("list", ui.Box { w: .Fill, h: .Fill, gap: if settings { 0.0 } else { 2.0 } })
+    defer v.end(move list)
+    let grouped = query_text.trim().is_empty()
+    if grouped { header(mut v) }
+    // Keep source positions for symbols and source indices for messages.
+    // Build the keyboard order once, including only enabled matches.
+    let visible = Vec.new<u64>()
+    let enabled = Vec.new<u64>()
+    for pos in 0..items.len() {
+        let item = items[pos]
+        if matches(item.label, query_text) {
+            visible.push(pos)
+            if item.enabled { enabled.push(item.index) }
+        }
+    }
+    let at = 0u64
+    for pos in visible {
+        let item = items[pos]
+        let row_key = "$key-row-${item.index}"
+        if settings {
+            if grouped {
+                for start in breaks {
+                    if start == pos { v.spacer("gap-$pos", .Fill, .Fixed { pt: 13.0 }) }
+                }
+            }
+            let row = v.open_stack(row_key, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 } })
+            settings_destination(mut v, item, p, item.index == selected, select_msg(item.index))
+            if item.enabled { arrows(mut v, enabled, at, select_msg) }
+            icon(mut v, pos)
+            v.end(move row)
+        } else {
+            destination(mut v, row_key, p, item.label, item.index == selected, item.enabled, select_msg(item.index))
+            if item.enabled { arrows(mut v, enabled, at, select_msg) }
+        }
+        if item.enabled { at += 1 }
+    }
+    if visible.is_empty() {
+        description(mut v, "$key-empty", p, "No results")
+    }
+}
+
+priv fn arrows<Msg>(mut v: ui.View<Msg>, enabled: [u64], at: u64, select_msg: |u64| -> Msg) {
+    if at + 1 < enabled.len() { v.on_key(.Down, ui.Mods {}, select_msg(enabled[at + 1])) }
+    if at > 0 { v.on_key(.Up, ui.Mods {}, select_msg(enabled[at - 1])) }
+}
+
+/// Match a trimmed query without changing the displayed text.
+pub fn matches(label: str, query: str) -> bool {
+    let needle = query.trim()
+    needle.is_empty() || std.text.lower(label).contains(std.text.lower(needle))
+}
+
+/// Return source indices matching the query, preserving input order and gaps.
+pub fn search(items: [Item], query: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for item in items {
+        if matches(item.label, query) {
+            out.push(item.index)
+        }
+    }
+    out
+}
+
+/// Find the next enabled matching source index after `current`.
+/// The search does not wrap; `None` means the edge was reached.
+pub fn next(items: [Item], query: str, current: u64) -> Option<u64> {
+    for item in items {
+        if item.index > current && item.enabled && matches(item.label, query) {
+            return .Some(item.index)
+        }
+    }
+    .None
+}
+
+/// Find the previous enabled matching source index before `current`.
+/// The search does not wrap; `None` means the edge was reached.
+pub fn previous(items: [Item], query: str, current: u64) -> Option<u64> {
+    let found = .None
+    for item in items {
+        if item.index >= current { break }
+        if item.enabled && matches(item.label, query) {
+            found = .Some(item.index)
+        }
+    }
+    found
+}
+
+/// Return the first enabled match, useful when selection is filtered out or
+/// disabled. A zero-result query returns `None`.
+pub fn first_enabled(items: [Item], query: str) -> Option<u64> {
+    for item in items {
+        if item.enabled && matches(item.label, query) {
+            return .Some(item.index)
+        }
+    }
+    .None
+}
+
+/// A compact navigation history. The cursor points at the current entry.
+pub struct History {
+    entries: Vec<u64> = []
+    cursor: u64 = 0
+    has_current: bool = false
+}
+
+pub fn History.can_back(history: History) -> bool { history.has_current && history.cursor > 0 }
+
+pub fn History.can_forward(history: History) -> bool { history.has_current && history.cursor + 1 < history.entries.len() }
+
+/// Record a selection, dropping any forward history and avoiding duplicate
+/// adjacent entries.
+pub fn remember(mut history: History, index: u64) {
+    if history.has_current && history.entries[history.cursor] == index { return }
+    if history.has_current {
+        history.entries = history.entries.slice(0, history.cursor + 1)
+    }
+    history.entries.push(index)
+    history.cursor = history.entries.len() - 1
+    history.has_current = true
+}
+
+/// Move backward through history without wrapping.
+pub fn back(mut history: History) -> Option<u64> {
+    if !history.has_current || history.cursor == 0 { return .None }
+    history.cursor -= 1
+    .Some(history.entries[history.cursor])
+}
+
+/// Move forward through history without wrapping.
+pub fn forward(mut history: History) -> Option<u64> {
+    if !history.has_current || history.cursor + 1 >= history.entries.len() { return .None }
+    history.cursor += 1
+    .Some(history.entries[history.cursor])
+}

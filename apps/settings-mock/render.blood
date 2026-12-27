@@ -1,0 +1,41 @@
+namespace settings_mock
+
+/// Capture only the offscreen Metal texture. No visible window or screen access.
+priv fn render(name: str, path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let s = initial()
+    s.mode = .Light
+    let width: f32 = if name == "compact" { 560.0 } else if name == "menu" { 720.0 } else { 740.0 }
+    let height: f32 = if name == "compact" { 360.0 } else if name == "menu" { 625.0 } else { 624.0 }
+    match name {
+        "light" | "compact" => {}
+        "dark" => s.mode = .Dark
+        "menu" => { s.page = MENU; s.icons = 0; s.sidebar_width = 214.0 }
+        "display" => s.page = ACCESS
+        "tinted" => { s.accent = 4; s.tint = .Tint(85); s.icons = 3 }
+        _ => return 2u8
+    }
+    let win = ui.Window.open(width, height, "Settings Mock", spec(s).theme, .Headless { scale: .Retina2x })
+    defer win.close()
+    if !win.is_open() { return 3u8 }
+    let scene = ui.Scene.open<Msg>(1024, width, height)
+    scene.prefer(.Instant)
+    let frame = scene.step_host_with(s, mut win, draw)
+    if name != "menu" {
+        // Match the source window's scroll position below the profile.
+        scene.input_with(mut s, .Wheel { x: 85.0, y: 170.0, dy: if name == "compact" { 98.0 } else { 66.0 } }, draw,
+            |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+        scene.input_with(mut s, .Move { x: 1.0, y: 1.0 }, draw,
+            |mut state, move msg, move cmds| { apply(mut state, move msg, mut cmds); cmds })
+        frame = scene.step_host_with(s, mut win, draw)
+    }
+    let _ = win.present_offscreen(mut scene, frame, true)
+    let size = win.pixel_size()
+    if !win.screenshot(path) { return 4u8 }
+    std.sys.Stdio.write_out("$name ${size.w}x${size.h} nodes=${scene.node_count()}\n") ?? ()
+    for key in ["look", "theme", "icons", "windows", "options", "gallery", "controls"] {
+        if scene.rect_of(body_id(s.page).child(key)) is .Some(r) {
+            std.sys.Stdio.write_out("$key ${r.x} ${r.y} ${r.w} ${r.h}\n") ?? ()
+        }
+    }
+    0u8
+}

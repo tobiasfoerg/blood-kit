@@ -1,0 +1,326 @@
+namespace updater
+
+priv fn sched_fixture(root: str, beta: bool) -> (Trust, str, [u8; 64]) fails { std.Malformed } {
+    fixture(root, beta)?
+}
+
+/// Build another locally consistent offer for the same trust. Tests only;
+/// directory/should_offer checks pins and metadata, not a detached signature
+/// again.
+priv fn sched_variant(u: Update, channel: Channel, origin: str, build: u64) -> Update {
+    Update {
+        data: Metadata {
+            schema: 2, app: u.data.app.clone(),
+            channel: if channel == .Dev { "dev" } else { "stable" },
+            build, version: u.data.version.clone(), origin: origin.clone(),
+            artifact: u.data.artifact.clone(), size: u.data.size,
+            sha256: u.data.sha256.clone(), platform: u.data.platform.clone(),
+            minimum: u.data.minimum.clone(), kind: u.data.kind.clone()
+        },
+        key: u.key, fingerprint: u.fingerprint, digest: u.digest,
+        channel, signature: u.signature
+    }
+}
+
+priv fn sched_write_prefs(t: Trust, raw: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = store(t)
+    std.sys.Fs.make_dir_all(root)?
+    let path = std.path.join(root, "schedule")
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // The test needs an actual loose file even under umask 077.
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.write_all(fd, raw)?
+}
+
+priv fn sched_write_tmp(t: Trust, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = store(t)
+    std.sys.Fs.make_dir_all(root)?
+    let path = std.path.join(root, "schedule.tmp")
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, raw)?
+}
+
+priv fn sched_rejects_invalid(t: Trust, raw: str, mode: u32) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    sched_write_prefs(t, raw, mode)?
+    try {
+        let _ = settings(t)?
+        false
+    } catch { Error.InvalidJournal => true, error => fail error }
+}
+
+test "defaults are stable and opt-out, manual works, timers reset on launch and opt-in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-schedule-default")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (t, raw, sig) = sched_fixture(root, false)?
+        let invalid = Trust { app_id: "org..example", ..t.clone() }
+        let bad: Option<Settings> = try launch(invalid, 100)
+        assert bad.is_none() && !std.sys.Fs.exists(store(invalid))?
+        let schedule_file = std.path.join(store(t), "schedule")
+        let temp_file = std.path.join(store(t), "schedule.tmp")
+
+        let initial = settings(t)?
+        assert !initial.automatic && initial.channel == .Stable
+        assert initial.started == 0 && initial.last_check == 0
+        assert initial.skipped is .None && initial.deferred is .None
+        assert !(std.sys.Fs.exists(schedule_file)?)
+        assert due(t, .Manual, 100)?
+        assert !due(t, .Scheduled, 100)?
+        assert !due(t, .Focus, 100)?
+
+        let decline: Option<bool> = try begin_check(t, .Manual, .Decline, 100)
+        let download: Option<bool> = try begin_check(t, .Manual, .Download, 100)
+        assert decline is .None && download is .None
+        assert !(std.sys.Fs.exists(schedule_file)?)
+        assert begin_check(t, .Manual, .Check, 100)?
+        let after_manual = settings(t)?
+        assert after_manual.last_check == 100 && !after_manual.automatic
+        assert !due(t, .Scheduled, 100)?
+        assert !due(t, .Focus, 100)?
+
+        let enabled = set_automatic(t, true, 2000)?
+        assert enabled.automatic && enabled.started == 2000 && enabled.last_check == 0
+        assert !due(t, .Scheduled, 2009)?
+        assert due(t, .Scheduled, 2010)?
+        assert begin_check(t, .Scheduled, .Check, 2010)?
+        assert !due(t, .Scheduled, 2010 + STABLE_INTERVAL - 1)?
+        assert due(t, .Scheduled, 2010 + STABLE_INTERVAL)?
+
+        let st = std.sys.Fs.stat(schedule_file)?
+        assert st.kind is .File && (st.mode & 511) == 384
+        assert !(std.sys.Fs.exists(temp_file)?)
+
+        let restarted = launch(t, 5000)?
+        assert restarted.automatic && restarted.channel == .Stable
+        assert restarted.started == 5000 && restarted.last_check == 0
+        assert !due(t, .Scheduled, 5009)?
+        assert due(t, .Scheduled, 5010)?
+
+        let off = set_automatic(t, false, 6000)?
+        assert !off.automatic
+        assert !due(t, .Scheduled, 6000 + 100000)?
+        assert !due(t, .Focus, 6000 + 100000)?
+        assert due(t, .Manual, 6000)?
+        assert begin_check(t, .Manual, .Check, 6000)?
+        assert settings(t)?.last_check == 6000
+
+        // A second opt-in is a fresh consent action and waits again.
+        let again = set_automatic(t, true, 7000)?
+        assert again.started == 7000 && again.last_check == 0
+        assert !due(t, .Scheduled, 7009)?
+        assert due(t, .Scheduled, 7010)?
+
+        // The clock jumping backwards never traps or wedges the timer.
+        assert due(t, .Scheduled, 10)?
+        assert begin_check(t, .Scheduled, .Check, 10)?
+        assert settings(t)?.last_check == 10
+        assert !due(t, .Scheduled, 10 + STABLE_INTERVAL - 1)?
+        assert due(t, .Scheduled, 10 + STABLE_INTERVAL)?
+    }
+}
+
+test "dev is opt-in with confirmation, checks faster, and focus is separately bounded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-schedule-dev")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (alpha, _, _) = sched_fixture(root.clone(), false)?
+        let (beta, raw, sig) = sched_fixture(root, true)?
+        let u = check(beta, .Dev, .Check, beta.app_id, 1, 0, raw, sig)?
+
+        let no_dev = try {
+            let _ = choose_channel(alpha, .Dev, true, 100)?
+            false
+        } catch { Error.DevNotEnabled => true, error => fail error }
+        assert no_dev && settings(alpha)?.channel == .Stable
+
+        let unconfirmed = try {
+            let _ = choose_channel(beta, .Dev, false, 100)?
+            false
+        } catch { Error.NoConsent => true, error => fail error }
+        assert unconfirmed && settings(beta)?.channel == .Stable
+        assert !should_offer(beta, u, 100)?
+
+        let chosen = choose_channel(beta, .Dev, true, 100)?
+        assert chosen.channel == .Dev && chosen.started == 100 && chosen.last_check == 0
+        assert chosen.automatic == false
+        assert should_offer(beta, u, 100)?
+        assert !due(beta, .Focus, 100)?
+        assert !due(beta, .Scheduled, 100)?
+
+        let on = set_automatic(beta, true, 200)?
+        assert on.started == 200 && on.last_check == 0
+        assert !due(beta, .Focus, 209)?
+        assert begin_check(beta, .Focus, .Check, 210)?
+        assert !due(beta, .Focus, 269)?
+        assert begin_check(beta, .Focus, .Check, 270)?
+        assert settings(beta)?.last_check == 270
+        assert !due(beta, .Scheduled, 270 + DEV_INTERVAL - 1)?
+        assert due(beta, .Scheduled, 270 + DEV_INTERVAL)?
+        assert !due(beta, .Focus, 270 + FOCUS_GAP - 1)?
+        assert due(beta, .Focus, 270 + FOCUS_GAP)?
+
+        // Manual checks also count as a recent focus check.
+        assert begin_check(beta, .Manual, .Check, 3000)?
+        assert !due(beta, .Focus, 3059)?
+        assert due(beta, .Focus, 3060)?
+
+        // Switching back to Stable requires confirmation and disables focus checks.
+        let unconfirmed_back = try {
+            let _ = choose_channel(beta, .Stable, false, 4000)?
+            false
+        } catch { Error.NoConsent => true, error => fail error }
+        assert unconfirmed_back && settings(beta)?.channel == .Dev
+        let stable = choose_channel(beta, .Stable, true, 4000)?
+        assert stable.channel == .Stable && stable.started == 4000 && stable.last_check == 0
+        assert !due(beta, .Focus, 10000)?
+        assert !due(beta, .Scheduled, 4009)?
+        assert due(beta, .Scheduled, 4010)?
+        assert begin_check(beta, .Scheduled, .Check, 4010)?
+        assert !due(beta, .Scheduled, 4010 + STABLE_INTERVAL - 1)?
+        assert due(beta, .Scheduled, 4010 + STABLE_INTERVAL)?
+
+        // Opting out stops background triggers immediately; manual stays.
+        let off = set_automatic(beta, false, 9000)?
+        assert !off.automatic && !due(beta, .Scheduled, 20000)? && !due(beta, .Focus, 20000)?
+        assert due(beta, .Manual, 20000)?
+    }
+}
+
+test "skip and defer are durable, channel/build-bound, and newer builds supersede" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-schedule-offer")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (alpha, raw, sig) = sched_fixture(root.clone(), false)?
+        let (beta, beta_raw, beta_sig) = sched_fixture(root, true)?
+        let stable2 = check(alpha, .Stable, .Check, alpha.app_id, 1, 0, raw, sig)?
+        let stable3 = sched_variant(stable2, .Stable, "https://alpha.example", 3)
+
+        assert should_offer(alpha, stable2, 100)?
+        let skipped = skip(alpha, stable2)?
+        let sk = skipped.skipped ?? Skip { channel: .Dev, build: 0 }
+        assert sk.channel == .Stable && sk.build == 2 && skipped.deferred is .None
+        assert !should_offer(alpha, stable2, 100)?
+        assert should_offer(alpha, stable3, 100)?
+
+        let deferred = defer_offer(alpha, stable2, 1000, 60)?
+        assert deferred.skipped is .None
+        let d = deferred.deferred ?? Defer { channel: .Stable, build: 0, until: 0 }
+        assert d.channel == .Stable && d.build == 2 && d.until == 1060
+        assert !should_offer(alpha, stable2, 1059)?
+        assert should_offer(alpha, stable2, 1060)?
+        assert should_offer(alpha, stable3, 1001)?
+        let cleared = defer_offer(alpha, stable3, 2000, 0)?
+        assert cleared.deferred is .None
+        let saturated = defer_offer(alpha, stable3, 100, std.u64.MAX)?
+        assert (saturated.deferred ?? Defer { channel: .Stable, build: 0, until: 0 }).until == std.u64.MAX
+        assert !should_offer(alpha, stable3, std.u64.MAX - 1)?
+        assert should_offer(alpha, stable3, std.u64.MAX)?
+        let back_to_skip = skip(alpha, stable3)?
+        assert back_to_skip.deferred is .None
+        assert !should_offer(alpha, stable3, 100)?
+
+        // The signed beta offer is Dev; make a consistent Stable offer for the same app.
+        let dev2 = check(beta, .Dev, .Check, beta.app_id, 1, 0, beta_raw, beta_sig)?
+        let beta_stable2 = sched_variant(dev2, .Stable, "https://stable.example", 2)
+        let beta_stable3 = sched_variant(dev2, .Stable, "https://stable.example", 3)
+        assert should_offer(beta, beta_stable2, 100)?
+        skip(beta, beta_stable2)?
+        assert !should_offer(beta, beta_stable2, 100)?
+        assert should_offer(beta, beta_stable3, 100)?
+        let dev_channel = choose_channel(beta, .Dev, true, 200)?
+        assert dev_channel.channel == .Dev
+        let stale_skip: Option<Settings> = try skip(beta, beta_stable3)
+        let stale_later: Option<Settings> = try defer_offer(beta, beta_stable2, 200, 60)
+        assert stale_skip.is_none() && stale_later.is_none() && settings(beta)? == dev_channel
+        // The Stable/2 skip must not hide Dev/2.
+        assert should_offer(beta, dev2, 200)?
+        defer_offer(beta, dev2, 300, 100)?
+        assert !should_offer(beta, dev2, 399)?
+        // Dev/2's defer must not hide Stable's other builds; Stable/2 keeps its skip.
+        choose_channel(beta, .Stable, true, 400)?
+        assert !should_offer(beta, beta_stable2, 401)?
+        assert should_offer(beta, beta_stable3, 401)?
+
+        let wrong = try {
+            let _ = should_offer(beta, stable2, 500)?
+            false
+        } catch { Error.WrongApp => true, error => fail error }
+        assert wrong
+    }
+}
+
+test "preferences are isolated per app and reject malformed, wrong-app and loose files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-schedule-durable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (alpha, _, _) = sched_fixture(root.clone(), false)?
+        let (beta, _, _) = sched_fixture(root.clone(), true)?
+
+        let alpha_state = set_automatic(alpha, true, 100)?
+        assert alpha_state.automatic && settings(alpha)?.automatic
+        assert !settings(beta)?.automatic && settings(beta)?.channel == .Stable
+        assert std.path.join(store(alpha), "schedule") != std.path.join(store(beta), "schedule")
+        let beta_state = launch(beta, 500)?
+        assert !beta_state.automatic && beta_state.started == 500
+        assert settings(alpha)?.started == 100 && settings(alpha)?.automatic
+
+        let alpha_path = std.path.join(store(alpha), "schedule")
+        let valid = std.sys.Fs.read_text(alpha_path)?
+        let st = std.sys.Fs.stat(alpha_path)?
+        assert (st.mode & 63) == 0 && (st.mode & 511) == 384
+
+        // A stale temp file never blocks the next atomic replacement.
+        sched_write_tmp(alpha, "stale garbage")?
+        let after_tmp = set_automatic(alpha, false, 600)?
+        assert !after_tmp.automatic
+        assert !(std.sys.Fs.exists(std.path.join(store(alpha), "schedule.tmp"))?)
+        assert settings(alpha)?.automatic == false
+
+        assert sched_rejects_invalid(alpha, "not json", 384u32)?
+        assert sched_rejects_invalid(alpha, valid, 420u32)?
+        let schema_two = std.json.encode(Prefs {
+            schema: 2, app: alpha.app_id.clone(), automatic: false,
+            channel: "stable", started: 0, last_check: 0,
+            skipped_channel: "", skipped_build: 0,
+            deferred_channel: "", deferred_build: 0, deferred_until: 0
+        })
+        assert sched_rejects_invalid(alpha, schema_two, 384u32)?
+        let bad_channel = std.json.encode(Prefs {
+            schema: 1, app: alpha.app_id.clone(), automatic: false,
+            channel: "beta", started: 0, last_check: 0,
+            skipped_channel: "", skipped_build: 0,
+            deferred_channel: "", deferred_build: 0, deferred_until: 0
+        })
+        assert sched_rejects_invalid(alpha, bad_channel, 384u32)?
+        let bad_skip = std.json.encode(Prefs {
+            schema: 1, app: alpha.app_id.clone(), automatic: false,
+            channel: "stable", started: 0, last_check: 0,
+            skipped_channel: "stable", skipped_build: 0,
+            deferred_channel: "", deferred_build: 0, deferred_until: 0
+        })
+        assert sched_rejects_invalid(alpha, bad_skip, 384u32)?
+        let bad_defer = std.json.encode(Prefs {
+            schema: 1, app: alpha.app_id.clone(), automatic: false,
+            channel: "stable", started: 0, last_check: 0,
+            skipped_channel: "", skipped_build: 0,
+            deferred_channel: "stable", deferred_build: 2, deferred_until: 0
+        })
+        assert sched_rejects_invalid(alpha, bad_defer, 384u32)?
+
+        // A valid record copied to another app's directory is rejected by identity.
+        sched_write_prefs(beta, valid, 384u32)?
+        let wrong = try {
+            let _ = settings(beta)?
+            false
+        } catch { Error.WrongApp => true, error => fail error }
+        assert wrong
+    }
+}

@@ -1,0 +1,46 @@
+/// Headless read-only smoke. Prints the live macOS snapshot read through the
+/// AppKit bridge and exercises watcher setup/drain/stop without opening a window,
+/// changing settings, or running the desktop event loop.
+namespace glass_starter
+
+priv fn smoke_write(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn smoke_write_rgb(name: str, rgb: Option<u32>) needs { std.sys.Stdio } {
+    match rgb {
+        .Some(value) => smoke_write(" $name=$value")
+        .None => smoke_write(" $name=None")
+    }
+}
+
+priv fn smoke() -> u8 needs { std.sys.Stdio, glass.GlassMac } {
+    if !glass.available() {
+        smoke_write("glass: unavailable (run on the main thread)\n")
+        return 1u8
+    }
+    let p = glass.snapshot()
+    smoke_write("glass: dark=${p.dark} high_contrast=${p.high_contrast} reduced_motion=${p.reduced_motion} opaque=${p.opaque} differentiate=${p.differentiate} system_colors=${p.system_colors}")
+    smoke_write_rgb("accent", p.accent_rgb)
+    smoke_write_rgb("focus", p.focus_rgb)
+    smoke_write_rgb("selection", p.selection_rgb)
+    smoke_write_rgb("selection_foreground", p.selection_foreground_rgb)
+    smoke_write_rgb("highlight", p.highlight_rgb)
+    smoke_write_rgb("highlight_foreground", p.highlight_foreground_rgb)
+    smoke_write("\n")
+
+    let fd = glass.watch_start()
+    if fd < 0i32 {
+        smoke_write("glass: watch_start failed\n")
+        return 2u8
+    }
+    let drained = glass.watch_drain()
+    if drained < 0i32 {
+        glass.watch_stop()
+        smoke_write("glass: watch_drain failed\n")
+        return 3u8
+    }
+    glass.watch_stop()
+    smoke_write("glass: watch_fd=$fd drained=$drained\n")
+    0u8
+}

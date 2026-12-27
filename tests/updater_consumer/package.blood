@@ -1,0 +1,8 @@
+Package {
+    name: "consumer"
+    entry: "consumer.main"
+    deps: [
+        Dep { name: "updater", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    ffi: Ffi { symbols: ["pthread_main_np"] }
+}

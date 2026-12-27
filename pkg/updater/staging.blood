@@ -1,0 +1,58 @@
+/// Disk handoff for a caller-owned, exclusive per-attempt directory.
+namespace updater
+
+/// Pull at most `limit` bytes at `offset`. Return an empty vector only for
+/// EOF. None indicates cancellation or a transport error. The caller must
+/// authenticate the expected size and digest before starting this operation.
+priv fn stage(
+    directory: str,
+    size: u64,
+    maximum: u64,
+    digest: [u8; 32],
+    pull: |u64, u64| -> Option<Vec<u8>>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if size == 0 || size > maximum { fail Error.InvalidArtifactSize }
+    let path = std.path.join(directory, "payload.part")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < size {
+        let limit = std.num.min<u64>(65536, size - offset)
+        let .Some(chunk) = pull(offset, limit) else { fail Error.Interrupted }
+        if chunk.is_empty() || chunk.len() > limit { fail Error.InvalidArtifactSize }
+        hash.update(chunk.view_of())
+        std.sys.Fs.write_all(fd, chunk.view_of())?
+        offset += chunk.len()
+    }
+    let .Some(extra) = pull(size, 1) else { fail Error.Interrupted }
+    if !extra.is_empty() { fail Error.InvalidArtifactSize }
+    if hash.finish() != digest { fail Error.InvalidArtifactHash }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+}
+
+/// Reopen after interruption or before use. A filename never proves readiness.
+priv fn verify_file(directory: str, size: u64, maximum: u64, digest: [u8; 32]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if size == 0 || size > maximum { fail Error.InvalidArtifactSize }
+    let fd = std.sys.Fs.open(std.path.join(directory, "payload.part"), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    verify_fd(fd, size, digest)?
+}
+
+priv fn verify_fd(fd: std.os.Fd, size: u64, digest: [u8; 32]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len != size { fail Error.InvalidArtifactSize }
+    let hash = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < size {
+        let data = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, offset, std.num.min<u64>(65536, size - offset), mut data)?
+        if n == 0 { fail Error.InvalidArtifactSize }
+        hash.update(data.view_of())
+        offset += n
+    }
+    if std.sys.Fs.stat_fd(fd)?.len != size { fail Error.InvalidArtifactSize }
+    if hash.finish() != digest { fail Error.InvalidArtifactHash }
+}

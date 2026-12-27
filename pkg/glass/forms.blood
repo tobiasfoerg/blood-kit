@@ -1,0 +1,67 @@
+namespace glass
+
+/// Render a decorative system symbol through Blood's native image host.
+pub fn symbol<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, name: str, size: f32) {
+    if !std.f32.is_finite(size) || size <= 0.0 || name.is_empty() { return }
+    v.system_symbol(key, name, size, size, 1, .Color { color: ui.Color.from_rgb(ink(p), 1.0) })
+    v.decorative()
+}
+
+pub fn separator<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(line(p), if p.high_contrast { 1.0 } else { 0.48 })) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+/// Render a highlighted text fragment, e.g. a search match in a non-editable label.
+/// Editable field selection and IME clause marks belong to the Blood renderer.
+pub fn highlighted_text<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, text: str) {
+    let fill = v.style(ui.Style { bg: .Some(color(highlight(p))), radius: 2.0 })
+    v.row(key, ui.Box { style: fill, w: .Hug, pad: ui.Insets.xy(2.0, 1.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(color(highlight_foreground(p)))
+        })
+        v.text("text", text, st)
+    }
+}
+
+pub fn form<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, gap: 10.0 }, body)
+}
+
+/// Row count excludes the optional heading. No leading or trailing separator.
+pub fn section<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, title: str, count: u64, row: |mut ui.View<Msg>, u64| -> ()) {
+    let box_style = v.style(ui.Style {
+        radius: 11.0
+        bg: .Some(ui.Color.from_rgb(if p.dark { 0x303033 } else { 0xf7f7f7 }, 1.0))
+        border: .Some(ui.Color.from_rgb(line(p), 1.0))
+        border_w: if p.high_contrast { 1.0 } else { 0.0 }
+    })
+    if !title.is_empty() {
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            color: .Some(color(ink(p)))
+            pad: ui.Insets { left: 10.0, top: 10.0 }
+        })
+        v.text_box("$key-heading", title, .Fill, .Hug, st)
+        v.describe_heading()
+    }
+    v.col(key, ui.Box { style: box_style, pad: ui.Insets.xy(10.0, 0.0), w: .Fill }) { mut v =>
+        for i in 0..count {
+            if i > 0 { separator(mut v, "divider-$i", p) }
+            row(mut v, i)
+        }
+    }
+}
+
+pub fn setting<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 6.5) }) { mut v =>
+        v.col("copy", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(ink(p), 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+            v.text_box("label", label, .Fill, .Hug, st)
+            if !detail.is_empty() { description(mut v, "detail", p, detail) }
+        }
+        control(mut v)
+    }
+}

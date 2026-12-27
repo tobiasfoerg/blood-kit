@@ -1,0 +1,21 @@
+// Headless regression fixture for the Glass subscription bridge and adapter.
+// Native helper symbols are implemented in fixture_mac.m; tests live in
+// fixture_tests.blood. Nothing here opens a visible window or activates the app.
+Package {
+    name: "glass_subscription"
+    src: "."
+    deps: [
+        Dep { name: "glass", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["glass_fixture_*", "glass_fixture_offmain_imp"]
+        macos: Link {
+            c_sources: ["fixture_mac.m"]
+            include_dirs: ["."]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+    } }
+}

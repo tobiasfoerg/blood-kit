@@ -1,0 +1,61 @@
+namespace glass.picker_tests
+
+priv fn draw(s: glass.Picker, mut v: ui.View<glass.Pick>) {
+    let options = Vec.new<str>()
+    for i in 0..20u64 { options.push("Option $i") }
+    glass.picker(mut v, "choice", glass.Prefs {}, "Options", options, s, true, |a| a)
+}
+
+priv fn update(mut s: glass.Picker, move msg: glass.Pick, move c: ui.Cmds<glass.Pick>) -> ui.Cmds<glass.Pick> {
+    let _ = s.apply(msg, 20, true)
+    c.focus(ui.key("choice").child("select").child("trigger").child("action"))
+    c
+}
+
+test "bounded menu scrolls to the twentieth pointer target" {
+    let s = glass.Picker { open: true }
+    let scene = ui.Scene.open<glass.Pick>(128, 560.0, 360.0)
+    scene.prefer(.Instant)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+    let menu = ui.key("choice").child("select").child("menu")
+    let .Some(box) = scene.rect_of(menu) else { assert false; return }
+    assert box.h < 360.0 && box.w >= 86.0
+    scene.input_with(mut s, .Wheel { x: box.x + 12.0, y: box.y + 12.0, dy: 900.0 }, draw, update)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+    let .Some(last) = scene.rect_of(menu.index(19).child("item")) else { assert false; return }
+    assert last.y >= box.y && last.y + last.h <= box.y + box.h
+    let x = last.x + 9.0
+    let y = last.y + 12.0
+    scene.input_with(mut s, .Down { x, y }, draw, update)
+    scene.input_with(mut s, .Up { x, y }, draw, update)
+    assert s.selected == 19 && !s.open
+}
+
+test "keyboard preview updates the trigger and only Enter commits" {
+    let s = glass.Picker {}
+    let scene = ui.Scene.open<glass.Pick>(128, 560.0, 360.0)
+    let win = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+    let id = ui.key("choice").child("select").child("trigger").child("action")
+    let .Some(trigger) = scene.a11y.node(id) else { assert false; return }
+    let bytes = scene.a11y.curr.name_bytes()
+    let a = trigger.label_at.to_u64()
+    let b = trigger.value_at.to_u64()
+    assert (std.text.from_utf8_slice(bytes[a..a+trigger.label_len.to_u64()]) ?? "") == "Options"
+    assert (std.text.from_utf8_slice(bytes[b..b+trigger.value_len.to_u64()]) ?? "") == "Option 0"
+    scene.input_with(mut s, .Focus { id }, draw, update)
+    for key in [ui.KeyIn.Down, .Up, .Escape, .Enter, .End, .Enter] {
+        scene.input_with(mut s, .Key { key }, draw, update)
+        let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+        if key is .Up || key is .End {
+            assert s.preview == .Some(19) && s.selected == 0
+            let menu = ui.key("choice").child("select").child("menu")
+            let .Some(box) = scene.rect_of(menu) else { assert false; return }
+            let .Some(last) = scene.rect_of(menu.index(19).child("item")) else { assert false; return }
+            assert last.y >= box.y && last.y + last.h <= box.y + box.h
+        }
+        if key is .Escape { assert !s.open && s.selected == 0 && s.preview.is_none() }
+    }
+    assert scene.focused() == id && s.selected == 19 && !s.open
+}

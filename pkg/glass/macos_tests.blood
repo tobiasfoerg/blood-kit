@@ -1,0 +1,296 @@
+namespace glass.tests
+
+test "flags map one-to-one into glass.Prefs and preserve color independence" {
+    let flags = glass.FLAG_AVAILABLE
+        | glass.FLAG_DARK
+        | glass.FLAG_REDUCE_MOTION
+        | glass.FLAG_REDUCE_TRANSPARENCY
+        | glass.FLAG_DIFFERENTIATE
+    let p = glass.map(flags, 0x112233u32, 0x445566u32, 0x778899u32)
+    assert p.dark
+    assert !p.high_contrast
+    assert p.reduced_motion
+    assert p.differentiate
+    assert p.opaque
+    assert p.accent_rgb == .Some(0x112233u32)
+    assert p.focus_rgb == .Some(0x445566u32)
+    assert p.selection_rgb == .Some(0x778899u32)
+    assert p.selection_foreground_rgb is .None
+    assert p.highlight_rgb is .None
+    assert p.highlight_foreground_rgb is .None
+    assert !p.system_colors
+    assert glass.accent(p) == 0x112233u32
+    assert glass.focus(p) == 0x445566u32
+    assert glass.selection(p) == 0x778899u32
+}
+
+test "each flag bit is independent" {
+    let base = glass.FLAG_AVAILABLE
+    let plain = glass.map(base, glass.RGB_UNAVAILABLE, glass.RGB_UNAVAILABLE, glass.RGB_UNAVAILABLE)
+    assert !plain.dark && !plain.high_contrast && !plain.reduced_motion && !plain.opaque && !plain.differentiate
+    assert plain.accent_rgb is .None && plain.focus_rgb is .None && plain.selection_rgb is .None
+    assert glass.accent(plain) == 0x007affu32
+    assert glass.focus(plain) == 0x007affu32
+    assert glass.selection(plain) == 0x007affu32
+
+    let dark = glass.map(base | glass.FLAG_DARK, 0xabcdefu32, glass.RGB_UNAVAILABLE, 0x010203u32)
+    assert dark.dark && !dark.high_contrast && !dark.reduced_motion && !dark.opaque && !dark.differentiate
+    assert glass.accent(dark) == 0xabcdefu32
+    assert glass.focus(dark) == 0xabcdefu32
+    assert glass.selection(dark) == 0x010203u32
+
+    let mostly = glass.map(base | glass.FLAG_DARK | glass.FLAG_INCREASE_CONTRAST, 0xffffffu32, 0x123456u32, 0x654321u32)
+    assert mostly.dark && mostly.high_contrast
+    assert !mostly.reduced_motion && !mostly.opaque && !mostly.differentiate
+    assert glass.solid(mostly)
+    assert glass.focus(mostly) == glass.ink(mostly)
+    assert glass.selection(mostly) == 0x654321u32
+}
+
+test "unavailable snapshots fall back to defaults without forcing overrides" {
+    let p = glass.map(0u64, 0x112233u32, 0x445566u32, 0x778899u32)
+    assert p == glass.Prefs {}
+    assert glass.map(glass.FLAG_DARK, 1u32, 2u32, 3u32) == glass.Prefs {}
+
+    let colors = glass.map(glass.FLAG_AVAILABLE | glass.FLAG_REDUCE_TRANSPARENCY, glass.RGB_UNAVAILABLE, 0x445566u32, 0x778899u32)
+    assert colors.opaque
+    assert colors.accent_rgb is .None
+    assert colors.focus_rgb == .Some(0x445566u32)
+    assert colors.selection_rgb == .Some(0x778899u32)
+    assert glass.focus(colors) == 0x445566u32
+}
+
+test "map_colors keeps six independent colors and marks successful host snapshots" {
+    let flags = glass.FLAG_AVAILABLE
+        | glass.FLAG_DARK
+        | glass.FLAG_REDUCE_MOTION
+        | glass.FLAG_INCREASE_CONTRAST
+        | glass.FLAG_DIFFERENTIATE
+    let p = glass.map_colors(
+        flags,
+        0x112233u32,
+        0x445566u32,
+        0x778899u32,
+        0xaabbccu32,
+        0xddeeffu32,
+        0x010203u32,
+    )
+    assert p.system_colors
+    assert p.dark && p.high_contrast && p.reduced_motion && p.differentiate && !p.opaque
+    assert p.accent_rgb == .Some(0x112233u32)
+    assert p.focus_rgb == .Some(0x445566u32)
+    assert p.selection_rgb == .Some(0x778899u32)
+    assert p.selection_foreground_rgb == .Some(0xaabbccu32)
+    assert p.highlight_rgb == .Some(0xddeeffu32)
+    assert p.highlight_foreground_rgb == .Some(0x010203u32)
+    assert glass.accent(p) == 0x112233u32
+    assert glass.focus(p) == 0x445566u32
+    assert glass.selection(p) == 0x778899u32
+
+    let unavailable = glass.map_colors(
+        0u64,
+        0x112233u32,
+        0x445566u32,
+        0x778899u32,
+        0xaabbccu32,
+        0xddeeffu32,
+        0x010203u32,
+    )
+    assert unavailable == glass.Prefs {}
+    assert !unavailable.system_colors
+
+    let partial = glass.map_colors(
+        glass.FLAG_AVAILABLE | glass.FLAG_REDUCE_TRANSPARENCY,
+        0xff112233u32,
+        glass.RGB_UNAVAILABLE,
+        0x445566u32,
+        glass.RGB_UNAVAILABLE,
+        0x778899u32,
+        glass.RGB_UNAVAILABLE,
+    )
+    assert partial.system_colors && partial.opaque
+    assert partial.accent_rgb == .Some(0x112233u32)
+    assert partial.focus_rgb is .None
+    assert partial.selection_rgb == .Some(0x445566u32)
+    assert partial.selection_foreground_rgb is .None
+    assert partial.highlight_rgb == .Some(0x778899u32)
+    assert partial.highlight_foreground_rgb is .None
+}
+
+test "actual AppKit bridge is available read-only" {
+    provide { glass.GlassMac } {
+        let short = [123u32; 5]
+        assert glass.mac_snapshot(mut short) == 0u64 && short[0] == 123u32
+        assert glass.available()
+        let p = glass.snapshot()
+        assert p.system_colors
+        assert p.accent_rgb.is_some()
+        assert p.focus_rgb.is_some()
+        assert p.selection_rgb.is_some()
+        assert p.selection_foreground_rgb.is_some()
+        assert p.highlight_rgb.is_some()
+        assert p.highlight_foreground_rgb.is_some()
+        assert glass.watch_drain() == -1i32
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        assert glass.watch_start() == fd
+        let _ = glass.watch_drain()
+
+        glass.watch_stop()
+        assert glass.watch_drain() == -1i32
+        glass.watch_stop()
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        let _ = glass.watch_drain()
+        glass.watch_stop()
+        assert glass.watch_drain() == -1i32
+    }
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct TestObj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct TestClass { priv raw: u64 }
+
+priv extern service GlassTestEvents {
+    @objc_class("NSNotificationCenter")
+    fn notification_center_class() -> TestClass
+    @objc("defaultCenter")
+    fn default_center(cls: TestClass) -> TestObj
+    @objc("postNotificationName:object:")
+    fn post(center: TestObj, name: TestObj, object: Option<TestObj>)
+    @objc_class("NSApplication")
+    fn application_class() -> TestClass
+    @objc("sharedApplication")
+    fn shared_application(cls: TestClass) -> TestObj
+    @objc("appearance")
+    fn appearance(app: TestObj) -> Option<TestObj>
+    @objc("setAppearance:")
+    fn set_appearance(app: TestObj, appearance: Option<TestObj>)
+    @objc_class("NSAppearance")
+    fn appearance_class() -> TestClass
+    @objc("appearanceNamed:")
+    fn appearance_named(cls: TestClass, name: TestObj) -> Option<TestObj>
+    @objc("currentDrawingAppearance")
+    fn drawing(cls: TestClass) -> TestObj
+    fn retain(obj: TestObj) -> TestObj = "objc_retain"
+    fn release(obj: TestObj) = "objc_release"
+    @objc_class("NSWorkspace")
+    fn workspace_class() -> TestClass
+    @objc("sharedWorkspace")
+    fn shared_workspace(cls: TestClass) -> TestObj
+    @objc("notificationCenter")
+    fn notification_center(workspace: TestObj) -> TestObj
+    @objc_class("NSString")
+    fn string_class() -> TestClass
+    @objc("stringWithUTF8String:")
+    fn make_string(cls: TestClass, text: std.ffi.CStr) -> Option<TestObj>
+    fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
+    fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
+}
+
+priv fn post_system_colors() needs { GlassTestEvents } {
+    match GlassTestEvents.pool_push() {
+        .Some(token) => {
+            defer GlassTestEvents.pool_pop(token)
+            let .Some(name) = GlassTestEvents.make_string(GlassTestEvents.string_class(), std.ffi.cstr_static("NSSystemColorsDidChangeNotification")) else { return }
+            let center = GlassTestEvents.default_center(GlassTestEvents.notification_center_class())
+            GlassTestEvents.post(center, name, .None)
+        }
+        .None => {}
+    }
+}
+
+priv fn post_workspace_accessibility() needs { GlassTestEvents } {
+    match GlassTestEvents.pool_push() {
+        .Some(token) => {
+            defer GlassTestEvents.pool_pop(token)
+            let .Some(name) = GlassTestEvents.make_string(GlassTestEvents.string_class(), std.ffi.cstr_static("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification")) else { return }
+            let workspace = GlassTestEvents.shared_workspace(GlassTestEvents.workspace_class())
+            let center = GlassTestEvents.notification_center(workspace)
+            GlassTestEvents.post(center, name, .None)
+        }
+        .None => {}
+    }
+}
+
+test "native snapshot, flags, and individual color slots agree" {
+    provide { glass.GlassMac } {
+        let flags = glass.mac_flags()
+        assert (flags & glass.FLAG_AVAILABLE) != 0u64
+        let colors: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let snap_flags = glass.mac_snapshot(mut colors)
+        assert snap_flags == flags
+        assert glass.mac_accent_rgb() == colors[0u64]
+        assert glass.mac_focus_rgb() == colors[1u64]
+        assert glass.mac_selection_rgb() == colors[2u64]
+        assert glass.mac_selection_foreground_rgb() == colors[3u64]
+        assert glass.mac_highlight_rgb() == colors[4u64]
+        assert glass.mac_highlight_foreground_rgb() == colors[5u64]
+        for i: u64 in 0..6u64 {
+            assert colors[i] != glass.RGB_UNAVAILABLE
+        }
+        let p = glass.snapshot()
+        assert p.dark == ((flags & glass.FLAG_DARK) != 0u64)
+        assert p.high_contrast == ((flags & glass.FLAG_INCREASE_CONTRAST) != 0u64)
+        assert p.reduced_motion == ((flags & glass.FLAG_REDUCE_MOTION) != 0u64)
+        assert p.opaque == ((flags & glass.FLAG_REDUCE_TRANSPARENCY) != 0u64)
+        assert p.differentiate == ((flags & glass.FLAG_DIFFERENTIATE) != 0u64)
+    }
+}
+
+test "watcher observes system notifications, drains the pipe, and restarts cleanly" {
+    provide { glass.GlassMac, GlassTestEvents } {
+        assert glass.watch_drain() == -1i32
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        assert glass.watch_start() == fd
+        let _ = glass.watch_drain()
+        post_system_colors()
+        assert glass.watch_drain() > 0i32
+        post_workspace_accessibility()
+        assert glass.watch_drain() > 0i32
+        assert glass.watch_drain() == 0i32
+        glass.watch_stop()
+        assert glass.watch_drain() == -1i32
+        glass.watch_stop()
+        let fd2 = glass.watch_start()
+        assert fd2 >= 0i32
+        post_system_colors()
+        assert glass.watch_drain() > 0i32
+        glass.watch_stop()
+        assert glass.watch_drain() == -1i32
+    }
+}
+
+test "effective appearance KVO wakes the watcher and restores the previous appearance" {
+    provide { glass.GlassMac, GlassTestEvents } {
+        let .Some(token) = GlassTestEvents.pool_push() else { assert false; return }
+        defer GlassTestEvents.pool_pop(token)
+        let fd = glass.watch_start()
+        assert fd >= 0i32
+        defer glass.watch_stop()
+        let _ = glass.watch_drain()
+        let app = GlassTestEvents.shared_application(GlassTestEvents.application_class())
+        let cls = GlassTestEvents.appearance_class()
+        let .Some(name) = GlassTestEvents.make_string(GlassTestEvents.string_class(), std.ffi.cstr_static("NSAppearanceNameDarkAqua")) else { assert false; return }
+        let .Some(dark) = GlassTestEvents.appearance_named(cls, name) else { assert false; return }
+        let previous: Option<TestObj> = match GlassTestEvents.appearance(app) {
+            .Some(value) => .Some(GlassTestEvents.retain(value))
+            .None => .None
+        }
+        GlassTestEvents.set_appearance(app, .Some(dark))
+        let woke = glass.watch_drain()
+        let before = GlassTestEvents.drawing(cls)
+        let sample = glass.snapshot()
+        let after = GlassTestEvents.drawing(cls)
+        GlassTestEvents.set_appearance(app, previous)
+        if previous is .Some(value) { GlassTestEvents.release(value) }
+        assert woke > 0i32
+        assert sample.dark && sample.system_colors
+        assert before.raw == after.raw
+    }
+}

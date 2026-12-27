@@ -1,0 +1,301 @@
+namespace updater
+
+test "interrupted health keeps the backup until a locked terminal receipt matches the running image" {
+    provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-health")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
+        let (trust, _, _) = fixture(base, false)?
+        let a = App { trust, bundle: std.path.join(base, "Example.app"), team: "ABCDEFGHIJ", installed: 20 }
+        let fd = acquire(a.trust)?
+        defer Native.close(fd)
+        let root = store(a.trust)
+        let tx = Record { previous: 10, candidate: 20, phase: .Prepared, site: site(a),
+            before: std.crypto.sha256("old"), after: std.crypto.sha256("new"), offer: std.crypto.sha256("offer") }
+        let backup = std.path.join(std.path.join(root, std.enc.hex_32(tx.offer)), "unpacked/Candidate.app")
+        let sentinel = std.path.join(backup, "sentinel")
+        let stale = std.path.join(root, std.enc.hex_32(std.crypto.sha256("stale")))
+        let other = std.path.join(root, "unrelated")
+        std.sys.Fs.make_dir_all(backup)?
+        std.sys.Fs.write(sentinel, b"old")?
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.Fs.make_dir_all(other)?
+        assert reconcile_locked(a, tx.after, true, |_| { assert false; .Busy })? == .NeedsRecovery
+        for phase in [Phase.Prepared, Phase.Replaced, Phase.Restoring] {
+            save(root, Record { phase, ..tx })?
+            for lost in [false, true] {
+                assert reconcile_locked(a, tx.after, lost, |_| { assert false; .Busy })? == .NeedsRecovery
+            }
+            let blocked: Option<()> = try clear_downloads(root)
+            assert blocked.is_none() && std.sys.Fs.exists(sentinel)?
+            assert load(root)?.get()?.phase == phase
+        }
+        save(root, Record { phase: .RolledBack, ..tx })?
+        assert reconcile_locked(a, tx.after, true, |_| { assert false; .Busy })? == .NeedsRecovery
+        assert std.sys.Fs.exists(sentinel)?
+        clear_downloads(root)?
+        assert !std.sys.Fs.exists(stale)? && !std.sys.Fs.exists(sentinel)? && std.sys.Fs.exists(other)?
+        let next = Record { candidate: 21, ..tx }
+        save(root, next)?
+        save(root, Record { phase: .Replaced, ..next })?
+        save(root, Record { phase: .Healthy, ..next })?
+        std.sys.Fs.make_dir_all(backup)?
+        let child = App { installed: 21, ..a }
+        assert reconcile_locked(child, tx.before, true, |_| { assert false; .Busy })? == .NeedsRecovery
+        assert std.sys.Fs.exists(backup)?
+        assert reconcile_locked(child, tx.after, true, |e| { assert e == .InspectPause; .UserStopped })? == .Healthy
+        assert !std.sys.Fs.exists(backup)?
+    }
+}
+
+test "interrupted commit and failed rollback require a different higher recovery image" {
+    provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
+        for restoring in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("kit-reinstall")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let path = std.r#test.TempDir.path(td)
+            let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
+            let (trust, _, _) = fixture(base, false)?
+            let a = App { trust, bundle: std.path.join(base, "Unsigned.app"), team: "ABCDEFGHIJ", installed: 30 }
+            let root = store(a.trust)
+            let tx = Record { previous: 10, candidate: 20, phase: .Prepared, site: site(a),
+                before: std.crypto.sha256("old"), after: std.crypto.sha256("rejected"), offer: std.crypto.sha256("offer") }
+            let fd = acquire(a.trust)?
+            save(root, tx)?
+            save(root, Record { phase: .Replaced, ..tx })?
+            if restoring { save(root, Record { phase: .Restoring, ..tx })? }
+            let blocked: Option<Outcome> = try recover(a, true, |_| { assert false; .Busy })
+            assert blocked is .None
+            Native.close(fd)
+            assert recover(a, false, |_| { assert false; .Busy })? == .Declined
+            let unsigned = try {
+                let _ = recover(a, true, |_| { assert false; .Busy })?
+                false
+            } catch { Error.InvalidIdentity => true, error => fail error }
+            assert unsigned
+
+            // Exercise the real disk transition with synthetic image digests.
+            // No synthetic image is accepted by the public identity verifier.
+            let owner = acquire(a.trust)?
+            defer Native.close(owner)
+            let pending = load(root)?.get()?
+            let newer = std.crypto.sha256("reinstalled")
+            assert reconcile(pending, tx.site, 20, tx.after) == .NeedsRecovery
+            assert reconcile(pending, tx.site, 30, newer) == .NeedsRecovery
+            let equal: Option<()> = try advance_recovery(root, pending, tx.site, 20, newer)
+            let lower: Option<()> = try advance_recovery(root, pending, tx.site, 19, newer)
+            let copy: Option<()> = try advance_recovery(root, pending, tx.offer, 30, newer)
+            let reused: Option<()> = try advance_recovery(root, pending, tx.site, 30, tx.after)
+            let previous: Option<()> = try advance_recovery(root, pending, tx.site, 30, tx.before)
+            assert previous.is_none()
+            assert equal.is_none() && lower.is_none() && copy.is_none() && reused.is_none()
+            assert load(root)?.get()? == pending
+            std.sys.Fs.write(std.path.join(root, "transaction.tmp"), b"interrupted")?
+            advance_recovery(root, pending, tx.site, 30, newer)?
+            let recovered = load(root)?.get()?
+            assert recovered.previous == 20 && recovered.candidate == 30
+            assert reconcile(recovered, tx.site, 30, newer) == .Healthy
+            assert reconcile(recovered, tx.site, 20, tx.after) == .NeedsRecovery
+            let replay: Option<()> = try advance_recovery(root, pending, tx.site, 31, newer)
+            assert replay.is_none() && load(root)?.get()? == recovered
+            assert !valid(recovered, Record { previous: 20, candidate: 29, ..tx })
+            save(root, Record { previous: 30, candidate: 31, before: newer, ..tx })?
+            assert load(root)?.get()?.candidate == 31
+        }
+    }
+}
+
+test "interrupted exchange, lost commit, failed health and alternate installations" {
+    let tx = Record { previous: 10, candidate: 20, phase: .Prepared, offer: std.crypto.sha256("offer"),
+        site: std.crypto.sha256("installed"), before: std.crypto.sha256("old"), after: std.crypto.sha256("new") }
+    for phase in [Phase.Prepared, Phase.Replaced] {
+        let interrupted = Record { phase, ..tx }
+        assert reconcile(interrupted, tx.site, 10, tx.before) == .RolledBack
+        assert reconcile(interrupted, tx.site, 20, tx.after) == .NeedsRecovery
+        assert reconcile(interrupted, tx.site, 20, tx.before) == .NeedsRecovery
+        assert reconcile(interrupted, tx.site, 30, tx.after) == .NeedsRecovery
+        assert reconcile(interrupted, std.crypto.sha256("copy"), 10, tx.before) == .NeedsRecovery
+    }
+    let committed = Record { phase: .Healthy, ..tx }
+    let failed = Record { phase: .Restoring, ..tx }
+    assert valid(Record { phase: .Replaced, ..tx }, failed)
+    assert !valid(failed, committed)
+    assert reconcile(failed, tx.site, 20, tx.after) == .NeedsRecovery
+    assert reconcile(failed, tx.site, 10, tx.before) == .RolledBack
+    assert valid(failed, Record { phase: .RolledBack, ..tx })
+    assert reconcile(committed, tx.site, 20, tx.after) == .Healthy
+    assert reconcile(committed, tx.site, 10, tx.before) == .NeedsRecovery
+    assert reconcile(committed, tx.site, 30, std.crypto.sha256("newer")) == .NoTransaction
+    let newer = Record { previous: 20, candidate: 30, phase: .Healthy, ..tx }
+    assert valid(committed, newer) && !valid(tx, newer)
+    assert !valid(newer, Record { previous: 20, candidate: 25, ..tx })
+    assert reconcile(Record { phase: .RolledBack, ..tx }, tx.site, 20, tx.after) == .NeedsRecovery
+}
+
+test "client consent gates precede network, disk, lifecycle and shutdown" {
+    provide { Mac, std.sys.Host } {
+        let (t, raw, sig) = fixture("", false)?
+        let a = App { trust: Trust { root: "/unavailable", ..t }, installed: 1,
+            team: "ABCDEFGHIJ", bundle: "/unavailable/Example.app" }
+        let u = authenticate(a.trust, .Stable, raw, sig)?
+        let denied: Option<Status> = try poll(a, .Manual, .Decline, 10, 1000)
+        assert denied is .None
+        let refused: Option<()> = try fetch(a, u, .Check, 10, 1000, |_, _| { assert false; false })
+        assert refused is .None
+        assert install(a, u, .Download, 10, 1000, |_| { assert false; .Busy })? == .Declined
+    }
+}
+
+test "a later user stop or pause never invokes a service restart" {
+    for state in [ServiceState.UserPaused, ServiceState.UserStopped, ServiceState.Inactive] {
+        assert finish_service(.FinishPause, |event| { assert event == .InspectPause; state })
+        assert finish_service(.CancelPause, |event| { assert event == .InspectPause; state })
+    }
+    assert !finish_service(.FinishPause, |_| .Busy)
+    assert finish_service(.FinishPause, |event| if event == .InspectPause { .PausedForUpdate } else { .UserStopped })
+}
+
+// Detached test signatures from two disposable keys. No private keys or live hosts.
+priv fn fixture(root: str, beta: bool) -> (Trust, str, [u8; 64]) fails { std.Malformed } {
+    let name = if beta { "beta" } else { "alpha" }
+    let key = [0u8; 32]
+    let sig = [0u8; 64]
+    let _ = std.enc.hex_decode(if beta {
+        "3831f9e9d27ca85495f153867dea3cc5be0c0dc012662b76faf281bd20354a55"
+    } else {
+        "9e0787adaf6baaaf18cae67094ef177e3520e34761fdcc5d1ae91a365168d8db"
+    }, mut key)?
+    let _ = std.enc.hex_decode(if beta {
+        "74fe6ab7c2460c0cbe7144ffaa384146cc0fc1d840d3bc034610baad5c04bb16b9317f9be0cb63f531723b914606ef86a7856c13acc364b9650a9cff3cfd190f"
+    } else {
+        "21a3ead30cf17da92b821a1b7d13e2274a580f4c8da14898b64217f498437171bb61775a984a4251f3e52a102f14064b8660de9ee791273131f39ad1f2a0120a"
+    }, mut sig)?
+    let origin = "https://${name}.example"
+    let t = Trust {
+        app_id: "org.example.$name", public_key: key, root: root.clone(), maximum: 3
+        stable_origin: if beta { "https://stable.example" } else { origin.clone() }
+        dev_origin: if beta { .Some(origin.clone()) } else { .None }
+    }
+    let raw = std.json.encode(Metadata {
+        schema: 2, app: t.app_id.clone(), channel: if beta { "dev" } else { "stable" }
+        build: 2, version: "1.0", origin, artifact: if beta { "/updates/dev/app.zip" } else { "/updates/stable/app.zip" }, size: 3
+        sha256: std.enc.hex_32(std.crypto.sha256(if beta { "xyz" } else { "abc" }))
+        platform: "macos-arm64", minimum: "15.0", kind: "application-zip"
+    })
+    (t, raw, sig)
+}
+
+priv fn abc(offset: u64, _limit: u64) -> Option<Vec<u8>> {
+    if offset == 0 { .Some(b"ab") } else if offset == 2 { .Some(b"c") } else { .Some([]) }
+}
+
+test "two app keys, channels and transactions stay separate even under one root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-apps")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (a, raw, sig) = fixture(root, false)?
+        let (b, other, signature) = fixture(root, true)?
+        let first = check(a, .Stable, .Check, a.app_id, 1, 0, raw, sig)?
+        let second = check(b, .Dev, .Check, b.app_id, 1, 0, other, signature)?
+        assert first.version() == "1.0" && first.artifact() == "/updates/stable/app.zip"
+        assert second.channel() == .Dev && second.origin() == "https://beta.example"
+        assert first.app_id() != second.app_id() && first.sha256() != second.sha256()
+        assert (try authenticate(b, .Dev, raw, sig)) is .Err(.InvalidSignature)
+        assert (try authenticate(a, .Stable, other, signature)) is .Err(.InvalidSignature)
+        let misconfigured = Trust { app_id: b.app_id.clone(), public_key: a.public_key, root: root.clone(),
+            stable_origin: a.stable_origin.clone(), maximum: 3 }
+        assert (try authenticate(misconfigured, .Stable, raw, sig)) is .Err(.WrongApp)
+        assert (try authenticate(a, .Dev, raw, sig)) is .Err(.DevNotEnabled)
+        assert (try authenticate(b, .Stable, other, signature)) is .Err(.WrongChannel)
+        assert (try directory(b, first)) is .Err(.WrongApp)
+        assert (try feed_origin(a, .Stable, .Decline)) is .Err(.NoConsent)
+        download(a, first, .Download, abc)?
+        download(b, second, .Download, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })?
+        assert directory(a, first)? != directory(b, second)?
+        let tx = Record { previous: 1, candidate: 2, phase: .Prepared, offer: first.fingerprint,
+            site: std.crypto.sha256("A"), before: std.crypto.sha256("old"), after: std.crypto.sha256("new") }
+        assert !valid(tx, Record { phase: .Replaced, site: std.crypto.sha256("copy"), ..tx })
+        assert !valid(tx, Record { phase: .Replaced, after: tx.before, ..tx })
+        assert valid(Record { phase: .Aborted, ..tx }, tx)
+        assert valid(Record { phase: .Healthy, ..tx }, Record { previous: 3, candidate: 4, ..tx })
+        std.sys.Fs.write(std.path.join(store(a), "transaction.tmp"), b"partial")?
+        save(store(a), tx)?
+        assert load(store(b))? is .None
+        let next = Record { offer: second.fingerprint, site: std.crypto.sha256("B"), ..tx }
+        save(store(b), next)?
+        save(store(b), Record { phase: .Replaced, ..next })?
+        save(store(b), Record { phase: .Healthy, ..next })?
+        save(store(a), Record { phase: .RolledBack, ..tx })?
+        assert load(store(b))?.get()?.phase == .Healthy
+        let replay = try {
+            let _ = check(a, .Stable, .Check, a.app_id, 1, 0, raw, sig)?
+            false
+        } catch { Error.StaleBuild => true, error => fail error }
+        assert replay
+    }
+}
+
+test "offline feed validation enforces the same bounds and host syntax as poll" {
+    let (t, _, sig) = fixture("/state", false)?
+    let invalid = Trust { stable_origin: "https://example.123", ..t.clone() }
+    assert (try feed_origin(invalid, .Stable, .Check)) is .Err(.WrongOrigin)
+    let oversized = std.bytes.Bytes.zeroed(16384 - 64 + 1)
+    assert (try authenticate(t, .Stable, oversized.view_of(), sig)) is .Err(.InvalidMetadata)
+}
+
+test "consent, build order, on-disk bytes and host identity must all pass" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-identity")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
+        let u = check(t, .Stable, .Check, t.app_id, 1, 1, raw, sig)?
+        let denied: Option<Update> = try check(t, .Stable, .Decline, t.app_id, 1, 0, raw, sig)
+        assert denied is .None
+        let changed: Option<Update> = try check(t, .Stable, .Check, t.app_id, 1, 0, "$raw ", sig)
+        assert changed is .None
+        let refused: Option<()> = try download(t, u, .Check, |_, _| { assert false; .None })
+        assert refused is .None
+        let cancelled: Option<()> = try download(t, u, .Download, |_, _| .None)
+        assert cancelled is .None
+        let oversized: Option<()> = try download(t, u, .Download, |_, _| .Some(b"abcd"))
+        assert oversized is .None
+        let mismatch: Option<()> = try download(t, u, .Download, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })
+        assert mismatch is .None
+        download(t, u, .Download, abc)?
+        let stale: Option<Update> = try check(t, .Stable, .Check, t.app_id, 2, 1, raw, sig)
+        let quarantined: Option<Update> = try check(t, .Stable, .Check, t.app_id, 1, 2, raw, sig)
+        assert stale is .None && quarantined is .None
+        assert load(store(t))? is .None
+        std.sys.Fs.write(std.path.join(directory(t, u)?, "payload.part"), b"bad")?
+        let tampered = try {
+            verify_file(directory(t, u)?, u.size(), t.maximum, u.digest)?
+            false
+        } catch { Error.InvalidArtifactHash => true, error => fail error }
+        assert tampered && load(store(t))? is .None
+    }
+}
+
+test "unsigned application cannot hand off, stale or corrupt journals fail closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Mac } {
+        let td = std.r#test.TempDir.with_prefix("kit-recovery")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
+        let a = App { trust: t, bundle: std.r#test.TempDir.join(td, "Synthetic.app")?, team: "ABCDEFGHIJ", installed: 1 }
+        let u = check(a.trust, .Stable, .Check, a.trust.app_id, 1, 0, raw, sig)?
+        download(a.trust, u, .Download, abc)?
+        let refused: Option<Outcome> = try handoff(a, u, -1, |_| { assert false; .Busy })
+        assert refused is .None
+        let root = store(a.trust)
+        let tx = transaction(a, u)?
+        save(root, tx)?
+        let blocked: Option<Record> = try transaction(a, u)
+        assert blocked is .None
+        let premature: Option<()> = try save(root, Record { phase: .Healthy, ..tx })
+        assert premature is .None
+        std.sys.Fs.write(std.path.join(root, "transaction"), b"broken")?
+        let broken: Option<Option<Record>> = try load(root)
+        assert broken is .None
+    }
+}

@@ -4,42 +4,48 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    types: [opened, edited, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 jobs:
-  message:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/tools
-      - name: Validate squash message using base branch rules
-        if: github.event_name == 'pull_request'
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
-          NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -o pipefail
-          [[ "$TITLE" =~ [^[:space:]] && "$TITLE" != *$'\n'* && "$TITLE" != *$'\r'* ]]
-          printf '%s\n\n%s\n' "$TITLE" "$BODY" | pnpm exec commitlint
-          printf '%s (#%s)\n\n%s\n' "$TITLE" "$NUMBER" "$BODY" | pnpm exec commitlint
-      - name: Validate main commit
-        if: github.event_name == 'push'
-        run: git log -1 --format=%B | pnpm exec commitlint
   kit:
-    if: github.event.action != 'edited'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/tools
-      - run: pnpm exec vp run format:check
-      - run: pnpm exec vp run lint
-      - run: pnpm exec vp run test
-      - run: pnpm exec vp run build
+      - name: Unpack verified Blood for macOS arm64
+        env:
+          SHA256: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
+            https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-macos-arm64.tar.gz -o "$archive"
+          printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          binary="$(find "$RUNNER_TEMP/blood" -type f -name blood -print -quit)"
+          test -x "$binary"
+          dirname "$binary" >> "$GITHUB_PATH"
+          echo 'BLOOD_TOOLCHAIN_AUTO=0' >> "$GITHUB_ENV"
+      - name: Verify workspace and package pins
+        run: |
+          for dir in . pkg/* apps/* tests/*/; do
+            (cd "$dir" && blood --version | grep -F 'blood 0.0.24 ')
+          done
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test pkg/ --engine native --release
+      - run: blood test apps/ tests/ --engine native --release
+      - run: blood build update_helper.main -o "$RUNNER_TEMP/BloodUpdater"
+      - run: blood build settings_mock.main -o "$RUNNER_TEMP/SettingsMock"
+      - run: blood run glass_starter.main -- --smoke
+      - run: blood run glass_showcase.main -- --smoke
+      - run: blood run consumer.main -- "$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
+      - name: Verify independent Git imports and helper isolation
+        run: sh tests/git-consumers.sh
+      - run: git diff --exit-code -- package.lock

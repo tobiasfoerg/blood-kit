@@ -1,0 +1,82 @@
+namespace updater
+
+/// Client operations use local handles, per-store locks and a single-use
+/// health socket. The installer's mutable process state stays in Helper.
+pub shareable service Native {
+    fn lock(path: str) -> i32
+    fn close(fd: i32)
+    fn identity(path: str, id: str, team: str, build: u64) -> i32
+    fn current(path: str) -> i32
+    fn version(path: str, version: str) -> i32
+    fn extract(fd: i32, dest: str, maximum: u64) -> i32
+    fn cleanup(root: str, hash: str) -> i32
+    fn reset(dir: str) -> i32
+    fn handoff(path: str, team: str, lock: i32, ticket: str) -> i32
+    fn ack(path: str, team: str) -> i32
+    fn image(path: str, mut out: [u8]) -> i32
+    fn resolve(app: str, team: str, host: str, mut pair: [i32]) -> i32
+    fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32
+    fn reap(fd: i32, pid: i32)
+}
+
+/// A pre-existing private root, a canonical installation path and local pins.
+/// Optional lock paths coordinate independent services across UI process exit.
+pub struct App {
+    pub trust: Trust
+    pub bundle: str
+    pub team: str
+    pub installed: u64
+    pub cli: str = ""
+    pub service_lock: str = ""
+    pub expansion_limit: u64 = 1073741824
+    pub health_ms: u64 = 60000
+}
+
+priv fn acquire(t: Trust) -> i32 needs { Native } fails { Error } {
+    ensure_trust(t)?
+    let fd = Native.lock(store(t))
+    if fd < 0 { fail Error.UnsafeStorage }
+    fd
+}
+
+priv fn identity(a: App, path: str, build: u64) -> bool needs { Native } {
+    Native.identity(path, a.trust.app_id, a.team, build) == 1
+}
+
+priv fn image(path: str) -> [u8; 32] needs { Native } fails { Error } {
+    let bytes = [0u8; 20]
+    if Native.image(path, mut bytes) != 1 { fail Error.InvalidIdentity }
+    std.crypto.sha256(bytes)
+}
+
+priv fn exact(a: App, path: str, build: u64, hash: [u8; 32]) -> bool needs { Native } {
+    identity(a, path, build) && (image(path) ?? return false) == hash
+}
+
+priv fn valid_app(a: App) -> bool needs { Native } {
+    a.installed > 0 && a.health_ms >= 1000 && a.health_ms <= 300000 && a.expansion_limit > 0
+        && identity(a, a.bundle, a.installed) && Native.current(a.bundle) == 1
+}
+
+priv fn candidate(a: App, u: Update) -> str fails { Error } {
+    std.path.join(directory(a.trust, u)?, "unpacked/Candidate.app")
+}
+
+priv fn matches_offer(a: App, path: str, u: Update) -> bool needs { Native } {
+    identity(a, path, u.build()) && Native.version(path, u.data.version) == 1
+}
+
+priv fn unpack(a: App, u: Update) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = directory(a.trust, u)?
+    let fd = std.sys.Fs.open(std.path.join(dir, "payload.part"), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.native_fd(fd) is .None { fail Error.UnsafeStorage }
+    verify_fd(fd, u.size(), u.digest)?
+    let dest = std.path.join(dir, "unpacked")
+    if Native.reset(dir) != 1 { fail Error.UnsafeStorage }
+    if Native.extract(fd.borrow().raw_fd(), dest, a.expansion_limit) != 1 {
+        fail Error.InvalidArchive
+    }
+    verify_fd(fd, u.size(), u.digest)?
+    if !matches_offer(a, candidate(a, u)?, u) { fail Error.InvalidIdentity }
+}

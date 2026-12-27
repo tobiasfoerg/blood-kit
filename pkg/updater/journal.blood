@@ -1,0 +1,145 @@
+/// Crash journal for a private app-specific directory. The host must hold
+/// the exclusive updater lock throughout each transition and the handoff.
+namespace updater
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Prepared
+    Replaced
+    Restoring
+    Healthy
+    RolledBack
+    Aborted
+}
+
+@derive(Copy, Eq)
+priv struct Record {
+    previous: u64
+    candidate: u64
+    phase: Phase
+    offer: [u8; 32]
+    site: [u8; 32]
+    before: [u8; 32]
+    after: [u8; 32]
+}
+
+priv fn encode(record: Record) -> str {
+    let tag = match record.phase {
+        .Prepared => "prepared"
+        .Replaced => "replaced"
+        .Restoring => "restoring"
+        .Healthy => "healthy"
+        .RolledBack => "rollback"
+        .Aborted => "aborted"
+    }
+    "v3:${record.previous}:${record.candidate}:$tag:${std.enc.hex_32(record.offer)}:${std.enc.hex_32(record.site)}:${std.enc.hex_32(record.before)}:${std.enc.hex_32(record.after)}"
+}
+
+priv fn parse_digest(text: str) -> [u8; 32] fails { Error } {
+    if text.len() != 64 { fail Error.InvalidJournal }
+    let bytes = [0u8; 32]
+    let _ = std.enc.hex_decode(text, mut bytes) ?? fail Error.InvalidJournal
+    bytes
+}
+
+/// Missing journals mean no transaction. Invalid or unreadable journals
+/// require investigation and must never reset the build floor.
+priv fn load(directory: str) -> Option<Record> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = std.path.join(directory, "transaction")
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None
+        error => fail error
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > 320 || (st.mode & 63) != 0 { fail Error.InvalidJournal }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 321, mut data)? != st.len { fail Error.InvalidJournal }
+    let raw = data.to_str() ?? fail Error.InvalidJournal
+    let fields = raw.split(":")
+    if fields.len() != 8 { fail Error.InvalidJournal }
+    let previous = std.num.parse_u64(fields[1]) ?? fail Error.InvalidJournal
+    let candidate = std.num.parse_u64(fields[2]) ?? fail Error.InvalidJournal
+    let offer = parse_digest(fields[4])?
+    let phase: Phase = match fields[3] {
+        "prepared" => .Prepared
+        "replaced" => .Replaced
+        "restoring" => .Restoring
+        "healthy" => .Healthy
+        "rollback" => .RolledBack
+        "aborted" => .Aborted
+        _ => fail Error.InvalidJournal
+    }
+    let r = Record { previous, candidate, phase, offer, site: parse_digest(fields[5])?,
+        before: parse_digest(fields[6])?, after: parse_digest(fields[7])? }
+    if previous >= candidate || raw != encode(r) { fail Error.InvalidJournal }
+    .Some(r)
+}
+
+priv fn pending_phase(phase: Phase) -> bool {
+    phase == .Prepared || phase == .Replaced || phase == .Restoring
+}
+
+priv fn valid(old: Record, next: Record) -> bool {
+    if old.site != next.site { return false }
+    // A verified, higher external installation supersedes a terminal
+    // receipt. There is no staged artifact or permissible rollback here.
+    if next.phase == .Healthy && next.previous == old.candidate && next.candidate > old.candidate {
+        return !pending_phase(old.phase) && next.offer == old.offer
+    }
+    if next.phase == .Prepared {
+        if pending_phase(old.phase) { return false }
+        if next.previous > old.candidate { return next.candidate > next.previous }
+        if old.phase == .Aborted {
+            return next.previous == old.previous && next.candidate >= old.candidate
+                && (next.candidate != old.candidate || next.offer == old.offer)
+        }
+        if next.candidate <= old.candidate { return false }
+        return (old.phase == .Healthy && next.previous == old.candidate)
+            || (old.phase == .RolledBack && next.previous == old.previous)
+    }
+    if old.previous != next.previous || old.candidate != next.candidate || old.offer != next.offer
+        || old.before != next.before || old.after != next.after { return false }
+    (next.phase == .Restoring && (old.phase == .Prepared || old.phase == .Replaced))
+        || (old.phase == .Restoring && next.phase == .RolledBack)
+        || (old.phase == .Prepared && (next.phase == .Replaced || next.phase == .RolledBack || next.phase == .Aborted))
+        || (old.phase == .Replaced && (next.phase == .Healthy || next.phase == .RolledBack))
+}
+
+/// Persist Prepared before the swap; confirm Healthy only after the actual
+/// replacement reports readiness. Rollback retains the failed build floor.
+priv fn save(directory: str, next: Record) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if next.previous >= next.candidate { fail Error.InvalidJournal }
+    if load(directory)? is .Some(old) {
+        if !valid(old, next) { fail Error.Conflict }
+    } else if next.phase != .Prepared { fail Error.Conflict }
+    persist(directory, next)?
+}
+
+/// Separate from ordinary transitions: a rejected candidate can never
+/// become healthy through this path. Caller holds the lock and verifies
+/// the running recovery installation before supplying the image digest.
+priv fn advance_recovery(directory: str, expected: Record, location: [u8; 32],
+    build: u64, running: [u8; 32]) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(old) = load(directory)? else { fail Error.Conflict }
+    if old != expected || !pending_phase(old.phase) || old.site != location { fail Error.Conflict }
+    if build <= old.candidate { fail Error.StaleBuild }
+    if running == old.before || running == old.after { fail Error.InvalidIdentity }
+    persist(directory, Record { previous: old.candidate, candidate: build, phase: .Healthy,
+        before: old.after, after: running, ..old })?
+}
+
+priv fn persist(directory: str, next: Record) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let pending = std.path.join(directory, "transaction.tmp")
+    // A previous writer may have died before rename. The committed name
+    // alone is authoritative and the exclusive store lock excludes writers.
+    if std.sys.Fs.exists(pending)? { std.sys.Fs.remove(pending)? }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending), .CreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, encode(next))?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(pending, std.path.join(directory, "transaction"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+}

@@ -1,0 +1,1357 @@
+/// Native Blood AppKit bridge for the public `glass.GlassMac` host. Every
+/// bridge operation is a main-thread snapshot; off-main-thread calls report
+/// unavailable. The bridge only reads AppKit state, registers observers, and
+/// writes wakeup bytes to a private non-blocking self-pipe. It never writes
+/// defaults, changes system settings, synthesizes a fixed appearance, or opens
+/// a window.
+///
+/// No exported service C ABI exists for this bridge: `MacHost` is a Blood
+/// service, `GlassMacLive` is its provider layer, and `GlassMac` is the public
+/// bundle that existing roots provide as `provide { glass.GlassMac }`. The
+/// only C-ABI definitions are private `@c_fn` callbacks the Objective-C
+/// runtime invokes (observer methods, drawing block and guard bodies), with distinct
+/// symbol names and no `@export` wrappers. The package uses no `std.Unsafe`.
+namespace glass
+
+/// Sealed Objective-C runtime handles (private word; never forged from integers).
+@derive(Copy)
+@repr(transparent)
+priv struct GlassObj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct GlassClass { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct GlassSel { priv raw: u64 }
+
+// Darwin arm64 noescape block ABI (clang.llvm.org/docs/Block-ABI-Apple.html).
+// Blood 0.0.24 cannot check the external objc package's Unsafe helpers.
+// AppKit borrows this literal, its descriptor and the caller's context
+// only for the synchronous drawing
+// scope. No object is owned by the block or copied to the heap.
+@repr(C)
+priv struct DrawingBlock {
+    isa: std.ffi.Ptr<u8>
+    flags: u32
+    reserved: u32
+    invoke: std.ffi.CFn<fn(DrawingBlock) -> ()>
+    descriptor: std.ffi.Ptr<u8>
+    context: GlassObj
+}
+
+priv const GLASS_ASSOC_RETAIN: u64 = 1u64
+priv const GLASS_F_GETFD: i32 = 1i32
+priv const GLASS_F_SETFD: i32 = 2i32
+priv const GLASS_FD_CLOEXEC: i32 = 1i32
+priv const GLASS_F_GETFL: i32 = 3i32
+priv const GLASS_F_SETFL: i32 = 4i32
+priv const GLASS_F_SETNOSIGPIPE: i32 = 73i32
+priv const GLASS_O_NONBLOCK: i32 = 4i32
+
+// State-array slots. The retained NSMutableArray is associated with the
+// NSApplication singleton; NSApplication owns its lifetime for the process.
+priv const SLOT_READ_FD: u64 = 0u64
+priv const SLOT_WRITE_FD: u64 = 1u64
+priv const SLOT_WATCHER: u64 = 2u64
+priv const SLOT_THEME_NAME: u64 = 3u64
+priv const SLOT_KEY_EFFECTIVE: u64 = 4u64
+priv const SLOT_KEY_APPEARANCE: u64 = 5u64
+priv const SLOT_WORKSPACE_NOTE: u64 = 6u64
+priv const SLOT_SYSTEM_NOTE: u64 = 7u64
+priv const SLOT_WORKSPACE_CENTER: u64 = 8u64
+priv const SLOT_DEFAULT_CENTER: u64 = 9u64
+priv const SLOT_DISTRIBUTED_CENTER: u64 = 10u64
+priv const SLOT_REGISTERED: u64 = 11u64
+priv const STATE_SLOTS: u64 = 12u64
+
+// Watcher guard-context operations and shared fields. The existing Objective-C
+// guard callback dispatches on WATCH_CTX_OP so watcher acquisition, rollback,
+// stop, drain lookup, and signaling all run inside @try boundaries.
+priv const WATCH_OP_START: i32 = 0i32
+priv const WATCH_OP_CLEANUP: i32 = 1i32
+priv const WATCH_OP_STOP: i32 = 2i32
+priv const WATCH_OP_SIGNAL: i32 = 3i32
+priv const WATCH_OP_DRAIN: i32 = 4i32
+priv const WATCH_CTX_OP: u64 = 0u64
+priv const WATCH_CTX_FD: u64 = 1u64
+priv const WATCH_CTX_READ_FD: u64 = 2u64
+priv const WATCH_CTX_WRITE_FD: u64 = 3u64
+priv const WATCH_CTX_APP: u64 = 4u64
+priv const WATCH_CTX_STATE: u64 = 5u64
+priv const WATCH_CTX_ARG: u64 = 4u64
+priv const REGISTERED_ALL: i32 = 5i32
+
+priv const REMOVE_KVO: i32 = 0i32
+
+/// Objective-C runtime and POSIX system bindings. Selectors, classes, and C
+/// symbols are admitted by `package.blood`'s `ffi.symbols`.
+priv extern service GlassNativeSys {
+    // AppKit / Foundation classes and selectors (read-only reads plus observers).
+    @objc_class("NSApplication")
+    fn application_class() -> GlassClass
+    @objc("sharedApplication")
+    fn shared_application(cls: GlassClass) -> GlassObj
+    @objc("effectiveAppearance")
+    fn effective_appearance(app: GlassObj) -> GlassObj
+    @objc("addObserver:forKeyPath:options:context:")
+    fn add_observer_for_key_path(target: GlassObj, observer: GlassObj, key_path: GlassObj, options: u64, context: Option<GlassObj>)
+    @objc("removeObserver:forKeyPath:")
+    fn remove_observer_for_key_path(target: GlassObj, observer: GlassObj, key_path: GlassObj)
+
+    @objc_class("NSWorkspace")
+    fn workspace_class() -> GlassClass
+    @objc("sharedWorkspace")
+    fn shared_workspace(cls: GlassClass) -> GlassObj
+    @objc("accessibilityDisplayShouldReduceMotion")
+    fn should_reduce_motion(workspace: GlassObj) -> bool
+    @objc("accessibilityDisplayShouldReduceTransparency")
+    fn should_reduce_transparency(workspace: GlassObj) -> bool
+    @objc("accessibilityDisplayShouldIncreaseContrast")
+    fn should_increase_contrast(workspace: GlassObj) -> bool
+    @objc("accessibilityDisplayShouldDifferentiateWithoutColor")
+    fn should_differentiate_without_color(workspace: GlassObj) -> bool
+    @objc("notificationCenter")
+    fn notification_center(workspace: GlassObj) -> GlassObj
+
+    @objc("name")
+    fn appearance_name(appearance: GlassObj) -> Option<GlassObj>
+    @objc("bestMatchFromAppearancesWithNames:")
+    fn best_match(appearance: GlassObj, names: GlassObj) -> Option<GlassObj>
+    @objc("isEqualToString:")
+    fn same_string(a: GlassObj, b: GlassObj) -> bool
+    @objc("performAsCurrentDrawingAppearance:")
+    fn draw_with(appearance: GlassObj, block: DrawingBlock)
+    @c_symbol("_NSConcreteStackBlock")
+    fn stack_block() -> std.ffi.Ptr<u8>
+    @objc_class("NSData")
+    fn data_class() -> GlassClass
+    @objc("dataWithBytes:length:")
+    fn descriptor(cls: GlassClass, @ptr words: [u64], length: u64) -> Option<GlassObj>
+    @objc("bytes")
+    fn bytes(data: GlassObj) -> std.ffi.Ptr<u8>
+
+    @objc_class("NSString")
+    fn string_class() -> GlassClass
+    @objc("stringWithUTF8String:")
+    fn string_with_utf8(cls: GlassClass, text: std.ffi.CStr) -> Option<GlassObj>
+    @objc("containsString:")
+    fn contains_string(text: GlassObj, needle: GlassObj) -> bool
+
+    @objc_class("NSColorSpace")
+    fn color_space_class() -> GlassClass
+    @objc("sRGBColorSpace")
+    fn srgb_color_space(cls: GlassClass) -> Option<GlassObj>
+
+    @objc_class("NSColor")
+    fn color_class() -> GlassClass
+    @objc("controlAccentColor")
+    fn control_accent_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("keyboardFocusIndicatorColor")
+    fn keyboard_focus_indicator_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("selectedContentBackgroundColor")
+    fn selected_content_background_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("alternateSelectedControlTextColor")
+    fn alternate_selected_control_text_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("selectedTextBackgroundColor")
+    fn selected_text_background_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("selectedTextColor")
+    fn selected_text_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("textBackgroundColor")
+    fn text_background_color(cls: GlassClass) -> Option<GlassObj>
+    @objc("colorUsingColorSpace:")
+    fn color_using_color_space(color: GlassObj, space: GlassObj) -> Option<GlassObj>
+    @objc("redComponent")
+    fn red_component(color: GlassObj) -> f64
+    @objc("greenComponent")
+    fn green_component(color: GlassObj) -> f64
+    @objc("blueComponent")
+    fn blue_component(color: GlassObj) -> f64
+    @objc("alphaComponent")
+    fn alpha_component(color: GlassObj) -> f64
+
+    @objc_class("NSNotificationCenter")
+    fn notification_center_class() -> GlassClass
+    @objc_class("NSDistributedNotificationCenter")
+    fn distributed_center_class() -> GlassClass
+    @objc("defaultCenter")
+    fn default_center(cls: GlassClass) -> GlassObj
+    @objc("addObserver:selector:name:object:")
+    fn add_selector_observer(center: GlassObj, observer: GlassObj, selector: GlassSel, name: GlassObj, object: Option<GlassObj>)
+    @objc("removeObserver:")
+    fn remove_observer(center: GlassObj, observer: GlassObj)
+    @objc("performSelectorOnMainThread:withObject:waitUntilDone:")
+    fn perform_on_main_thread(target: GlassObj, selector: GlassSel, object: Option<GlassObj>, wait: bool)
+
+    // Persistent retained watcher and per-operation context arrays/numbers.
+    @objc_class("NSMutableArray")
+    fn array_class() -> GlassClass
+    @objc("array")
+    fn array(cls: GlassClass) -> Option<GlassObj>
+    @objc("addObject:")
+    fn array_add(array: GlassObj, value: GlassObj)
+    @objc("replaceObjectAtIndex:withObject:")
+    fn array_replace(array: GlassObj, index: u64, value: GlassObj)
+    @objc("objectAtIndex:")
+    fn array_get(array: GlassObj, index: u64) -> Option<GlassObj>
+    @objc("count")
+    fn array_count(array: GlassObj) -> u64
+
+    @objc_class("NSNumber")
+    fn number_class() -> GlassClass
+    @objc("numberWithInt:")
+    fn number_i32(cls: GlassClass, value: i32) -> Option<GlassObj>
+    @objc("intValue")
+    fn int_value(number: GlassObj) -> i32
+    @objc("numberWithUnsignedInt:")
+    fn number_u32(cls: GlassClass, value: u32) -> Option<GlassObj>
+    @objc("unsignedIntValue")
+    fn unsigned_int_value(number: GlassObj) -> u32
+    @objc("numberWithUnsignedLongLong:")
+    fn number_u64(cls: GlassClass, value: u64) -> Option<GlassObj>
+    @objc("unsignedLongLongValue")
+    fn unsigned_long_long_value(number: GlassObj) -> u64
+
+    // Dynamic watcher class construction and Objective-C runtime ownership.
+    @objc("new")
+    fn new_object(cls: GlassClass) -> Option<GlassObj>
+    fn sel_register_name(name: std.ffi.CStr) -> GlassSel = "sel_registerName"
+    fn get_class(name: std.ffi.CStr) -> Option<GlassClass> = "objc_getClass"
+    fn allocate_class_pair(superclass: GlassClass, name: std.ffi.CStr, extra: u64) -> Option<GlassClass> = "objc_allocateClassPair"
+    fn register_class_pair(cls: GlassClass) = "objc_registerClassPair"
+    fn dispose_class_pair(cls: GlassClass) = "objc_disposeClassPair"
+    fn add_observe_method(cls: GlassClass, selector: GlassSel, imp: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_signal_method(cls: GlassClass, selector: GlassSel, imp: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn get_associated_object(obj: GlassObj, key: std.ffi.Ptr<u8>) -> Option<GlassObj> = "objc_getAssociatedObject"
+    fn set_associated_object(obj: GlassObj, key: std.ffi.Ptr<u8>, value: Option<GlassObj>, policy: u64) = "objc_setAssociatedObject"
+    fn retain_raw(obj: GlassObj) -> GlassObj = "objc_retain"
+    fn release_raw(obj: GlassObj) = "objc_release"
+    fn pool_push() -> Option<std.ffi.Ptr<u8>> = "objc_autoreleasePoolPush"
+    fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
+
+    // Objective-C exception guard: the compiler emits the Darwin guard thunk
+    // for `blood_objc_try`. The guarded body reads its arguments/results from
+    // an Objective-C context array passed as the opaque id-handle context.
+    fn run_guarded(body: std.ffi.CFn<fn(Option<GlassObj>) -> ()>, context: Option<GlassObj>, out_exc: Option<GlassObj>) -> i32 = "blood_objc_try"
+
+    // Private self-pipe, main-thread check, and raw descriptor syscalls.
+    fn pthread_main_np() -> i32 = "pthread_main_np"
+    fn make_pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn close_fd(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+
+    // Stable addresses of exported AppKit name constants used only as unique
+    // per-application associated-object keys (never dereferenced, so no
+    // raw-pointer read or std.Unsafe is needed).
+    @c_symbol("NSSystemColorsDidChangeNotification")
+    fn state_key_address() -> std.ffi.Ptr<u8>
+
+    // Blood @c_fn callbacks are invoked by Objective-C with only C-ABI inputs.
+    // Each @c_fn is its own effect root and declares a direct
+    // `needs { GlassNativeSys }` binding, with no `provide` block and no
+    // `std.Unsafe`; no caller gains raw pointer access. Each distinct callback
+    // has one @c_fn definition and one address-only @c_symbol binding; no
+    // duplicate C-symbol indirection is emitted.
+    @c_symbol("glass_watcher_observe_imp")
+    fn observe_callback_addr() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>
+    @c_symbol("glass_watcher_signal_imp")
+    fn signal_callback_addr() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>
+
+    // Guarded-body callbacks for the Objective-C @try boundaries.
+    @c_symbol("glass_guard_appearance_imp")
+    fn guard_appearance_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+    @c_symbol("glass_guard_flags_imp")
+    fn guard_flags_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+    @c_symbol("glass_guard_color_imp")
+    fn guard_color_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+    @c_symbol("glass_guard_drawing_imp")
+    fn guard_drawing_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+    @c_symbol("glass_drawing_block_imp")
+    fn drawing_block_addr() -> std.ffi.CFn<fn(DrawingBlock) -> ()>
+    @c_symbol("glass_guard_watch_start_imp")
+    fn guard_watch_start_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+    @c_symbol("glass_guard_remove_imp")
+    fn guard_remove_addr() -> std.ffi.CFn<fn(Option<GlassObj>) -> ()>
+}
+
+priv fn glass_obj(raw: u64) -> GlassObj {
+    GlassObj { raw }
+}
+
+// MARK: - Objective-C state array helpers
+
+priv fn new_context() -> Option<GlassObj> needs { GlassNativeSys } {
+    GlassNativeSys.array(GlassNativeSys.array_class())
+}
+
+priv fn array_at(array: GlassObj, index: u64) -> Option<GlassObj> needs { GlassNativeSys } {
+    if index >= GlassNativeSys.array_count(array) {
+        return .None
+    }
+    GlassNativeSys.array_get(array, index)
+}
+
+priv fn append_i32(array: GlassObj, value: i32) -> bool needs { GlassNativeSys } {
+    match GlassNativeSys.number_i32(GlassNativeSys.number_class(), value) {
+        .Some(number) => {
+            GlassNativeSys.array_add(array, number)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn append_u32(array: GlassObj, value: u32) -> bool needs { GlassNativeSys } {
+    match GlassNativeSys.number_u32(GlassNativeSys.number_class(), value) {
+        .Some(number) => {
+            GlassNativeSys.array_add(array, number)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn append_u64(array: GlassObj, value: u64) -> bool needs { GlassNativeSys } {
+    match GlassNativeSys.number_u64(GlassNativeSys.number_class(), value) {
+        .Some(number) => {
+            GlassNativeSys.array_add(array, number)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn replace_i32(array: GlassObj, index: u64, value: i32) -> bool needs { GlassNativeSys } {
+    match GlassNativeSys.number_i32(GlassNativeSys.number_class(), value) {
+        .Some(number) => {
+            GlassNativeSys.array_replace(array, index, number)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn int_at(array: GlassObj, index: u64) -> Option<i32> needs { GlassNativeSys } {
+    match array_at(array, index) {
+        .Some(number) => .Some(GlassNativeSys.int_value(number))
+        .None => .None
+    }
+}
+
+priv fn u32_at(array: GlassObj, index: u64) -> Option<u32> needs { GlassNativeSys } {
+    match array_at(array, index) {
+        .Some(number) => .Some(GlassNativeSys.unsigned_int_value(number))
+        .None => .None
+    }
+}
+
+priv fn u64_at(array: GlassObj, index: u64) -> Option<u64> needs { GlassNativeSys } {
+    match array_at(array, index) {
+        .Some(number) => .Some(GlassNativeSys.unsigned_long_long_value(number))
+        .None => .None
+    }
+}
+
+priv fn make_string(text: std.ffi.CStr) -> Option<GlassObj> needs { GlassNativeSys } {
+    GlassNativeSys.string_with_utf8(GlassNativeSys.string_class(), text)
+}
+
+// MARK: - Guarded snapshots and color reads
+
+/// Read the current effective appearance inside an Objective-C @try guard.
+@c_fn("glass_guard_appearance_imp")
+priv fn guard_appearance_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    match ctx {
+        .Some(holder) => {
+            let app = GlassNativeSys.shared_application(GlassNativeSys.application_class())
+            let appearance = GlassNativeSys.effective_appearance(app)
+            GlassNativeSys.array_add(holder, appearance)
+        }
+        .None => {}
+    }
+}
+
+@c_fn("glass_guard_flags_imp")
+priv fn guard_flags_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    match ctx {
+        .Some(holder) => match array_at(holder, 0u64) {
+            .Some(appearance) => {
+                let _ = append_u64(holder, read_flags(appearance))
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+@c_fn("glass_guard_drawing_imp")
+priv fn guard_drawing_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    let .Some(holder) = ctx else { return }
+    let .Some(appearance) = array_at(holder, 0u64) else { return }
+    // Descriptor: reserved, size of the 32-byte header plus one context.
+    // NSData keeps the two words alive until this sample's pool drains.
+    let words = [0u64, 40u64]
+    let .Some(data) = GlassNativeSys.descriptor(GlassNativeSys.data_class(), words, 16u64) else { return }
+    GlassNativeSys.draw_with(appearance, DrawingBlock {
+        isa: GlassNativeSys.stack_block()
+        flags: (1u32 << 23u32) | (1u32 << 28u32) // NOESCAPE requires GLOBAL
+        reserved: 0u32
+        invoke: GlassNativeSys.drawing_block_addr()
+        descriptor: GlassNativeSys.bytes(data)
+        context: holder
+    })
+}
+
+/// Catch color exceptions inside the scope so AppKit always regains control
+/// to restore the previous drawing appearance, including an unset override.
+@c_fn("glass_drawing_block_imp")
+priv fn drawing_block_imp(block: DrawingBlock) needs { GlassNativeSys } {
+    let _ = guard_call(GlassNativeSys.guard_color_addr(), block.context)
+}
+
+@c_fn("glass_guard_color_imp")
+priv fn guard_color_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    let .Some(holder) = ctx else { return }
+    let .Some(slot) = int_at(holder, 1u64) else { return }
+    let color = resolve_slot(GlassNativeSys.color_class(), slot.to_u32())
+    let _ = append_u32(holder, color)
+}
+
+priv fn guard_call(body: std.ffi.CFn<fn(Option<GlassObj>) -> ()>, context: GlassObj) -> i32 needs { GlassNativeSys } {
+    GlassNativeSys.run_guarded(body, .Some(context), .None)
+}
+
+priv fn guarded_appearance() -> Option<GlassObj> needs { GlassNativeSys } {
+    let holder = match new_context() {
+        .Some(value) => value
+        .None => return .None
+    }
+    if guard_call(GlassNativeSys.guard_appearance_addr(), holder) != 0i32 {
+        return .None
+    }
+    array_at(holder, 0u64)
+}
+
+priv fn guarded_flags(appearance: GlassObj) -> Option<u64> needs { GlassNativeSys } {
+    let holder = match new_context() {
+        .Some(value) => value
+        .None => return .None
+    }
+    GlassNativeSys.array_add(holder, appearance)
+    if guard_call(GlassNativeSys.guard_flags_addr(), holder) != 0i32 {
+        return .None
+    }
+    u64_at(holder, 1u64)
+}
+
+priv fn guarded_color(appearance: GlassObj, slot: u32) -> u32 needs { GlassNativeSys } {
+    let holder = match new_context() {
+        .Some(value) => value
+        .None => return RGB_UNAVAILABLE
+    }
+    GlassNativeSys.array_add(holder, appearance)
+    if !append_i32(holder, slot.to_i32()) {
+        return RGB_UNAVAILABLE
+    }
+    if guard_call(GlassNativeSys.guard_drawing_addr(), holder) != 0i32 {
+        return RGB_UNAVAILABLE
+    }
+    match u32_at(holder, 2u64) {
+        .Some(value) => value
+        .None => RGB_UNAVAILABLE
+    }
+}
+
+priv fn appearance_is_dark(appearance: GlassObj) -> bool needs { GlassNativeSys } {
+    if new_context() is .Some(names) {
+        let light = make_string(std.ffi.cstr_static("NSAppearanceNameAqua"))
+        let dark = make_string(std.ffi.cstr_static("NSAppearanceNameDarkAqua"))
+        if light is .Some(aqua) && dark is .Some(dark_aqua) {
+            GlassNativeSys.array_add(names, aqua)
+            GlassNativeSys.array_add(names, dark_aqua)
+            if GlassNativeSys.best_match(appearance, names) is .Some(best) {
+                if GlassNativeSys.same_string(best, dark_aqua) { return true }
+            }
+        }
+    }
+    let name = match GlassNativeSys.appearance_name(appearance) {
+        .Some(value) => value
+        .None => return false
+    }
+    let needle = match make_string(std.ffi.cstr_static("Dark")) {
+        .Some(value) => value
+        .None => return false
+    }
+    GlassNativeSys.contains_string(name, needle)
+}
+
+priv fn read_flags(appearance: GlassObj) -> u64 needs { GlassNativeSys } {
+    let flags: u64 = FLAG_AVAILABLE
+    if appearance_is_dark(appearance) {
+        flags |= FLAG_DARK
+    }
+    let workspace = GlassNativeSys.shared_workspace(GlassNativeSys.workspace_class())
+    if GlassNativeSys.should_reduce_motion(workspace) {
+        flags |= FLAG_REDUCE_MOTION
+    }
+    if GlassNativeSys.should_reduce_transparency(workspace) {
+        flags |= FLAG_REDUCE_TRANSPARENCY
+    }
+    if GlassNativeSys.should_increase_contrast(workspace) {
+        flags |= FLAG_INCREASE_CONTRAST
+    }
+    if GlassNativeSys.should_differentiate_without_color(workspace) {
+        flags |= FLAG_DIFFERENTIATE
+    }
+    flags
+}
+
+priv fn named_color(color_cls: GlassClass, slot: u32) -> Option<GlassObj> needs { GlassNativeSys } {
+    match slot {
+        0u32 => GlassNativeSys.control_accent_color(color_cls)
+        1u32 => GlassNativeSys.keyboard_focus_indicator_color(color_cls)
+        2u32 => GlassNativeSys.selected_content_background_color(color_cls)
+        3u32 => GlassNativeSys.alternate_selected_control_text_color(color_cls)
+        4u32 => GlassNativeSys.selected_text_background_color(color_cls)
+        5u32 => GlassNativeSys.selected_text_color(color_cls)
+        _ => .None
+    }
+}
+
+priv fn clamp_byte(value: f64) -> u32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0u32
+    }
+    if value >= 1.0 {
+        return 255u32
+    }
+    let scaled = value * 255.0
+    let rounded = (scaled + 0.5).to_u64()
+    if rounded > 255u64 {
+        255u32
+    } else {
+        rounded.to_u32()
+    }
+}
+
+priv fn rgb_from_color(color: GlassObj, slot: u32) -> u32 needs { GlassNativeSys } {
+    let space = match GlassNativeSys.srgb_color_space(GlassNativeSys.color_space_class()) {
+        .Some(value) => value
+        .None => return RGB_UNAVAILABLE
+    }
+    let rgb = match GlassNativeSys.color_using_color_space(color, space) {
+        .Some(value) => value
+        .None => return RGB_UNAVAILABLE
+    }
+    let red = GlassNativeSys.red_component(rgb)
+    let green = GlassNativeSys.green_component(rgb)
+    let blue = GlassNativeSys.blue_component(rgb)
+    let alpha = GlassNativeSys.alpha_component(rgb)
+
+    // Translucent white Graphite loses its shading when stored as RGB alone.
+    if slot == 4u32 && alpha < 1.0 {
+        let paper_named = match GlassNativeSys.text_background_color(GlassNativeSys.color_class()) {
+            .Some(value) => value
+            .None => return RGB_UNAVAILABLE
+        }
+        let paper = match GlassNativeSys.color_using_color_space(paper_named, space) {
+            .Some(value) => value
+            .None => return RGB_UNAVAILABLE
+        }
+        let r = red * alpha + GlassNativeSys.red_component(paper) * (1.0 - alpha)
+        let g = green * alpha + GlassNativeSys.green_component(paper) * (1.0 - alpha)
+        let b = blue * alpha + GlassNativeSys.blue_component(paper) * (1.0 - alpha)
+        return (clamp_byte(r) << 16u32) | (clamp_byte(g) << 8u32) | clamp_byte(b)
+    }
+    (clamp_byte(red) << 16u32) | (clamp_byte(green) << 8u32) | clamp_byte(blue)
+}
+
+priv fn resolve_slot(color_cls: GlassClass, slot: u32) -> u32 needs { GlassNativeSys } {
+    match named_color(color_cls, slot) {
+        .Some(color) => rgb_from_color(color, slot)
+        .None => RGB_UNAVAILABLE
+    }
+}
+
+priv fn flags_pooled() -> u64 needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return 0u64
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            let appearance = guarded_appearance()
+            let flags = match appearance {
+                .Some(value) => guarded_flags(value) ?? 0u64
+                .None => 0u64
+            }
+            GlassNativeSys.pool_pop(token)
+            flags
+        }
+        .None => 0u64
+    }
+}
+
+priv fn snapshot_pooled(mut out_colors: [u32]) -> u64 needs { GlassNativeSys } {
+    if out_colors.len() < 6u64 {
+        return 0u64
+    }
+    out_colors[0u64] = RGB_UNAVAILABLE
+    out_colors[1u64] = RGB_UNAVAILABLE
+    out_colors[2u64] = RGB_UNAVAILABLE
+    out_colors[3u64] = RGB_UNAVAILABLE
+    out_colors[4u64] = RGB_UNAVAILABLE
+    out_colors[5u64] = RGB_UNAVAILABLE
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return 0u64
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            let appearance = match guarded_appearance() {
+                .Some(value) => value
+                .None => {
+                    GlassNativeSys.pool_pop(token)
+                    return 0u64
+                }
+            }
+            let flags = match guarded_flags(appearance) {
+                .Some(value) => value
+                .None => {
+                    GlassNativeSys.pool_pop(token)
+                    return 0u64
+                }
+            }
+            out_colors[0u64] = guarded_color(appearance, 0u32)
+            out_colors[1u64] = guarded_color(appearance, 1u32)
+            out_colors[2u64] = guarded_color(appearance, 2u32)
+            out_colors[3u64] = guarded_color(appearance, 3u32)
+            out_colors[4u64] = guarded_color(appearance, 4u32)
+            out_colors[5u64] = guarded_color(appearance, 5u32)
+            GlassNativeSys.pool_pop(token)
+            flags
+        }
+        .None => 0u64
+    }
+}
+
+priv fn color_pooled(slot: u32) -> u32 needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 || slot >= 6u32 {
+        return RGB_UNAVAILABLE
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            let result = match guarded_appearance() {
+                .Some(appearance) => guarded_color(appearance, slot)
+                .None => RGB_UNAVAILABLE
+            }
+            GlassNativeSys.pool_pop(token)
+            result
+        }
+        .None => RGB_UNAVAILABLE
+    }
+}
+
+// MARK: - Watcher object, state, pipe, and observers
+
+priv fn state_for(app: GlassObj) -> Option<GlassObj> needs { GlassNativeSys } {
+    GlassNativeSys.get_associated_object(app, GlassNativeSys.state_key_address())
+}
+
+priv fn close_quiet(fd: i32) needs { GlassNativeSys } {
+    if fd >= 0i32 {
+        let _ = try { GlassNativeSys.close_fd(fd)? } catch { std.os.Errno { .. } => -1i32 }
+    }
+}
+
+priv fn configure_fd(fd: i32, no_sigpipe: bool) -> bool needs { GlassNativeSys } {
+    let status = try { GlassNativeSys.fcntl(fd, GLASS_F_GETFL, 0i32)? } catch {
+        std.os.Errno { .. } => -1i32
+    }
+    if status < 0i32 {
+        return false
+    }
+    let set = try { GlassNativeSys.fcntl(fd, GLASS_F_SETFL, status | GLASS_O_NONBLOCK)? } catch {
+        std.os.Errno { .. } => -1i32
+    }
+    if set < 0i32 {
+        return false
+    }
+    let fd_flags = try { GlassNativeSys.fcntl(fd, GLASS_F_GETFD, 0i32)? } catch {
+        std.os.Errno { .. } => -1i32
+    }
+    if fd_flags >= 0i32 {
+        let _ = try { GlassNativeSys.fcntl(fd, GLASS_F_SETFD, fd_flags | GLASS_FD_CLOEXEC)? } catch {
+            std.os.Errno { .. } => -1i32
+        }
+    }
+    if no_sigpipe {
+        // A stale writer must never terminate the app with SIGPIPE if the
+        // read side is closed behind the adapter's back.
+        let set_pipe = try { GlassNativeSys.fcntl(fd, GLASS_F_SETNOSIGPIPE, 1i32)? } catch {
+            std.os.Errno { .. } => -1i32
+        }
+        if set_pipe != 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Find our dynamically created NSObject subclass (or install its two methods).
+priv fn watcher_class() -> Option<GlassClass> needs { GlassNativeSys } {
+    match GlassNativeSys.get_class(std.ffi.cstr_static("GlassMacWatcher")) {
+        .Some(existing) => { return .Some(existing) }
+        .None => {}
+    }
+    let sup = match GlassNativeSys.get_class(std.ffi.cstr_static("NSObject")) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let cls = match GlassNativeSys.allocate_class_pair(sup, std.ffi.cstr_static("GlassMacWatcher"), 0u64) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let observe_sel = GlassNativeSys.sel_register_name(std.ffi.cstr_static("observeValueForKeyPath:ofObject:change:context:"))
+    let signal_sel = GlassNativeSys.sel_register_name(std.ffi.cstr_static("glassSignal:"))
+    let observe_ok = GlassNativeSys.add_observe_method(
+        cls,
+        observe_sel,
+        GlassNativeSys.observe_callback_addr(),
+        std.ffi.cstr_static("v@:@@@^v"),
+    )
+    let signal_ok = GlassNativeSys.add_signal_method(
+        cls,
+        signal_sel,
+        GlassNativeSys.signal_callback_addr(),
+        std.ffi.cstr_static("v@:@"),
+    )
+    if !observe_ok || !signal_ok {
+        GlassNativeSys.dispose_class_pair(cls)
+        return .None
+    }
+    GlassNativeSys.register_class_pair(cls)
+    .Some(cls)
+}
+
+/// Create a fresh watcher identity for each active start. A main-queued wakeup
+/// from an older watcher is ignored after restart by comparing `this` against
+/// the current state's watcher before touching any AppKit state.
+priv fn new_watcher() -> Option<GlassObj> needs { GlassNativeSys } {
+    let cls = match watcher_class() {
+        .Some(value) => value
+        .None => return .None
+    }
+    GlassNativeSys.new_object(cls)
+}
+
+/// Coalesce a wakeup into main-thread context. Object and KVO notification
+/// selectors can run on the posting thread; an off-main callback touches only
+/// the watcher identity and dispatches `glassSignal:` to the main thread. It
+/// never touches AppKit or dereferences the associated state off-main. The
+/// main-thread handler re-checks that the watcher is still the current one, so
+/// a queued wakeup from a stopped/restarted watcher is ignored.
+priv fn dispatch_watcher_signal(watcher: GlassObj) needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() != 0i32 {
+        signal_change(watcher)
+    } else {
+        let selector = GlassNativeSys.sel_register_name(std.ffi.cstr_static("glassSignal:"))
+        GlassNativeSys.perform_on_main_thread(watcher, selector, .None, false)
+    }
+}
+
+@c_fn("glass_watcher_observe_imp")
+priv fn watcher_observe_imp(
+    this: Option<std.ffi.Ptr<u8>>,
+    cmd: Option<std.ffi.Ptr<u8>>,
+    key_path: Option<std.ffi.Ptr<u8>>,
+    observed: Option<std.ffi.Ptr<u8>>,
+    change: Option<std.ffi.Ptr<u8>>,
+    context: Option<std.ffi.Ptr<u8>>,
+) needs { GlassNativeSys } {
+    let _ = cmd
+    let _ = key_path
+    let _ = observed
+    let _ = change
+    let _ = context
+    match this {
+        .Some(value) => {
+            let watcher = glass_obj(value.raw())
+            let held = GlassNativeSys.retain_raw(watcher)
+            dispatch_watcher_signal(held)
+            GlassNativeSys.release_raw(held)
+        }
+        .None => {}
+    }
+}
+
+@c_fn("glass_watcher_signal_imp")
+priv fn watcher_signal_imp(
+    this: Option<std.ffi.Ptr<u8>>,
+    cmd: Option<std.ffi.Ptr<u8>>,
+    notification: Option<std.ffi.Ptr<u8>>,
+) needs { GlassNativeSys } {
+    let _ = cmd
+    let _ = notification
+    match this {
+        .Some(value) => {
+            let watcher = glass_obj(value.raw())
+            let held = GlassNativeSys.retain_raw(watcher)
+            dispatch_watcher_signal(held)
+            GlassNativeSys.release_raw(held)
+        }
+        .None => {}
+    }
+}
+
+priv fn watch_context(op: i32, read_fd: i32, write_fd: i32) -> Option<GlassObj> needs { GlassNativeSys } {
+    let holder = match new_context() {
+        .Some(value) => value
+        .None => return .None
+    }
+    if !append_i32(holder, op)
+        || !append_i32(holder, -1i32)
+        || !append_i32(holder, read_fd)
+        || !append_i32(holder, write_fd)
+    {
+        return .None
+    }
+    .Some(holder)
+}
+
+priv fn state_is_active(state: GlassObj) -> bool needs { GlassNativeSys } {
+    if GlassNativeSys.array_count(state) < STATE_SLOTS {
+        return false
+    }
+    let read_fd = int_at(state, SLOT_READ_FD) ?? -1i32
+    let write_fd = int_at(state, SLOT_WRITE_FD) ?? -1i32
+    let registered = int_at(state, SLOT_REGISTERED) ?? -1i32
+    if read_fd < 0i32 || write_fd < 0i32 || registered != REGISTERED_ALL {
+        return false
+    }
+    array_at(state, SLOT_WATCHER).is_some()
+}
+
+priv fn remove_registered_observers(app: GlassObj, state: GlassObj) needs { GlassNativeSys } {
+    let watcher = match array_at(state, SLOT_WATCHER) {
+        .Some(value) => value
+        .None => return
+    }
+    let registered = int_at(state, SLOT_REGISTERED) ?? 0i32
+    if registered >= 5i32 {
+        match array_at(state, SLOT_KEY_APPEARANCE) {
+            .Some(key_path) => remove_kvo_quiet(app, watcher, key_path)
+            .None => {}
+        }
+    }
+    if registered >= 4i32 {
+        match array_at(state, SLOT_KEY_EFFECTIVE) {
+            .Some(key_path) => remove_kvo_quiet(app, watcher, key_path)
+            .None => {}
+        }
+    }
+    if registered >= 3i32 {
+        match array_at(state, SLOT_DISTRIBUTED_CENTER) {
+            .Some(center) => remove_notification_quiet(center, watcher)
+            .None => {}
+        }
+    }
+    if registered >= 2i32 {
+        match array_at(state, SLOT_DEFAULT_CENTER) {
+            .Some(center) => remove_notification_quiet(center, watcher)
+            .None => {}
+        }
+    }
+    if registered >= 1i32 {
+        match array_at(state, SLOT_WORKSPACE_CENTER) {
+            .Some(center) => remove_notification_quiet(center, watcher)
+            .None => {}
+        }
+    }
+}
+
+priv fn stop_owned_state(app: GlassObj, state: GlassObj) needs { GlassNativeSys } {
+    // Keep the state alive locally and only unpublish the generation captured
+    // here; a stale stop must not detach a newer watcher.
+    let held = GlassNativeSys.retain_raw(state)
+    let owns = match state_for(app) {
+        .Some(current) => current.raw == held.raw
+        .None => false
+    }
+    if owns {
+        GlassNativeSys.set_associated_object(app, GlassNativeSys.state_key_address(), .None, GLASS_ASSOC_RETAIN)
+        let read_fd = int_at(held, SLOT_READ_FD) ?? -1i32
+        let write_fd = int_at(held, SLOT_WRITE_FD) ?? -1i32
+        // Descriptor cleanup is independent of observer removal.
+        close_quiet(read_fd)
+        close_quiet(write_fd)
+        remove_registered_observers(app, held)
+    }
+    GlassNativeSys.release_raw(held)
+}
+
+priv fn signal_change(watcher: GlassObj) needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return
+    }
+    let holder = match watch_context(WATCH_OP_SIGNAL, -1i32, -1i32) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(holder, watcher)
+    let _ = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+}
+
+/// Guarded single observer-removal step (KVO key path or notification center).
+@c_fn("glass_guard_remove_imp")
+priv fn guard_remove_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    match ctx {
+        .Some(holder) => match (int_at(holder, 0u64), array_at(holder, 1u64), array_at(holder, 2u64)) {
+            (.Some(kind), .Some(target), .Some(observer)) => if kind == REMOVE_KVO {
+                match array_at(holder, 3u64) {
+                    .Some(key_path) => GlassNativeSys.remove_observer_for_key_path(target, observer, key_path)
+                    .None => {}
+                }
+            } else {
+                GlassNativeSys.remove_observer(target, observer)
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn remove_kvo_quiet(app: GlassObj, watcher: GlassObj, key_path: GlassObj) needs { GlassNativeSys } {
+    match new_context() {
+        .Some(holder) => {
+            let _ = append_i32(holder, REMOVE_KVO)
+            GlassNativeSys.array_add(holder, app)
+            GlassNativeSys.array_add(holder, watcher)
+            GlassNativeSys.array_add(holder, key_path)
+            let _ = guard_call(GlassNativeSys.guard_remove_addr(), holder)
+        }
+        .None => {}
+    }
+}
+
+priv fn remove_notification_quiet(center: GlassObj, watcher: GlassObj) needs { GlassNativeSys } {
+    match new_context() {
+        .Some(holder) => {
+            let _ = append_i32(holder, 1i32)
+            GlassNativeSys.array_add(holder, center)
+            GlassNativeSys.array_add(holder, watcher)
+            let _ = guard_call(GlassNativeSys.guard_remove_addr(), holder)
+        }
+        .None => {}
+    }
+}
+
+/// Guarded watcher operations. The context array records acquired objects and
+/// partial results so an Objective-C exception unwinds without leaking
+/// descriptors, observers, or the retained state array.
+@c_fn("glass_guard_watch_start_imp")
+priv fn guard_watch_start_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
+    match ctx {
+        .Some(holder) => match int_at(holder, WATCH_CTX_OP) {
+            .Some(op) => if op == WATCH_OP_START {
+                start_watcher_body(holder)
+            } else if op == WATCH_OP_CLEANUP {
+                cleanup_failed_body(holder)
+            } else if op == WATCH_OP_STOP {
+                stop_watcher_body(holder)
+            } else if op == WATCH_OP_SIGNAL {
+                signal_change_body(holder)
+            } else if op == WATCH_OP_DRAIN {
+                drain_state_body(holder)
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+priv fn start_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
+    let app = GlassNativeSys.shared_application(GlassNativeSys.application_class())
+    GlassNativeSys.array_add(holder, app)
+    match state_for(app) {
+        .Some(existing) => {
+            if state_is_active(existing) {
+                let read_fd = int_at(existing, SLOT_READ_FD) ?? -1i32
+                let _ = replace_i32(holder, WATCH_CTX_FD, read_fd)
+                return
+            }
+            stop_owned_state(app, existing)
+        }
+        .None => {}
+    }
+
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    let pipe_result: Result<i32, std.os.Errno> = try GlassNativeSys.make_pipe(mut pair)
+    match pipe_result {
+        .Ok(value) => if value != 0i32 { return }
+        .Err(std.os.Errno { .. }) => return,
+    }
+    let _ = replace_i32(holder, WATCH_CTX_READ_FD, pair.read)
+    let _ = replace_i32(holder, WATCH_CTX_WRITE_FD, pair.write)
+    if !configure_fd(pair.read, false) || !configure_fd(pair.write, true) {
+        return
+    }
+
+    let state = match new_context() {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(holder, state)
+    if !append_i32(state, pair.read)
+        || !append_i32(state, pair.write)
+    {
+        return
+    }
+
+    let watcher = match new_watcher() {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, watcher)
+    // The active state array now owns +1; drop the +1 from `new`.
+    GlassNativeSys.release_raw(watcher)
+
+    let theme = match make_string(std.ffi.cstr_static("AppleInterfaceThemeChangedNotification")) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, theme)
+    let key_effective = match make_string(std.ffi.cstr_static("effectiveAppearance")) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, key_effective)
+    let key_appearance = match make_string(std.ffi.cstr_static("appearance")) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, key_appearance)
+    let workspace_note = match make_string(std.ffi.cstr_static("NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification")) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, workspace_note)
+    let system_note = match make_string(std.ffi.cstr_static("NSSystemColorsDidChangeNotification")) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(state, system_note)
+
+    // Publish the retained state before adding observers so a notification
+    // delivered during registration can already wake the pipe.
+    GlassNativeSys.set_associated_object(app, GlassNativeSys.state_key_address(), .Some(state), GLASS_ASSOC_RETAIN)
+
+    let workspace = GlassNativeSys.shared_workspace(GlassNativeSys.workspace_class())
+    let workspace_center = GlassNativeSys.notification_center(workspace)
+    GlassNativeSys.array_add(state, workspace_center)
+    let default_center = GlassNativeSys.default_center(GlassNativeSys.notification_center_class())
+    GlassNativeSys.array_add(state, default_center)
+    let distributed_center = GlassNativeSys.default_center(GlassNativeSys.distributed_center_class())
+    GlassNativeSys.array_add(state, distributed_center)
+    if !append_i32(state, 0i32) {
+        return
+    }
+    let signal_selector = GlassNativeSys.sel_register_name(std.ffi.cstr_static("glassSignal:"))
+
+    GlassNativeSys.add_selector_observer(workspace_center, watcher, signal_selector, workspace_note, .None)
+    let _ = replace_i32(state, SLOT_REGISTERED, 1i32)
+    GlassNativeSys.add_selector_observer(default_center, watcher, signal_selector, system_note, .None)
+    let _ = replace_i32(state, SLOT_REGISTERED, 2i32)
+    GlassNativeSys.add_selector_observer(distributed_center, watcher, signal_selector, theme, .None)
+    let _ = replace_i32(state, SLOT_REGISTERED, 3i32)
+    GlassNativeSys.add_observer_for_key_path(app, watcher, key_effective, 0u64, .None)
+    let _ = replace_i32(state, SLOT_REGISTERED, 4i32)
+    GlassNativeSys.add_observer_for_key_path(app, watcher, key_appearance, 0u64, .None)
+    let _ = replace_i32(state, SLOT_REGISTERED, 5i32)
+    let _ = replace_i32(holder, WATCH_CTX_FD, pair.read)
+}
+
+priv fn cleanup_failed_body(holder: GlassObj) needs { GlassNativeSys } {
+    let read_fd = int_at(holder, WATCH_CTX_READ_FD) ?? -1i32
+    let write_fd = int_at(holder, WATCH_CTX_WRITE_FD) ?? -1i32
+    match array_at(holder, WATCH_CTX_APP) {
+        .Some(app) => match array_at(holder, WATCH_CTX_STATE) {
+            .Some(state) => {
+                // Unpublish before removal so callbacks from the failed attempt
+                // cannot signal a later generation. Only detach our own state.
+                match state_for(app) {
+                    .Some(current) => if current.raw == state.raw {
+                        GlassNativeSys.set_associated_object(app, GlassNativeSys.state_key_address(), .None, GLASS_ASSOC_RETAIN)
+                    }
+                    .None => {}
+                }
+                close_quiet(read_fd)
+                close_quiet(write_fd)
+                remove_registered_observers(app, state)
+            }
+            .None => {
+                close_quiet(read_fd)
+                close_quiet(write_fd)
+            }
+        }
+        .None => {
+            close_quiet(read_fd)
+            close_quiet(write_fd)
+        }
+    }
+}
+
+priv fn cleanup_failed_start(app: Option<GlassObj>, state: Option<GlassObj>, read_fd: i32, write_fd: i32) needs { GlassNativeSys } {
+    let holder = match watch_context(WATCH_OP_CLEANUP, read_fd, write_fd) {
+        .Some(value) => value
+        .None => {
+            close_quiet(read_fd)
+            close_quiet(write_fd)
+            return
+        }
+    }
+    match app {
+        .Some(app_obj) => {
+            GlassNativeSys.array_add(holder, app_obj)
+            match state {
+                .Some(state_obj) => GlassNativeSys.array_add(holder, state_obj)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let _ = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+}
+
+priv fn stop_watcher_body(holder: GlassObj) needs { GlassNativeSys } {
+    let app = GlassNativeSys.shared_application(GlassNativeSys.application_class())
+    let state = match state_for(app) {
+        .Some(value) => value
+        .None => return
+    }
+    match array_at(holder, WATCH_CTX_ARG) {
+        .Some(expected) => if expected.raw != state.raw {
+            return
+        }
+        .None => {}
+    }
+    stop_owned_state(app, state)
+}
+
+priv fn signal_change_body(holder: GlassObj) needs { GlassNativeSys } {
+    let watcher = match array_at(holder, WATCH_CTX_ARG) {
+        .Some(value) => value
+        .None => return
+    }
+    let app = GlassNativeSys.shared_application(GlassNativeSys.application_class())
+    let state = match state_for(app) {
+        .Some(value) => value
+        .None => return
+    }
+    match array_at(state, SLOT_WATCHER) {
+        .Some(current) => if current.raw != watcher.raw {
+            return
+        }
+        .None => return
+    }
+    let write_fd_value = match int_at(state, SLOT_WRITE_FD) {
+        .Some(value) => value
+        .None => return
+    }
+    if write_fd_value < 0i32 {
+        return
+    }
+    let byte: [u8; 1] = [1u8]
+    loop {
+        let res: Result<i64, std.os.Errno> = try GlassNativeSys.write_fd(write_fd_value, byte)
+        match res {
+            .Ok(_) => { break }
+            .Err(std.os.Errno { code }) => if code == std.os.EINTR { continue } else { break },
+        }
+    }
+}
+
+priv fn drain_state_body(holder: GlassObj) needs { GlassNativeSys } {
+    let app = GlassNativeSys.shared_application(GlassNativeSys.application_class())
+    GlassNativeSys.array_add(holder, app)
+    let state = match state_for(app) {
+        .Some(value) => value
+        .None => return
+    }
+    let read_fd = int_at(state, SLOT_READ_FD) ?? -1i32
+    if read_fd < 0i32 {
+        return
+    }
+    GlassNativeSys.array_add(holder, state)
+    let _ = replace_i32(holder, WATCH_CTX_FD, read_fd)
+}
+
+priv fn stop_watcher() needs { GlassNativeSys } {
+    let holder = match watch_context(WATCH_OP_STOP, -1i32, -1i32) {
+        .Some(value) => value
+        .None => return
+    }
+    let _ = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+}
+
+priv fn stop_watcher_expected(state: GlassObj) needs { GlassNativeSys } {
+    let holder = match watch_context(WATCH_OP_STOP, -1i32, -1i32) {
+        .Some(value) => value
+        .None => return
+    }
+    GlassNativeSys.array_add(holder, state)
+    let _ = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+}
+
+priv fn watch_start_pooled() -> i32 needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return -1i32
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            let result = watch_start_core()
+            GlassNativeSys.pool_pop(token)
+            result
+        }
+        .None => -1i32
+    }
+}
+
+priv fn watch_start_core() -> i32 needs { GlassNativeSys } {
+    let holder = match watch_context(WATCH_OP_START, -1i32, -1i32) {
+        .Some(value) => value
+        .None => return -1i32
+    }
+    let rc = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+    let result = int_at(holder, WATCH_CTX_FD) ?? -1i32
+    if rc == 0i32 && result >= 0i32 {
+        return result
+    }
+    let read_fd = int_at(holder, WATCH_CTX_READ_FD) ?? -1i32
+    let write_fd = int_at(holder, WATCH_CTX_WRITE_FD) ?? -1i32
+    let app = array_at(holder, WATCH_CTX_APP)
+    let state = array_at(holder, WATCH_CTX_STATE)
+    cleanup_failed_start(app, state, read_fd, write_fd)
+    -1i32
+}
+
+priv fn watch_drain_pooled() -> i32 needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return -1i32
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            let result = watch_drain_core()
+            GlassNativeSys.pool_pop(token)
+            result
+        }
+        .None => -1i32
+    }
+}
+
+priv fn watch_drain_core() -> i32 needs { GlassNativeSys } {
+    let holder = match watch_context(WATCH_OP_DRAIN, -1i32, -1i32) {
+        .Some(value) => value
+        .None => return -1i32
+    }
+    let rc = guard_call(GlassNativeSys.guard_watch_start_addr(), holder)
+    if rc != 0i32 {
+        return -1i32
+    }
+    let read_fd = int_at(holder, WATCH_CTX_FD) ?? -1i32
+    if read_fd < 0i32 {
+        return -1i32
+    }
+    let state = array_at(holder, WATCH_CTX_STATE)
+    let buf: [u8; 256] = [0u8; 256]
+    let total: i32 = 0i32
+    let failed = false
+    loop {
+        let res: Result<i64, std.os.Errno> = try GlassNativeSys.read_fd(read_fd, mut buf)
+        match res {
+            .Ok(n) => {
+                if n > 0i64 {
+                    let add = n.to_i32()
+                    if total <= 2147483647i32 - add {
+                        total += add
+                    }
+                    continue
+                }
+                // EOF means the write end is gone: this pipe cannot wake again.
+                failed = true
+                break
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                if code == std.os.EAGAIN {
+                    break
+                }
+                failed = true
+                break
+            }
+        }
+    }
+    if failed {
+        match state {
+            .Some(value) => stop_watcher_expected(value)
+            .None => {}
+        }
+        return -1i32
+    }
+    total
+}
+
+priv fn watch_stop_pooled() needs { GlassNativeSys } {
+    if GlassNativeSys.pthread_main_np() == 0i32 {
+        return
+    }
+    match GlassNativeSys.pool_push() {
+        .Some(token) => {
+            stop_watcher()
+            GlassNativeSys.pool_pop(token)
+        }
+        .None => {}
+    }
+}
+
+// MARK: - Public Blood service, layer, and bundle
+
+/// Backend seam implemented by the native AppKit layer. External callers use
+/// the public helpers and wire `provide { glass.GlassMac }`.
+pub service MacHost {
+    fn flags() -> u64
+    fn accent_rgb() -> u32
+    fn focus_rgb() -> u32
+    fn selection_rgb() -> u32
+    fn selection_foreground_rgb() -> u32
+    fn highlight_rgb() -> u32
+    fn highlight_foreground_rgb() -> u32
+    fn snapshot(mut out_colors: [u32]) -> u64
+    fn watch_start() -> i32
+    fn watch_drain() -> i32
+    fn watch_stop()
+}
+
+/// Blood AppKit provider layer. Every method calls the Blood implementation
+/// directly; no exported C ABI entry point, extern service wrapper, or
+/// `std.Unsafe` is involved.
+pub layer GlassMacLive: MacHost needs { GlassNativeSys } {
+    fn flags() -> u64 { flags_pooled() }
+    fn accent_rgb() -> u32 { color_pooled(0u32) }
+    fn focus_rgb() -> u32 { color_pooled(1u32) }
+    fn selection_rgb() -> u32 { color_pooled(2u32) }
+    fn selection_foreground_rgb() -> u32 { color_pooled(3u32) }
+    fn highlight_rgb() -> u32 { color_pooled(4u32) }
+    fn highlight_foreground_rgb() -> u32 { color_pooled(5u32) }
+    fn snapshot(mut out_colors: [u32]) -> u64 { snapshot_pooled(mut out_colors) }
+    fn watch_start() -> i32 { watch_start_pooled() }
+    fn watch_drain() -> i32 { watch_drain_pooled() }
+    fn watch_stop() { watch_stop_pooled() }
+}
+
+/// Public provider bundle. Roots keep writing `provide { glass.GlassMac }`
+/// and helpers keep asking `needs { glass.GlassMac }`.
+pub bundle GlassMac = { GlassMacLive }

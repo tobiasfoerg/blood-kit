@@ -1,0 +1,46 @@
+namespace settings_mock
+
+/// A fictional local profile, with no account or image lookup.
+priv fn profile(mut v: ui.View<Msg>, p: glass.Prefs) {
+    v.row("profile", ui.Box { h: .Fixed { pt: 66.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 7.0 } }) { mut r =>
+        let badge = r.style(ui.Style {
+            corners: .Circle, gradient: .Some(ui.Gradient { from: color(0xb69bda), to: color(0x534575) })
+        })
+        r.stack("avatar", ui.Box { style: badge, ..ui.Box.fixed(38.0, 38.0) }) { mut avatar =>
+            avatar.system_symbol("person", "person.fill", 38.0, 24.0, 1, .Color { color: color(0xffffff) })
+            avatar.decorative()
+        }
+        r.col("name", ui.Box { gap: 2.0 }) { mut name =>
+            let title = name.style(ui.Style { color: .Some(color(glass.ink(p))), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            name.text("user", "Alex Rivera", title)
+            glass.description(mut name, "account", p, "Apple Account")
+        }
+    }
+}
+
+priv fn category_icon(mut v: ui.View<Msg>, s: State, p: glass.Prefs, i: u64) {
+    let colors: [u32; 23] = [
+        0x287eff, 0x287eff, 0x287eff, 0x287eff, 0x48bf50,
+        0x88888d, 0x287eff, 0x171719, 0x171719, 0x287eff, 0x88888d,
+        0x8249bc, 0x88888d, 0x24afdc, 0xf34440, 0xea4774, 0x6050dd,
+        0x9056ca, 0x525465, 0x287eff, 0x88888d, 0x88888d, 0x88888d,
+    ]
+    let rgb: u32 = match s.icons {
+        0 => colors[i]
+        1 => 0x232327
+        2 => if p.dark { 0x66666a } else { 0x747476 }
+        _ => glass.accent(p)
+    }
+    let size: f32 = match s.size.selected { 0 => 16.0, 2 => 24.0, _ => 20.0 }
+    v.row("tile", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 19.0 - size * 0.5 } }) { mut r =>
+        let st = r.style(ui.Style {
+            radius: size * 0.25, shadow_alpha: 0.18, shadow_blur: 1.0
+            gradient: .Some(ui.Gradient { from: color(rgb).mix_srgb(color(0xffffff), 0.14), to: color(rgb) })
+        })
+        r.stack("background", ui.Box { style: st, ..ui.Box.fixed(size, size) }) { mut b =>
+            let fg = if s.icons == 1 { color(colors[i]).mix_srgb(color(0xffffff), 0.45) } else { color(0xffffff) }
+            b.system_symbol("glyph", SYMBOLS[i], size, size * 0.67, 1, .Color { color: fg })
+        }
+    }
+    v.decorative()
+}

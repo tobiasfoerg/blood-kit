@@ -1,0 +1,34 @@
+namespace glass
+
+test "host colors remain independent" (seed: u64) {
+    let c = (seed % 0xffffff).to_u32()
+    let p = Prefs { dark: seed % 2 == 1, accent_rgb: .Some(c), focus_rgb: .Some(0x345678), selection_rgb: .Some(0x567890) }
+    assert accent(p) == c
+    assert focus(p) == 0x345678
+    assert selection(p) == 0x567890
+    let strong = Prefs { high_contrast: true, ..p }
+    assert secondary(strong) == ink(p)
+    assert focus(strong) == ink(p)
+}
+
+test "native graphite selection, text highlight and focus are separate" {
+    let p = Prefs {
+        system_colors: true
+        accent_rgb: .Some(0x858585)
+        selection_rgb: .Some(0x565656)
+        selection_foreground_rgb: .Some(0xfafafa)
+        highlight_rgb: .Some(0xffdf8a)
+        highlight_foreground_rgb: .Some(0x171717)
+        focus_rgb: .Some(0x999999)
+    }
+    assert selection(p) == 0x565656 && selection_foreground(p) == 0xfafafa
+    assert highlight(p) == 0xffdf8a && highlight_foreground(p) == 0x171717
+    assert accent(p) == 0x858585 && focus(p) == 0x999999
+    let changed = Prefs { highlight_rgb: .Some(0x333333), ..p }
+    assert highlight_foreground(changed) == 0xffffff
+    assert selection(changed) == selection(p) && accent(changed) == accent(p)
+    let bright = Prefs { high_contrast: true, selection_rgb: .Some(0xffffcc), ..changed }
+    assert selection_foreground(bright) == 0 && focus(bright) == 0x999999
+    let missing = Prefs { system_colors: true }
+    assert selection(missing) == secondary(missing)
+}

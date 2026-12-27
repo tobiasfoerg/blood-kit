@@ -1,0 +1,268 @@
+namespace glass.composition_tests
+
+priv struct Fixture {
+    field: ui.TextField = ui.TextField {}
+    composition: glass.Composition = glass.Composition.new()
+    selected: u64 = 0
+    other: bool = false
+}
+
+priv enum Msg { Edit(ui.FieldChange), Clear, Select(u64), Other }
+
+@derive(Copy)
+priv struct Ids {
+    field: ui.Id
+    clear: ui.Id
+    other: ui.Id
+}
+
+priv fn ids() -> Ids {
+    let search = ui.key("root").child("cities").child("search-row")
+    Ids {
+        field: search.child("cities-search")
+        clear: search.child("clear")
+        other: ui.key("root").child("other")
+    }
+}
+
+priv fn draw(s: Fixture, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        glass.navigation(mut v, "cities", glass.Prefs {}, "Cities", [
+            glass.Item { index: 0, label: "App", enabled: true },
+            glass.Item { index: 1, label: "Email", enabled: true },
+            glass.Item { index: 2, label: "Privacy", enabled: true },
+        ], s.selected, s.field, s.composition,
+            |move change| Msg.Edit(move change), Msg.Clear, |i| Msg.Select(i))
+        glass.button(mut v, "other", glass.Prefs {}, "Other", .Normal, true, Msg.Other)
+    }
+}
+
+priv fn update(mut s: Fixture, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Edit(change) => s.composition.edit(mut s.field, change)
+        .Clear => {
+            s.composition.clear_and_focus(mut s.field, mut cmds, ids().field)
+        }
+        .Select(index) => s.selected = index
+        .Other => s.other = true
+    }
+    cmds
+}
+
+priv fn send(mut w: ui.Scene<Msg>, mut s: Fixture, mut win: ui.Window, move event: ui.Input) {
+    w.input_with(mut s, event, draw, update)
+    let _ = w.step_with(s, mut win, ui.OutlineText {}, draw)
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: Fixture, mut win: ui.Window, id: ui.Id) {
+    let .Some(rect) = w.rect_of(id) else { assert false; return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    send(mut w, mut s, mut win, .Down { x, y })
+    send(mut w, mut s, mut win, .Up { x, y })
+}
+
+test "pointer Clear matches ordinary composed commit at the live caret and selection" {
+    for mode in 0..4u64 {
+        for via_pointer in [false, true] {
+            let s = Fixture {}
+            let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+            let window = ui.Window.headless(.Light)
+            let id = ids()
+            let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+            scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+            scene.input_with(mut s, .Commit { text: "abcd", composed: false }, draw, update)
+            let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+            for _j in 0..2u64 {
+                scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { shift: mode >= 2 } }, draw, update)
+            }
+            let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+            scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+            let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+            assert scene.eph.preedit_text().len() == 3
+            if via_pointer {
+                click(mut scene, mut s, mut window, id.clear)
+            } else {
+                send(mut scene, mut s, mut window, .Commit { text: "に", composed: true })
+            }
+            let expected = if mode < 2 { "abにcd" } else { "abに" }
+            assert s.field.value == expected
+            assert scene.focused() == id.field && scene.eph.preedit.is_none()
+        }
+    }
+}
+
+test "pointer Clear replaces live grapheme caret and selection ranges" {
+    let text = "a👩‍💻"
+    for mode in 0..2u64 {
+        let s = Fixture {}
+        let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+        let window = ui.Window.headless(.Light)
+        let id = ids()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+        scene.input_with(mut s, .Commit { text: text.clone(), composed: false }, draw, update)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { shift: mode == 1 } }, draw, update)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        click(mut scene, mut s, mut window, id.clear)
+        let expected = if mode == 0 { "aに👩‍💻" } else { "aに" }
+        assert s.field.value == expected
+        assert scene.focused() == id.field && scene.eph.preedit.is_none()
+    }
+}
+
+test "same-field pointer cancel drops preedit before Clear empties the query" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "abcd", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    for _j in 0..2u64 {
+        scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods {} }, draw, update)
+    }
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.eph.preedit_text().len() == 3
+    let .Some(box) = scene.rect_of(id.field) else { assert false; return }
+    let x = box.x + 14.0
+    let y = box.y + 12.0
+    send(mut scene, mut s, mut window, .Down { x, y })
+    send(mut scene, mut s, mut window, .Up { x, y })
+    assert scene.eph.preedit.is_none()
+    assert s.field.value == "abcd"
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value.is_empty() && scene.focused() == id.field
+}
+
+test "blur resets preedit so a later Clear removes only the committed query" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "App", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.eph.preedit_text().len() == 3
+    click(mut scene, mut s, mut window, id.other)
+    assert scene.focused() == id.other && scene.eph.preedit.is_none()
+    assert s.field.value == "App"
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value.is_empty()
+    assert scene.focused() == id.field
+}
+
+test "pointer Clear suppresses one identical echo and accepts a fresh composition" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "tide", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "かん", cursor_start: 6, cursor_end: 6 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value == "tideかん" && scene.focused() == id.field
+    assert scene.eph.preedit.is_none()
+    send(mut scene, mut s, mut window, .Commit { text: "かん", composed: true })
+    assert s.field.value == "tideかん"
+    send(mut scene, mut s, mut window, .Preedit { text: "かん", cursor_start: 6, cursor_end: 6 })
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    send(mut scene, mut s, mut window, .Commit { text: "かん", composed: true })
+    assert s.field.value == "tideかんかん"
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value.is_empty() && scene.focused() == id.field
+}
+
+test "semantic Clear leaves active preedit alone and host commit still replaces live text" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "東京", composed: false }, draw, update)
+    send(mut scene, mut s, mut window, .Key { key: .Left })
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: id.clear }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.field.value == "東京" && scene.focused() == id.field
+    assert scene.eph.preedit_text().len() == 3
+    send(mut scene, mut s, mut window, .Commit { text: "日", composed: true })
+    assert s.field.value == "東日京" && scene.eph.preedit.is_none()
+    scene.input_with(mut s, .Activate { id: id.clear }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.field.value.is_empty()
+}
+
+test "oversized preedit preserves the query on pointer Clear" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "abcd", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let big: str = ""
+    for _i in 0..400u64 { big.push("に") }
+    assert big.len() > 1024
+    scene.input_with(mut s, .Preedit { text: big, cursor_start: 3, cursor_end: 3 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value == "abcd" && scene.focused() == id.field
+    assert scene.eph.preedit.is_none()
+}
+
+test "Clear after pointer reposition avoids a stale insertion" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Focus { id: id.field }, draw, update)
+    scene.input_with(mut s, .Commit { text: "abcd", composed: false }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(box) = scene.rect_of(id.field) else { assert false; return }
+    let x = box.x + 14.0
+    let y = box.y + 12.0
+    send(mut scene, mut s, mut window, .Down { x, y })
+    send(mut scene, mut s, mut window, .Up { x, y })
+    send(mut scene, mut s, mut window, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 })
+    assert scene.eph.preedit_text().len() == 3
+    click(mut scene, mut s, mut window, id.clear)
+    assert !s.field.value.contains("に")
+    assert s.field.value == "abcd"
+    click(mut scene, mut s, mut window, id.clear)
+    assert s.field.value.is_empty() && scene.focused() == id.field
+}
+
+test "modified arrows and later identical commits do not replace unrelated text" {
+    let s = Fixture {}
+    let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
+    let win = ui.Window.headless(.Light)
+    let id = ids()
+    let _ = scene.step_with(s, mut win, ui.OutlineText {}, draw)
+    send(mut scene, mut s, mut win, .Focus { id: id.field })
+    send(mut scene, mut s, mut win, .Commit { text: "abcd" })
+    send(mut scene, mut s, mut win, .Key { key: .Up, mods: ui.Mods { cmd: true, shift: true } })
+    send(mut scene, mut s, mut win, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 })
+    click(mut scene, mut s, mut win, id.clear)
+    assert s.field.value == "abcdに"
+    send(mut scene, mut s, mut win, .Key { key: .Home })
+    send(mut scene, mut s, mut win, .Commit { text: "に", composed: true })
+    assert s.field.value == "にabcdに"
+}

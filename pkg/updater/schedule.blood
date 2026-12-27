@@ -1,0 +1,313 @@
+/// Per-app scheduling and durable offer preferences. The host owns the
+/// exclusive per-app update lock, the event loop and the wall clock.
+namespace updater
+
+/// Seconds from launch to the first scheduled or focus-eligible timer.
+pub const STARTUP_DELAY: u64 = 10
+/// Seconds between scheduled checks on Stable.
+pub const STABLE_INTERVAL: u64 = 3600
+/// Seconds between scheduled checks on Dev.
+pub const DEV_INTERVAL: u64 = 600
+/// Minimum gap between Dev focus checks.
+pub const FOCUS_GAP: u64 = 60
+
+@derive(Copy, Eq)
+pub enum Trigger { Manual, Scheduled, Focus }
+
+@derive(Copy, Eq)
+pub struct Skip {
+    pub channel: Channel
+    pub build: u64
+}
+
+@derive(Copy, Eq)
+pub struct Defer {
+    pub channel: Channel
+    pub build: u64
+    pub until: u64
+}
+
+/// Persisted preferences and timers for one app. Missing files use the
+/// Stable channel with automatic checks off. Times are Unix seconds from the
+/// caller's clock; zero means never started/checked or no skip/defer.
+@derive(Copy, Eq)
+pub struct Settings {
+    pub automatic: bool
+    pub channel: Channel
+    pub started: u64
+    pub last_check: u64
+    pub skipped: Option<Skip>
+    pub deferred: Option<Defer>
+}
+
+@derive(std.Json)
+priv struct Prefs {
+    schema: u64
+    app: str
+    automatic: bool
+    channel: str
+    started: u64
+    last_check: u64
+    skipped_channel: str
+    skipped_build: u64
+    deferred_channel: str
+    deferred_build: u64
+    deferred_until: u64
+}
+
+priv fn channel_name(c: Channel) -> str {
+    if c == .Dev { "dev" } else { "stable" }
+}
+
+priv fn parse_channel(name: str) -> Channel fails { Error } {
+    if name == "stable" { .Stable }
+    else if name == "dev" { .Dev }
+    else { fail Error.InvalidJournal }
+}
+
+priv fn defaults() -> Settings {
+    Settings {
+        automatic: false, channel: .Stable, started: 0, last_check: 0,
+        skipped: .None, deferred: .None
+    }
+}
+
+priv fn schedule_path(t: Trust) -> str {
+    std.path.join(store(t), "schedule")
+}
+
+priv fn encode_prefs(t: Trust, s: Settings) -> str {
+    let skipped_channel = ""
+    let skipped_build: u64 = 0
+    match s.skipped {
+        .Some(sk) => {
+            skipped_channel = channel_name(sk.channel)
+            skipped_build = sk.build
+        }
+        .None => {}
+    }
+    let deferred_channel = ""
+    let deferred_build: u64 = 0
+    let deferred_until: u64 = 0
+    match s.deferred {
+        .Some(d) => {
+            deferred_channel = channel_name(d.channel)
+            deferred_build = d.build
+            deferred_until = d.until
+        }
+        .None => {}
+    }
+    std.json.encode(Prefs {
+        schema: 1, app: t.app_id.clone(), automatic: s.automatic,
+        channel: channel_name(s.channel), started: s.started,
+        last_check: s.last_check, skipped_channel,
+        skipped_build, deferred_channel, deferred_build, deferred_until
+    })
+}
+
+priv fn decode_prefs(t: Trust, raw: str) -> Settings fails { Error } {
+    let rec = std.json.decode<Prefs>(raw) ?? fail Error.InvalidJournal
+    if std.json.encode(rec) != raw || rec.schema != 1 { fail Error.InvalidJournal }
+    if rec.app != t.app_id { fail Error.WrongApp }
+    let channel = parse_channel(rec.channel)?
+    let skipped: Option<Skip> = if rec.skipped_channel.is_empty() {
+        if rec.skipped_build != 0 { fail Error.InvalidJournal }
+        .None
+    } else {
+        let skip_channel = parse_channel(rec.skipped_channel)?
+        if rec.skipped_build == 0 { fail Error.InvalidJournal }
+        .Some(Skip { channel: skip_channel, build: rec.skipped_build })
+    }
+    let deferred: Option<Defer> = if rec.deferred_channel.is_empty() {
+        if rec.deferred_build != 0 || rec.deferred_until != 0 { fail Error.InvalidJournal }
+        .None
+    } else {
+        let defer_channel = parse_channel(rec.deferred_channel)?
+        if rec.deferred_build == 0 || rec.deferred_until == 0 { fail Error.InvalidJournal }
+        .Some(Defer { channel: defer_channel, build: rec.deferred_build, until: rec.deferred_until })
+    }
+    Settings {
+        automatic: rec.automatic, channel, started: rec.started,
+        last_check: rec.last_check, skipped, deferred
+    }
+}
+
+priv fn load_settings(t: Trust) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    ensure_trust(t)?
+    let path = schedule_path(t)
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return defaults()
+        error => fail error
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > 4096 { fail Error.InvalidJournal }
+    if st.mode != 0 && (st.mode & 63) != 0 { fail Error.InvalidJournal }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, 4097, mut data)? != st.len { fail Error.InvalidJournal }
+    let raw = data.to_str() ?? fail Error.InvalidJournal
+    decode_prefs(t, raw)?
+}
+
+/// Replace the preferences atomically: private 0600 temp file, synced data,
+/// rename, then sync the containing app directory.
+priv fn save_settings(t: Trust, s: Settings) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    ensure_trust(t)?
+    let root = store(t)
+    std.sys.Fs.make_dir_all(root)?
+    let path = schedule_path(t)
+    let pending = std.path.join(root, "schedule.tmp")
+    std.sys.Fs.remove(pending) ?? ()
+    let raw = encode_prefs(t, s)
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(pending), .CreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, raw)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(pending, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+}
+
+/// Read this app's preferences, creating defaults on first use without
+/// writing a file. Malformed records and records for another app fail.
+pub fn settings(t: Trust) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    load_settings(t)?
+}
+
+/// Start (or restart) this app's event loop. Resets the startup timer while
+/// preserving the automatic opt-in, channel, skip and defer preferences.
+pub fn launch(t: Trust, now: u64) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let old = load_settings(t)?
+    let next = Settings { started: now, last_check: 0, ..old }
+    save_settings(t, next)?
+    next
+}
+
+/// Automatic checks are off by default. Turning them on is an explicit user
+/// choice and starts a fresh 10 second wait; turning them off leaves manual
+/// checks available.
+pub fn set_automatic(t: Trust, automatic: bool, now: u64) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let old = load_settings(t)?
+    if old.automatic == automatic { return old }
+    let next = if automatic {
+        Settings { automatic: true, started: now, last_check: 0, ..old }
+    } else {
+        Settings { automatic: false, ..old }
+    }
+    save_settings(t, next)?
+    next
+}
+
+/// Stable is the default channel. Changing channels requires explicit
+/// confirmation, and Dev additionally requires a locally enabled dev_origin.
+/// A channel change starts a fresh 10 second wait on that channel.
+pub fn choose_channel(t: Trust, channel: Channel, confirmed: bool, now: u64) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let old = load_settings(t)?
+    if old.channel == channel { return old }
+    if !confirmed { fail Error.NoConsent }
+    let _ = feed_origin(t, channel, .Check)?
+    let next = Settings { channel, started: now, last_check: 0, ..old }
+    save_settings(t, next)?
+    next
+}
+
+priv fn is_due(s: Settings, trigger: Trigger, now: u64) -> bool {
+    match trigger {
+        .Manual => true
+        .Scheduled => {
+            if !s.automatic || s.started == 0 { return false }
+            if s.last_check == 0 {
+                if now < s.started { return true }
+                return now - s.started >= STARTUP_DELAY
+            }
+            if now < s.last_check { return true }
+            let interval = if s.channel == .Dev { DEV_INTERVAL } else { STABLE_INTERVAL }
+            now - s.last_check >= interval
+        }
+        .Focus => {
+            if !s.automatic || s.channel != .Dev || s.started == 0 { return false }
+            if s.last_check == 0 { return now < s.started || now - s.started >= STARTUP_DELAY }
+            if now < s.last_check { return true }
+            now - s.last_check >= FOCUS_GAP
+        }
+    }
+}
+
+/// Whether the trigger should check now under the persisted opt-in/timers.
+/// Manual checks are always due. A backwards clock counts as due so the next
+/// check repairs the timer instead of wedging it.
+pub fn due(t: Trust, trigger: Trigger, now: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = load_settings(t)?
+    is_due(s, trigger, now)
+}
+
+/// Check consent and timing, then atomically record this attempt as the
+/// latest check. Returns false, without writing, when the trigger is not due.
+pub fn begin_check(t: Trust, trigger: Trigger, consent: Consent, now: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if consent != .Check { fail Error.NoConsent }
+    let old = load_settings(t)?
+    if !is_due(old, trigger, now) { return false }
+    let next = Settings { last_check: now, ..old }
+    save_settings(t, next)?
+    true
+}
+
+/// Durable "skip this build" preference, bound to the exact channel and
+/// build. A newer build or the other channel remains offerable. Replaces any
+/// defer and clears an old skip.
+pub fn skip(t: Trust, u: Update) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = directory(t, u)?
+    let old = load_settings(t)?
+    if old.channel != u.channel() { fail Error.Changed }
+    let next = Settings {
+        skipped: .Some(Skip { channel: u.channel(), build: u.build() }),
+        deferred: .None, ..old
+    }
+    save_settings(t, next)?
+    next
+}
+
+/// Durable "remind me later" preference for the exact channel and build.
+/// `defer` is a language keyword, so the operation is `defer_offer`. A zero
+/// duration clears the defer; overflow saturates to the maximum timestamp.
+pub fn defer_offer(t: Trust, u: Update, now: u64, seconds: u64) -> Settings needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = directory(t, u)?
+    let old = load_settings(t)?
+    let ch = u.channel()
+    if old.channel != ch { fail Error.Changed }
+    let build = u.build()
+    let skipped: Option<Skip> = match old.skipped {
+        .Some(sk) => if sk.channel == ch && sk.build == build { .None } else { .Some(sk) }
+        .None => .None
+    }
+    let deferred: Option<Defer> = if seconds == 0 {
+        .None
+    } else {
+        let until = if seconds > std.u64.MAX - now { std.u64.MAX } else { now + seconds }
+        .Some(Defer { channel: ch, build, until })
+    }
+    let next = Settings { skipped, deferred, ..old }
+    save_settings(t, next)?
+    next
+}
+
+/// Whether a verified offer should be presented now: it must match the
+/// selected channel, not be the exact skipped channel/build, and not be that
+/// exact channel/build's unexpired defer. Automatic opt-out does not hide a
+/// manual check's offer.
+pub fn should_offer(t: Trust, u: Update, now: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = directory(t, u)?
+    let s = load_settings(t)?
+    if u.channel() != s.channel { return false }
+    let skipped = match s.skipped {
+        .Some(sk) => sk.channel == u.channel() && sk.build == u.build()
+        .None => false
+    }
+    if skipped { return false }
+    let deferred = match s.deferred {
+        .Some(d) => d.channel == u.channel() && d.build == u.build() && now < d.until
+        .None => false
+    }
+    !deferred
+}

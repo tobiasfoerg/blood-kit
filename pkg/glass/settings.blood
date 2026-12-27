@@ -1,0 +1,131 @@
+namespace glass
+
+/// Match this width in the host's unified toolbar (zero material when solid).
+pub const SETTINGS_SIDEBAR: f32 = 216.0
+
+/// The host owns history and the current page. Give each detail viewport a stable key.
+pub fn settings_page<Msg>(
+    mut v: ui.View<Msg>, key: str, p: Prefs, title: str, page: str,
+    can_back: bool, can_forward: bool, move back_msg: Msg, move forward_msg: Msg,
+    nav: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> (),
+) {
+    settings_page_with(mut v, key, p, title, page, can_back, can_forward, move back_msg, move forward_msg, SettingsLayout {}, nav, body)
+}
+
+@derive(Copy)
+pub struct SettingsLayout {
+    pub sidebar: f32 = SETTINGS_SIDEBAR
+    pub material: bool = true
+}
+
+/// Keep the material width in sync with the unified toolbar specification.
+pub fn settings_page_with<Msg>(
+    mut v: ui.View<Msg>, key: str, p: Prefs, title: str, page: str,
+    can_back: bool, can_forward: bool, move back_msg: Msg, move forward_msg: Msg,
+    layout: SettingsLayout, nav: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> (),
+) {
+    let panel = color(if p.dark { 0x202020 } else { 0xffffff })
+    let tint = wash(p)
+    let base = v.style(ui.Style { bg: .Some(if solid(p) { panel } else { ui.Color.over_srgb(panel, tint, tint.a) }) })
+    let rail = v.style(ui.Style {
+        bg: .Some(color(if p.dark { 0x292929 } else { 0xededed }).with_alpha(if p.unified && !solid(p) && layout.material { 0.78 } else { 1.0 }))
+    })
+    let root = v.open_row(key, ui.Box { w: .Fill, h: .Fill, style: base })
+    defer v.end(move root)
+    let inset = ui.Insets { left: 10.0, right: 10.0, top: 61.0, bottom: 10.0 }
+    if p.unified {
+        let material = v.open_stack("material", ui.Box { w: .Fixed { pt: layout.sidebar }, h: .Fill })
+        if !solid(p) && layout.material {
+            let hole = v.style(ui.Style { vibrancy: true })
+            v.rect("backing", ui.Box { w: .Fill, h: .Fill, style: hole })
+            v.decorative()
+        }
+        v.col("sidebar", ui.Box { w: .Fill, h: .Fill, style: rail, pad: inset }, nav)
+        v.end(move material)
+    } else {
+        v.col("sidebar", ui.Box { w: .Fixed { pt: layout.sidebar }, h: .Fill, style: rail, pad: inset }, nav)
+    }
+    let content = v.open_col("content", ui.Box { w: .Fill, h: .Fill })
+    defer v.end(move content)
+    let bar = v.open_row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 53.0 }, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let capsule = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(color(if p.dark { 0x343434 } else { 0xfafafa }))
+        border: .Some(color(line(p)))
+        border_w: if p.high_contrast { 1.0 } else { 0.5 }
+    })
+    let history = v.open_row("history", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, style: capsule, align: .Center })
+    history_button(mut v, "back", p, "Back", "chevron.left", can_back, move back_msg)
+    let rule = v.style(ui.Style { bg: .Some(color(line(p))) })
+    v.rect("separator", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 20.0 }, style: rule })
+    v.decorative()
+    history_button(mut v, "forward", p, "Forward", "chevron.right", can_forward, move forward_msg)
+    v.end(move history)
+    heading(mut v, "title", p, title)
+    v.end(move bar)
+    v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 0.5 }, style: rule })
+    v.decorative()
+    v.scroll(page, ui.Box {
+        w: .Fill, h: .Fill, gap: 10.0
+        pad: ui.Insets { top: 11.5, left: 20.0, right: 20.0, bottom: 20.0 }
+    }, body)
+}
+
+priv fn history_button<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, icon: str, enabled: bool, move msg: Msg) {
+    let group = v.open_stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fill })
+    defer v.end(move group)
+    let fg = color(ink(p))
+    let style = v.style(ui.Style {
+        corners: .Capsule
+        color: .Some(ui.Color.clear())
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(fg.with_alpha(if enabled { 0.08 } else { 0.0 }))
+        border: .Some(ui.Color.clear())
+        border_w: if p.high_contrast { 2.0 } else { 1.5 }
+        pressed_border: .Some(color(focus(p)))
+        focus_for: v.scope_id().child("action")
+    })
+    v.button_box("action", label, .Fill, .Fill, style, move msg)
+    if !enabled { v.describe(ui.DISABLED, "") }
+    v.system_symbol("icon", icon, 36.0, 15.0, 1, .Color { color: fg.with_alpha(if enabled { 1.0 } else if p.high_contrast { 0.65 } else { 0.32 }) })
+    v.decorative()
+}
+
+priv fn settings_destination<Msg>(mut v: ui.View<Msg>, item: Item, p: Prefs, selected: bool, move msg: Msg) {
+    let fg = color(if selected { selection_foreground(p) } else { ink(p) })
+    let bg = color(selection(p)).with_alpha(if selected { 1.0 } else { 0.0 })
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Left)
+        pad: ui.Insets { left: 39.0, right: 8.0, top: 8.0, bottom: 8.0 }
+        radius: 8.0
+        bg: .Some(bg)
+        hover_bg: .Some(if selected || !item.enabled { bg } else { fg.with_alpha(0.08) })
+        color: .Some(fg)
+        // Only accessibility selection cues draw a stroke, independent of focus.
+        border: .Some(if selected && (p.differentiate || p.high_contrast) { fg } else { ui.Color.clear() })
+        border_w: if p.high_contrast { 2.0 } else { 1.5 }
+        opacity: if item.enabled { 1.0 } else { 0.58 }
+    })
+    let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    v.button_box("action", item.label, .Fill, .Fill, style, move msg)
+    v.describe(if item.enabled { flags } else { flags | ui.DISABLED }, "")
+    // Key routes attach to the action before its decorative tile is emitted.
+}
+
+priv fn destination_icon<Msg>(mut v: ui.View<Msg>, name: str, enabled: bool) {
+    let rgb: u32 = match name {
+        "gear" | "gearshape" | "gearshape.fill" => 0x8e8e93
+        "bell" | "bell.fill" | "calendar" => 0xe84545
+        "paintpalette" | "paintpalette.fill" => 0x8454cf
+        "lock.shield" | "lock.shield.fill" => 0x348b54
+        _ => 0x347deb
+    }
+    let tile = v.style(ui.Style { bg: .Some(color(rgb)), radius: 5.0, opacity: if enabled { 1.0 } else { 0.55 } })
+    v.row("tile", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+        v.decorative()
+        v.stack("background", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: tile }) { mut v =>
+            v.system_symbol("symbol", if name.is_empty() { "circle.fill" } else { name }, 20.0, 13.0, 1, .Color { color: color(0xffffff) })
+            v.decorative()
+        }
+    }
+}

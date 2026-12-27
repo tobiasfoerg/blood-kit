@@ -1,0 +1,144 @@
+namespace updater
+
+pub enum Status { NotDue, Current, Suppressed, Available(Update) }
+
+pub enum Preference { Launch, Automatic(bool), ChannelChoice(Channel, bool), SkipBuild(Update), Later(Update, u64) }
+
+/// Serialize preference changes with checks and supervisor ownership.
+pub fn configure(t: Trust, change: Preference, now: u64) -> Settings
+    needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = acquire(t)?
+    defer Native.close(fd)
+    match change {
+        .Launch => launch(t, now)?
+        .Automatic(on) => set_automatic(t, on, now)?
+        .ChannelChoice(channel, confirmed) => choose_channel(t, channel, confirmed, now)?
+        .SkipBuild(u) => skip(t, u)?
+        .Later(u, seconds) => defer_offer(t, u, now, seconds)?
+    }
+}
+
+/// Race only the blocking system lookup against the caller's deadline.
+/// The returned records are private to one request. TLS still matches the
+/// original hostname. No fallback to a blocking lookup in the UI process.
+priv fn resolve_request(a: App, origin: str, timeout_ms: u64) -> (str, Vec<str>, u64)
+    needs { Native, std.sys.Clock } fails { TransportError } {
+    validate_limits(1, timeout_ms)?
+    let (host, _) = validate_origin(origin)?
+    let start = std.sys.Clock.now()
+    let span = timeout_ms * 1000000
+    let deadline = if start > std.u64.MAX - span { std.u64.MAX } else { start + span }
+    check_state(deadline)?
+    let pair = [0i32; 2]
+    if Native.resolve(a.bundle, a.team, host, mut pair) != 1 { fail TransportError.Dns }
+    defer Native.reap(pair[0], pair[1])
+    let bytes = std.bytes.Bytes.zeroed(4096)
+    let used: u64 = 0
+    loop {
+        check_state(deadline)?
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail TransportError.Timeout }
+        let ms = std.num.min<u64>((deadline - now) / 1000000, 50)
+        if ms == 0 { fail TransportError.Timeout }
+        let got = Native.read(pair[0], mut bytes.slice_mut(used, 4096), ms.to_i32())
+        if got == -2 { continue }
+        if got < 0 { fail TransportError.Dns }
+        if got == 0 { break }
+        used += got.to_u64()
+        if used >= 4096 { fail TransportError.Dns }
+    }
+    let text = std.text.from_utf8_slice(bytes.view_range(0, used)) ?? fail TransportError.Dns
+    let records = std.json.decode<Vec<str>>(text) ?? fail TransportError.Dns
+    let now = std.sys.Clock.now()
+    if now >= deadline || deadline - now < 1000000 { fail TransportError.Timeout }
+    (host, records, (deadline - now) / 1000000)
+}
+
+/// One bounded object: 64 raw Ed25519 signature bytes then the exact JSON.
+priv fn latest(a: App, channel: Channel, timeout_ms: u64) -> Update
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Error, TransportError } {
+    let origin = feed_origin(a.trust, channel, .Check)?
+    let path = if channel == .Dev { "/updates/dev/latest.bin" } else { "/updates/stable/latest.bin" }
+    let (host, records, remaining) = resolve_request(a, origin, timeout_ms)?
+    let body = provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set(host, records)
+        feed(origin, path, FEED_MAXIMUM, remaining)?
+    }
+    if body.len() <= 64 { fail Error.InvalidMetadata }
+    let bytes = body.view_of()
+    authenticate(a.trust, channel, bytes[64..], bytes[0..64])?
+}
+
+/// Run on an app worker. now is Unix seconds, timeout_ms bounds each request.
+pub fn poll(a: App, trigger: Trigger, consent: Consent, now: u64, timeout_ms: u64) -> Status
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Error, TransportError, std.sys.IoError } {
+    if consent != .Check { fail Error.NoConsent }
+    let fd = acquire(a.trust)?
+    defer Native.close(fd)
+    if !begin_check(a.trust, trigger, consent, now)? { return .NotDue }
+    let channel = settings(a.trust)?.channel
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    let u = latest(a, channel, timeout_ms)?
+    if u.build() == a.installed { return .Current }
+    let _ = transaction(a, u)?
+    if !should_offer(a.trust, u, now)? { return .Suppressed }
+    .Available(move u)
+}
+
+priv fn refresh(a: App, u: Update, now: u64, timeout_ms: u64)
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Error, TransportError, std.sys.IoError } {
+    let _ = directory(a.trust, u)?
+    let _ = transaction(a, u)?
+    if !should_offer(a.trust, u, now)? { fail Error.Changed }
+    if !valid_app(a) { fail Error.InvalidIdentity }
+    if latest(a, u.channel, timeout_ms)?.fingerprint != u.fingerprint { fail Error.Changed }
+}
+
+/// Called only under the store lock, after refresh. A pending exchange
+/// owns its backup even when the next offer has a different fingerprint.
+priv fn clear_downloads(root: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if load(root)? is .Some(tx) && pending_phase(tx.phase) { fail Error.Conflict }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    for entry in std.sys.Fs.list(root)? {
+        if entry.name.len() == 64 && std.enc.is_lower_hex(entry.name) {
+            if Native.cleanup(root, entry.name) != 1 { fail Error.UnsafeStorage }
+        }
+    }
+}
+
+pub fn fetch(a: App, u: Update, consent: Consent, now: u64, timeout_ms: u64,
+    progress: |u64, u64| -> bool)
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Error, TransportError, std.sys.IoError } {
+    if consent != .Download { fail Error.NoConsent }
+    let fd = acquire(a.trust)?
+    defer Native.close(fd)
+    refresh(a, u, now, timeout_ms)?
+    let dir = directory(a.trust, u)?
+    let hash = std.enc.hex_32(u.fingerprint)
+    clear_downloads(store(a.trust))?
+    std.sys.Fs.make_dir_all(dir)?
+    errdefer { let _ = Native.cleanup(store(a.trust), hash) }
+    let (host, records, remaining) = resolve_request(a, u.origin(), timeout_ms)?
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set(host, records)
+        to_file(u.origin(), u.artifact(), std.path.join(dir, "payload.part"), u.size(), remaining,
+            |received, _| progress(received, u.size()))?
+    }
+    verify_file(dir, u.size(), a.trust.maximum, u.digest)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+pub fn install(a: App, u: Update, consent: Consent, now: u64, timeout_ms: u64,
+    lifecycle: |Event| -> ServiceState) -> Outcome
+    needs { Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Error, TransportError, std.sys.IoError } {
+    if consent != .InstallAndRestart { return .Declined }
+    let fd = acquire(a.trust)?
+    defer Native.close(fd)
+    refresh(a, u, now, timeout_ms)?
+    handoff(a, u, fd, lifecycle)?
+}

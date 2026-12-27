@@ -1,0 +1,96 @@
+namespace updater
+
+// Only the one-shot helper owns inherited control descriptors and swap state.
+pub service Helper {
+    fn receive(mut bytes: [u8]) -> u64
+    fn answer(data: str) -> i32
+    fn authorize(app: str, stage: str, root: str, team: str, cli: str, guard: str) -> i32
+    fn wait() -> i32
+    fn exchange(restore: i32) -> i32
+    fn launch(timeout_ms: u64) -> i32
+    fn commit() -> i32
+}
+
+/// One executable, two one-shot roles. The resolver never installs; the
+/// installer has no network operations. Neither takes paths on the CLI.
+pub fn run_helper(args: [str]) -> u8 needs { Helper, Native, std.sys.Fs, std.sys.Dns } {
+    if args.len() != 1 { return 1u8 }
+    let buf = [0u8; 65536]
+    let n = Helper.receive(mut buf)
+    if n == 0 || n > 65536 { return 1u8 }
+    let json = std.text.from_utf8_slice(buf[0..n]) ?? return 2u8
+    if args[0] == "--blood-update-dns" {
+        if n > 253 { return 2u8 }
+        let ips = std.sys.Dns.resolve(json) ?? return 3u8
+        return if Helper.answer(std.json.encode(ips)) == 1 { 0u8 } else { 4u8 }
+    }
+    if args[0] != "--blood-update-supervisor" { return 1u8 }
+    let plan = std.json.decode<Ticket>(json) ?? return 3u8
+    supervise(plan) ?? 4u8
+}
+
+priv fn supervise(plan: Ticket) -> u8 needs { Helper, Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if plan.key.len() != 64 || plan.signature.len() != 128 { return 5u8 }
+    let key = [0u8; 32]
+    let sig = [0u8; 64]
+    let _ = std.enc.hex_decode(plan.key, mut key) ?? return 5u8
+    let _ = std.enc.hex_decode(plan.signature, mut sig) ?? return 5u8
+    let a = App {
+        bundle: plan.bundle.clone(), installed: plan.previous, team: plan.team.clone()
+        cli: plan.cli.clone(), service_lock: plan.guard.clone(), health_ms: plan.health_ms
+        trust: Trust {
+            root: plan.root.clone(), maximum: plan.maximum, app_id: plan.app.clone()
+            public_key: key, stable_origin: plan.origin.clone()
+            dev_origin: if plan.dev { .Some(plan.origin.clone()) } else { .None }
+        }
+    }
+    let u = authenticate(a.trust, if plan.dev { .Dev } else { .Stable }, plan.raw, sig)?
+    let stage_path = candidate(a, u)?
+    let root = store(a.trust)
+    if !identity(a, a.bundle, a.installed) || !matches_offer(a, stage_path, u) { return 6u8 }
+    if Helper.authorize(a.bundle, stage_path, root, a.team, a.cli, a.service_lock) != 1 { return 7u8 }
+    let base = transaction(a, u)?
+    let tx = Record { before: parse_digest(plan.before)?, after: parse_digest(plan.after)?, ..base }
+    if image(a.bundle)? != tx.before || image(stage_path)? != tx.after { return 9u8 }
+    // Fail on an unwritable journal while the original UI can still respond.
+    save(root, tx)?
+    if Helper.wait() != 1 {
+        save(root, Record { phase: .Aborted, ..tx })?
+        return 8u8
+    }
+    if !exact(a, a.bundle, a.installed, tx.before) { return 9u8 }
+    if !exact(a, stage_path, tx.candidate, tx.after) { return relaunch_previous(a, tx, .Aborted) }
+    let swapped = Helper.exchange(0)
+    if swapped != 1 && exact(a, a.bundle, a.installed, tx.before) {
+        return relaunch_previous(a, tx, .Aborted)
+    }
+    if !exact(a, stage_path, tx.previous, tx.before) { return 11u8 }
+    let recorded: Option<()> = try save(root, Record { phase: .Replaced, ..tx })
+    if swapped == 1 && recorded.is_some() && exact(a, a.bundle, tx.candidate, tx.after) {
+        let healthy = Helper.launch(a.health_ms)
+        if healthy < 0 { return 12u8 }
+        if healthy == 1 {
+            if !exact(a, a.bundle, tx.candidate, tx.after) { return 12u8 }
+            // A lost receipt leaves Replaced fenced. The replacement alone
+            // removes the backup after durable commit and lock transfer.
+            save(root, Record { phase: .Healthy, ..tx })?
+            if Helper.commit() != 1 { return 13u8 }
+            return 0u8
+        }
+    }
+    // A failed exchange must never allow startup to bless a rejected child.
+    save(root, Record { phase: .Restoring, ..tx })?
+    if !exact(a, stage_path, tx.previous, tx.before) { return 14u8 }
+    let restored = Helper.exchange(1)
+    if restored != 1 && !exact(a, a.bundle, tx.previous, tx.before) { return 14u8 }
+    relaunch_previous(a, tx, .RolledBack)
+}
+
+priv fn relaunch_previous(a: App, tx: Record, phase: Phase) -> u8 needs { Helper, Native, std.sys.Fs } {
+    if !exact(a, a.bundle, a.installed, tx.before) { return 15u8 }
+    let persisted: Option<()> = try save(store(a.trust), Record { phase, ..tx })
+    if Helper.launch(a.health_ms) != 1 { return 16u8 }
+    if persisted.is_none() { return 19u8 }
+    if Helper.commit() != 1 { return 17u8 }
+    0u8
+}

@@ -1,0 +1,19 @@
+namespace updater
+
+test "app identity requires the canonical updater helper path" {
+    provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("kit-helper-identity")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let app = std.r#test.TempDir.join(td, "Synthetic.app")?
+        let contents = std.path.join(app, "Contents")
+        let helpers = std.path.join(contents, "Helpers")
+        std.sys.Fs.make_dir_all(std.path.join(contents, "MacOS"))?
+        std.sys.Fs.write(std.path.join(contents, "Info.plist"), b"synthetic")?
+
+        assert Native.identity(app, "org.example.synthetic", "ABCDEFGHIJ", 1) == 0
+        std.sys.Fs.make_dir_all(helpers)?
+        assert Native.identity(app, "org.example.synthetic", "ABCDEFGHIJ", 1) == 0
+        std.sys.Fs.write(std.path.join(helpers, "BloodUpdater"), b"synthetic")?
+        assert Native.identity(app, "org.example.synthetic", "ABCDEFGHIJ", 1) == 0
+    }
+}

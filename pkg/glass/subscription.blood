@@ -1,0 +1,29 @@
+namespace glass
+
+/// One owner per process. Call on the main thread before the first draw and
+/// on every subscription message. Close Runner before calling watch_stop().
+/// A failed read must never reset a previously sampled accessibility option.
+pub fn refresh(mut fd: i32, previous: Prefs) -> Prefs needs { GlassMac } {
+    if fd < 0i32 {
+        fd = watch_start()
+    } else if watch_drain() < 0i32 {
+        // Let Runner retire its old watch before trying to acquire a new one.
+        fd = -1i32
+    }
+    let fresh = snapshot()
+    if !fresh.system_colors {
+        // The retry timer replaces the fd subscription. Retire this
+        // generation too, so no callbacks accumulate on an unwatched pipe.
+        if fd >= 0i32 { watch_stop() }
+        fd = -1i32
+        return previous
+    }
+    fresh
+}
+
+/// A failed watch or snapshot would otherwise leave the window frozen at
+/// launch values. Retry only while degraded; healthy windows are event-driven.
+pub fn subscribe<Win, Msg>(mut sh: ui.app.Shell<Win, Msg>, fd: i32, move msg: Msg) {
+    if fd >= 0i32 { sh.fd(fd, move msg) }
+    else { sh.every("glass.retry", std.time.millis(2000), move msg) }
+}

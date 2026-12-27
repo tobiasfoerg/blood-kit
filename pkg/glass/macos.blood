@@ -1,0 +1,151 @@
+/// Read-only macOS host adapter mapping AppKit display preferences into
+/// `glass.Prefs`. All bridge operations are main-thread snapshots. Nothing
+/// writes user preferences or system settings.
+///
+/// The native implementation is a Blood service (`MacHost`) provided by
+/// `GlassMacLive` and grouped in the public `GlassMac` bundle. Roots keep
+/// wiring it with `provide { glass.GlassMac }`, and helpers ask
+/// `needs { glass.GlassMac }`; no C ABI or `@export` symbols are involved.
+namespace glass
+
+/// `glass.mac_flags` bit layout returned by the native AppKit bridge in `macos_native.blood`.
+pub const FLAG_DARK: u64 = 1u64
+pub const FLAG_REDUCE_MOTION: u64 = 2u64
+pub const FLAG_REDUCE_TRANSPARENCY: u64 = 4u64
+pub const FLAG_INCREASE_CONTRAST: u64 = 8u64
+pub const FLAG_DIFFERENTIATE: u64 = 16u64
+pub const FLAG_AVAILABLE: u64 = 0x80000000_00000000u64
+
+/// Returned by the native bridge when a color cannot be resolved.
+pub const RGB_UNAVAILABLE: u32 = 0xFFFFFFFFu32
+
+/// Direct Blood raw snapshot helpers over the `GlassMac` bundle. These replace
+/// the former extern-service calls without any C entry point.
+pub fn mac_flags() -> u64 needs { GlassMac } {
+    MacHost.flags()
+}
+
+pub fn mac_accent_rgb() -> u32 needs { GlassMac } {
+    MacHost.accent_rgb()
+}
+
+pub fn mac_focus_rgb() -> u32 needs { GlassMac } {
+    MacHost.focus_rgb()
+}
+
+pub fn mac_selection_rgb() -> u32 needs { GlassMac } {
+    MacHost.selection_rgb()
+}
+
+pub fn mac_selection_foreground_rgb() -> u32 needs { GlassMac } {
+    MacHost.selection_foreground_rgb()
+}
+
+pub fn mac_highlight_rgb() -> u32 needs { GlassMac } {
+    MacHost.highlight_rgb()
+}
+
+pub fn mac_highlight_foreground_rgb() -> u32 needs { GlassMac } {
+    MacHost.highlight_foreground_rgb()
+}
+
+/// Captures one main-thread snapshot; `out` receives six RGB slots.
+pub fn mac_snapshot(mut out: [u32]) -> u64 needs { GlassMac } {
+    MacHost.snapshot(mut out)
+}
+
+priv fn option_rgb(rgb: u32) -> Option<u32> {
+    if rgb == RGB_UNAVAILABLE { .None } else { .Some(rgb & 0x00ff_ffffu32) }
+}
+
+/// Map the legacy four arguments into `glass.Prefs` without touching
+/// any global. The six-color fields and `system_colors` stay at their defaults.
+///
+/// An unavailable snapshot (off-main-thread or failed AppKit read) returns the
+/// pure `Prefs` defaults. Individual unresolved colors become `.None` so the
+/// pure palette falls back independently for accent, focus and selection.
+pub fn map(flags: u64, accent_rgb: u32, focus_rgb: u32, selection_rgb: u32) -> Prefs {
+    if (flags & FLAG_AVAILABLE) == 0u64 {
+        return Prefs {}
+    }
+    Prefs {
+        dark: (flags & FLAG_DARK) != 0u64
+        high_contrast: (flags & FLAG_INCREASE_CONTRAST) != 0u64
+        reduced_motion: (flags & FLAG_REDUCE_MOTION) != 0u64
+        differentiate: (flags & FLAG_DIFFERENTIATE) != 0u64
+        opaque: (flags & FLAG_REDUCE_TRANSPARENCY) != 0u64
+        accent_rgb: option_rgb(accent_rgb)
+        focus_rgb: option_rgb(focus_rgb)
+        selection_rgb: option_rgb(selection_rgb)
+    }
+}
+
+/// Map one complete native snapshot into `glass.Prefs` without touching any
+/// global. Successful snapshots set `system_colors = true` so the pure palette
+/// knows the six host colors share one dynamic effective appearance. Unresolved
+/// colors stay `.None` independently. An unavailable snapshot returns the pure
+/// `Prefs` defaults with `system_colors = false`.
+pub fn map_colors(
+    flags: u64,
+    accent_rgb: u32,
+    focus_rgb: u32,
+    selection_rgb: u32,
+    selection_foreground_rgb: u32,
+    highlight_rgb: u32,
+    highlight_foreground_rgb: u32,
+) -> Prefs {
+    if (flags & FLAG_AVAILABLE) == 0u64 {
+        return Prefs {}
+    }
+    Prefs {
+        selection_foreground_rgb: option_rgb(selection_foreground_rgb)
+        highlight_rgb: option_rgb(highlight_rgb)
+        highlight_foreground_rgb: option_rgb(highlight_foreground_rgb)
+        system_colors: true
+        ..map(flags, accent_rgb, focus_rgb, selection_rgb)
+    }
+}
+
+/// Whether the current main-thread AppKit snapshot is available.
+pub fn available() -> bool needs { GlassMac } {
+    (mac_flags() & FLAG_AVAILABLE) != 0u64
+}
+
+/// Read the current macOS appearance, accessibility display options, and six
+/// independent system colors as one snapshot. All colors are resolved under the
+/// same dynamic effective appearance (Auto when no app-wide override exists),
+/// without defaults overrides. Call on the main thread; off-main-thread calls
+/// return `glass.Prefs {}`.
+pub fn snapshot() -> Prefs needs { GlassMac } {
+    let colors: [u32; 6] = [RGB_UNAVAILABLE; 6]
+    let flags = mac_snapshot(mut colors)
+    map_colors(
+        flags,
+        colors[0u64],
+        colors[1u64],
+        colors[2u64],
+        colors[3u64],
+        colors[4u64],
+        colors[5u64],
+    )
+}
+
+/// Install the process-wide main-thread observers and return the readable side
+/// of a non-blocking self-pipe. Returns `-1` when called off the main thread or
+/// if AppKit/pipe setup fails. Idempotent while already started.
+pub fn watch_start() -> i32 needs { GlassMac } {
+    MacHost.watch_start()
+}
+
+/// Drain pending wakeup bytes after a readable file-descriptor notification.
+/// Returns the number of bytes drained, or `-1` off-main, when inactive, or
+/// after a hard read error. A failed pipe is retired before returning.
+pub fn watch_drain() -> i32 needs { GlassMac } {
+    MacHost.watch_drain()
+}
+
+/// Remove observers and close the self-pipe. Idempotent. Call on the main thread
+/// after the UI runner has closed its own descriptor watch.
+pub fn watch_stop() needs { GlassMac } {
+    MacHost.watch_stop()
+}

@@ -1,0 +1,331 @@
+namespace glass
+
+/// Space kept between a revealed control and its scroll viewport edge.
+priv const REVEAL_MARGIN: f32 = 4.0
+
+/// Vertical travel available inside scroll node `i` on the current frame.
+priv fn scroll_most(decl: ui.engine.Decl, laid: ui.engine.Laid, i: u64) -> f32 {
+    if i >= laid.target.len() || i >= decl.len() { return 0.0 }
+    let view = ui.engine.scroll_viewport_h(decl, i, laid.target[i])
+    if !(view > 0.0) { return 0.0 }
+    let content = ui.engine.content_h_laid(decl, i, laid.target)
+    ui.nonneg_f32(content - view)
+}
+
+/// Scroll every enclosing vertical `View.scroll` region so `id` is visible in
+/// the next frame. Does not move focus by itself. Returns true when a scroll
+/// offset changed.
+pub fn reveal<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let decl = w.slab.v.decl
+    let laid = w.slab.laid
+    let shown = w.slab.shown
+    let .Some(label) = decl.find(id) else { return false }
+    let node = label.to_u64()
+    if node >= shown.id.len() || shown.id[node] != id { return false }
+    if node >= laid.target.len() { return false }
+    let rect = shown.presented[node]
+    let target_h = rect.h
+    let target_y = rect.y
+    let moved = false
+    let parent_start = decl.parent[node]
+    loop (parent: u32 = parent_start) {
+        if parent == ui.NO_NODE { break () }
+        let a = parent.to_u64()
+        if a >= decl.len() { break () }
+        if decl.kind[a] is .Scroll && a < shown.id.len() && a < laid.target.len() {
+            let sr = shown.presented[a]
+            let view_h = ui.engine.scroll_viewport_h(decl, a, sr)
+            if view_h > 0.0 {
+                let bw = ui.nonneg_f32(shown.style[a].border_w)
+                let top = sr.y + bw
+                let bottom = top + view_h
+                let margin = std.num.min<f32>(REVEAL_MARGIN, view_h * 0.25)
+                let lo = top + margin
+                let hi = bottom - margin
+                let delta: f32 = if target_h >= hi - lo {
+                    target_y - lo
+                } else if target_y < lo {
+                    target_y - lo
+                } else if target_y + target_h > hi {
+                    (target_y + target_h) - hi
+                } else {
+                    0.0
+                }
+                if delta != 0.0 {
+                    let scroll_id = decl.id[a]
+                    let before = w.eph.scroll_of(scroll_id)
+                    let most = scroll_most(decl, laid, a)
+                    let _ = w.eph.scroll_by(scroll_id, delta, most, w.now_ns)
+                    let after = w.eph.scroll_of(scroll_id)
+                    let applied = after - before
+                    if applied != 0.0 {
+                        target_y -= applied
+                        moved = true
+                    }
+                }
+            }
+        }
+        continue(decl.parent[a])
+    }
+    moved
+}
+
+/// Reveal `id` and queue it for focus on the next `Scene.step*`. Clears any
+/// previous focused control first so a successful reveal transfers focus
+/// cleanly. Returns true when the focus request was queued.
+pub fn reveal_focus_to<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    let .Some(right) = w.authority.right(id.bits) else { return false }
+    if !right.enabled { return false }
+    let visible = w.control(id) is .Some(_)
+    if !reveal(mut w, id) && !visible { return false }
+    if w.eph.focus != id {
+        if !w.eph.focus.is_none() {
+            let _ = w.eph.focus_to(ui.Id.none())
+        }
+        w.pending_focus = .Some(right.target)
+        w.pending = w.pending.join(ui.engine.FrameKind.Paint)
+    }
+    true
+}
+
+/// Reveal the control a queued `Cmds.focus` is waiting for. Call after
+/// dispatching input and before the next `Scene.step*`.
+pub fn reveal_pending<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let .Some(target) = w.pending_focus else { return false }
+    reveal(mut w, ui.Id { bits: target.owner.key })
+}
+
+/// Reveal the currently focused control, e.g. after a window resize or a
+/// layout change moved it below or above its scroll viewport.
+pub fn reveal_focus<Msg>(mut w: ui.Scene<Msg>) -> bool {
+    let id = w.eph.focus
+    if id.is_none() { return false }
+    reveal(mut w, id)
+}
+
+/// Scroll the focused control's enclosing scroll viewport by about one page.
+/// Returns true when the offset changed.
+pub fn scroll_focused_page<Msg>(mut w: ui.Scene<Msg>, forward: bool) -> bool {
+    let id = w.eph.focus
+    if id.is_none() { return false }
+    let decl = w.slab.v.decl
+    let laid = w.slab.laid
+    let shown = w.slab.shown
+    let .Some(label) = decl.find(id) else { return false }
+    let node = label.to_u64()
+    if node >= decl.len() { return false }
+    loop (parent: u32 = decl.parent[node]) {
+        if parent == ui.NO_NODE { return false }
+        let a = parent.to_u64()
+        if a >= decl.len() { return false }
+        if decl.kind[a] is .Scroll && a < shown.id.len() && a < laid.target.len() {
+            let view_h = ui.engine.scroll_viewport_h(decl, a, shown.presented[a])
+            if view_h > 0.0 {
+                let step = std.num.max<f32>(40.0, view_h * 0.85)
+                let delta = if forward { step } else { -step }
+                let scroll_id = decl.id[a]
+                let before = w.eph.scroll_of(scroll_id)
+                let most = scroll_most(decl, laid, a)
+                let _ = w.eph.scroll_by(scroll_id, delta, most, w.now_ns)
+                let after = w.eph.scroll_of(scroll_id)
+                if after != before { return true }
+            }
+            return false
+        }
+        continue(decl.parent[a])
+    }
+    false
+}
+
+/// Whether a node is a keyboard Tab stop, including controls currently
+/// clipped outside a scroll viewport.
+priv fn tab_candidate(decl: ui.engine.Decl, i: u64) -> bool {
+    let k = decl.kind[i]
+    if k is .Scroll { return false }
+    if k is .Button { return true }
+    if decl.msg[i] is .Some(_) { return true }
+    for m in decl.marks {
+        if m.node.to_u64() == i && (m.draggable || m.input_handler) { return true }
+    }
+    false
+}
+
+priv fn logical_tabs(decl: ui.engine.Decl, authority: ui.authority.ControlRegistry) -> Vec<ui.Id> {
+    let out = Vec.new<ui.Id>()
+    let n = decl.len()
+    let disabled_until: u64 = 0
+    let mark_ix: u64 = 0
+    for i in 0..n {
+        while mark_ix < decl.marks.len() && decl.marks[mark_ix].node.to_u64() == i {
+            let m = decl.marks[mark_ix]
+            if i >= disabled_until && (m.flags & ui.DISABLED) != 0 {
+                disabled_until = decl.end[i].to_u64()
+            }
+            mark_ix += 1
+        }
+        if i < disabled_until || !tab_candidate(decl, i) { continue }
+        let id = decl.id[i]
+        let ok = match authority.right(id.bits) {
+            .Some(r) => r.enabled
+            .None => false
+        }
+        if ok { out.push(id) }
+    }
+    out
+}
+
+/// Logical Tab traversal over declared enabled controls, including controls
+/// clipped outside scroll viewports. When the next/previous control is not
+/// reachable in the current frame, scrolls it into view and queues focus for
+/// the next step; returns true so the caller can step instead of passing this
+/// key to `Scene.input_with`. When both the current and target controls are
+/// visible, returns false so native Blood Tab runs unchanged.
+pub fn reveal_tab<Msg>(mut w: ui.Scene<Msg>, reverse: bool) -> bool {
+    if w.routing.displayed.top_modal is .Some(_) { return false }
+    let ids = logical_tabs(w.slab.v.decl, w.authority)
+    let current = w.eph.focus
+    let target = next_tab(ids, current, reverse)
+    if target.is_none() || target == current { return false }
+    if w.control(target).is_some() && (current.is_none() || w.control(current).is_some()) { return false }
+    reveal_focus_to(mut w, target)
+}
+
+priv fn next_tab(ids: [ui.Id], current: ui.Id, reverse: bool) -> ui.Id {
+    if ids.is_empty() { return ui.Id.none() }
+    let at = ids.len()
+    for i in 0..ids.len() {
+        if ids[i] == current { at = i; break }
+    }
+    let target_ix = if at == ids.len() {
+        if reverse { ids.len() - 1 } else { 0 }
+    } else if reverse {
+        if at == 0 { ids.len() - 1 } else { at - 1 }
+    } else {
+        (at + 1) % ids.len()
+    }
+    ids[target_ix]
+}
+
+/// Runner can dispatch multiple keys before the next layout. Track the
+/// committed order per window and submit focus effects in event order.
+pub struct Traversal {
+    priv order: Vec<ui.Id> = []
+    priv current: ui.Id = ui.Id.none()
+    priv destination: ui.Id = ui.Id.none()
+    priv follow: ui.Id = ui.Id.none()
+    priv check_size: bool = false
+    priv width: f32 = 0.0
+    priv height: f32 = 0.0
+}
+
+pub fn Traversal.new() -> Traversal { Traversal {} }
+
+pub fn Traversal.tab<Msg>(mut t: Traversal, reverse: bool, mut cmds: ui.Cmds<Msg>) {
+    let from = if t.destination.is_none() { t.current } else { t.destination }
+    let target = next_tab(t.order, from, reverse)
+    if target.is_none() { return }
+    t.focus(target, mut cmds)
+}
+
+/// Keep programmatic focus changes in the same order as queued Tab keys.
+pub fn Traversal.focus<Msg>(mut t: Traversal, target: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    t.destination = target
+    cmds.focus(target)
+}
+
+pub fn tab_keys<Msg>(mut v: ui.View<Msg>, send: |bool| -> Msg) {
+    v.key(.Tab, ui.Mods {}, send(false))
+    v.key(.Tab, ui.Mods { shift: true }, send(true))
+}
+
+pub fn Traversal.finish<Msg>(mut t: Traversal, mut scene: ui.Scene<Msg>) -> bool {
+    let size = scene.vp()
+    let resized = size.w != t.width || size.h != t.height
+    t.width = size.w
+    t.height = size.h
+    let recheck = t.check_size
+    // A resize event can precede the layout that reflects the new viewport.
+    t.check_size = resized && !scene.focused().is_none()
+    t.current = scene.focused()
+    t.order = if scene.routing.displayed.top_modal.is_some() { [] } else { logical_tabs(scene.slab.v.decl, scene.authority) }
+    if !t.destination.is_none() {
+        let id = t.destination
+        t.destination = ui.Id.none()
+        // Clearing a filter can move the selected row on the next draw.
+        // Recheck the new layout once, without overriding newer focus.
+        if !t.current.is_none() && t.current != id {
+            t.follow = ui.Id.none()
+            return reveal_pending(mut scene)
+        }
+        t.follow = id
+        let _ = reveal_focus_to(mut scene, id)
+        return true
+    }
+    let follow = t.follow
+    t.follow = ui.Id.none()
+    if !follow.is_none() && t.current.is_none() && reveal_focus_to(mut scene, follow) { return true }
+    let check_focus = recheck || resized || (!follow.is_none() && t.current == follow)
+    reveal_pending(mut scene) || (check_focus && reveal_focus(mut scene)) || t.check_size
+}
+
+pub fn Traversal.after_turn<Win: std.Eq, Msg>(mut t: Traversal, mut runner: ui.app.Runner<Win, Msg>, id: Win) {
+    let .Some(index) = runner.find_slot(id) else { return }
+    let lease = runner.take_slot(index)
+    if move lease is .Some(slot) {
+        let dirty = t.finish(mut slot.session.scene)
+        runner.restore_slot(index, move slot)
+        if dirty {
+            runner.invalidate(id)
+            runner.wake_now()
+        }
+    }
+}
+
+/// Drop-in replacement for `Scene.input_with` that adds Glass traversal:
+/// offscreen Tab targets are revealed and focused, PageUp/PageDown scroll the
+/// focused control's viewport, and queued focus requests such as sidebar row
+/// selection scroll their target into view before the next step. Call
+/// `Scene.step*` after this as usual.
+@inline
+pub fn input_with_reveal<A, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    ev: ui.Input,
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    let tab = false
+    let reverse = false
+    let page = 0i8
+    if ev is .Key { key, mods } {
+        if !mods.cmd && !mods.opt && !mods.ctrl {
+            if key is .Tab {
+                tab = true
+                reverse = mods.shift
+            } else if key is .PageDown && !mods.shift {
+                page = 1i8
+            } else if key is .PageUp && !mods.shift {
+                page = -1i8
+            }
+            if tab || page != 0i8 {
+                for binding in w.slab.v.decl.keys {
+                    if binding.key == key && binding.mods == mods && (binding.owner.is_none() || binding.owner == w.focused()) {
+                        tab = false
+                        page = 0i8
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if tab && reveal_tab(mut w, reverse) { return }
+    if page != 0i8 && scroll_focused_page(mut w, page > 0i8) { return }
+    let before_focus = w.eph.focus
+    w.input_with(mut app, ev, draw, on)
+    let _ = reveal_pending(mut w)
+    if w.eph.focus != before_focus {
+        let _ = reveal_focus(mut w)
+    }
+}

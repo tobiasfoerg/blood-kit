@@ -1,0 +1,82 @@
+/// Runnable live starter for Glass. It snapshots macOS
+/// display preferences into `glass.starter.State.prefs`, draws through
+/// `glass.starter.draw`, routes clicks through `glass.starter.on`, and
+/// refreshes on AppKit change notifications via a readable self-pipe watched by
+/// `ui.app.Runner`'s `Shell.fd`. It adds no app-wide appearance override.
+namespace glass_starter
+
+priv enum DesktopMsg {
+    App(glass.starter.Msg)
+    PrefsChanged
+    Tab(bool)
+}
+
+priv struct DesktopState {
+    app: glass.starter.State = glass.starter.State {}
+    fd: i32 = -1i32
+    traversal: glass.Traversal = glass.Traversal.new()
+}
+
+priv fn desktop_draw(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    v.scope("starter", |move inner: glass.starter.Msg| -> DesktopMsg { .App(move inner) }) { mut child =>
+        glass.starter.draw(s.app, mut child)
+    }
+}
+
+priv fn desktop_on(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) needs { glass.GlassMac } {
+    match move msg {
+        .Tab(reverse) => s.traversal.tab(reverse, mut cmds)
+        .App(inner) => {
+            let child = ui.Cmds.new<glass.starter.Msg>()
+            glass.starter.on_in(mut s.app, move inner, mut child, ui.key("starter").child("root"))
+            if s.app.picker.selected == 0 && s.app.prefs.accent_rgb.is_none() {
+                s.app.prefs.accent_rgb = glass.snapshot().accent_rgb
+            }
+            child.drain(|move effect| {
+                cmds.push(ui.Effect.map(move effect, |move m: glass.starter.Msg| -> DesktopMsg { .App(move m) }))
+            })
+        }
+        .PrefsChanged => {
+            let old = s.app.prefs
+            let fresh = glass.refresh(mut s.fd, old)
+            let accent = if s.app.picker.selected == 0 { fresh.accent_rgb } else { old.accent_rgb }
+            s.app.prefs = glass.Prefs { unified: true, accent_rgb: accent, tint_percent: old.tint_percent, ..fresh }
+        }
+    }
+}
+
+priv fn desktop_shell(s: DesktopState, mut sh: ui.app.Shell<ui.app.Main, DesktopMsg>) {
+    let p = s.app.prefs
+    sh.window_with(ui.app.MAIN, "Glass Host", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(724.0, 628.0)
+            min: .Some(ui.app.Size.new(560.0, 360.0))
+            toolbar: .Unified { sidebar_w: if glass.solid(p) { 0.0 } else { glass.SETTINGS_SIDEBAR } }
+        }
+        theme: if p.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        motion: if p.reduced_motion { .Reduced } else { .Full }
+    })
+    glass.subscribe(mut sh, s.fd, .PrefsChanged)
+}
+
+priv fn desktop_runner_draw(_window: ui.app.Main, s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    glass.tab_keys(mut v, |reverse| DesktopMsg.Tab(reverse))
+    desktop_draw(s, mut v)
+}
+
+priv fn desktop_run() -> u8 needs { glass.GlassMac, ui.WindowHost } {
+    let fd = -1i32
+    let initial = glass.refresh(mut fd, glass.Prefs {})
+    defer glass.watch_stop()
+    let r = ui.app.Runner.open<ui.app.Main, DesktopMsg>()
+    defer r.close()
+    let s = DesktopState {
+        app: glass.starter.State { prefs: glass.Prefs { unified: true, ..initial } }
+        fd
+    }
+    while r.next(mut s, desktop_shell, desktop_runner_draw, |mut st: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>| {
+        desktop_on(mut st, move msg, mut cmds)
+    }) { s.traversal.after_turn(mut r, ui.app.MAIN) }
+    if r.has_open_error(ui.app.MAIN) { return 2u8 }
+    0u8
+}

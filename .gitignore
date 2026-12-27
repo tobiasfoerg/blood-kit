@@ -1,9 +1,5 @@
 /target
-/appkit/target
-/appkit/Cargo.lock
-.tear-failures/
 *.log
 .DS_Store
-/node_modules/
-/.vite-hooks/_/
-/.vite/
+.blood/
+/pkg/glass/starter

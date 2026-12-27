@@ -1,0 +1,132 @@
+namespace glass.controls_tests
+
+@derive(Eq, Show, Copy)
+enum Msg { Toggle, Check, Press, Disabled }
+
+@derive(Copy)
+struct State {
+    prefs: glass.Prefs = glass.Prefs {}
+    toggles: u64 = 0
+    checks: u64 = 0
+    presses: u64 = 0
+    disabled: u64 = 0
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 6.0 }) { mut v =>
+        glass.toggle(mut v, "toggle", s.prefs, "Dark appearance", true, true, .Toggle)
+        glass.checkbox(mut v, "check", s.prefs, "Use compact rows", false, true, .Check)
+        glass.button(mut v, "button", s.prefs, "Save", .Primary, true, .Press)
+        glass.button(mut v, "disabled", s.prefs, "Unavailable", .Normal, false, .Disabled)
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Toggle => s.toggles += 1
+        .Check => s.checks += 1
+        .Press => s.presses += 1
+        .Disabled => s.disabled += 1
+    }
+    cmds
+}
+
+priv fn permissions(s: State, mut v: ui.View<Msg>) {
+    glass.section(mut v, "permissions", s.prefs, "", 2) { mut row, index =>
+        if index == 0 {
+            glass.toggle_row_named(mut row, "calendar", s.prefs, "Read", "", "Read calendars", true, true, .Toggle)
+        } else {
+            glass.toggle_row_named(mut row, "tasks", s.prefs, "Read", "Requires permission", "Read reminders", false, false, .Disabled)
+        }
+    }
+}
+
+test "identical switch labels retain distinct accessible names and disabled behavior" {
+    let s = State {}
+    let scene = ui.Scene.open<Msg>(128, 300.0, 160.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, permissions)
+    let root = ui.key("permissions")
+    let first = root.child("calendar").child("action")
+    let second = root.child("tasks").child("action")
+    assert scene.a11y.speak(first).starts_with("Read calendars, ")
+    assert scene.a11y.speak(second).starts_with("Read reminders, ")
+    let .Some(off) = scene.a11y.node(second) else { assert false; return }
+    assert off.role is .Switch && (off.flags & ui.DISABLED) != 0 && (off.flags & ui.CHECKED) == 0
+    let .Some(track) = scene.rect_of(root.child("calendar").child("indicator_row").child("track")) else { assert false; return }
+    assert track.w == 36.0 && track.h == 16.0
+    scene.input_with(mut s, .Activate { id: first }, permissions, update)
+    scene.input_with(mut s, .Activate { id: second }, permissions, update)
+    assert s.toggles == 1 && s.disabled == 0
+}
+
+test "native controls expose state and dispatch only enabled actions" {
+    let app = State {}
+    let w = ui.Scene.open<Msg>(64, 360.0, 180.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+
+    let root = ui.key("root")
+    let toggle_id = root.child("toggle").child("action")
+    let check_id = root.child("check").child("action")
+    let button_id = root.child("button")
+    let disabled_id = root.child("disabled")
+
+    let .Some(toggle_node) = w.a11y.node(toggle_id) else { assert false; return }
+    assert toggle_node.role is .Switch && (toggle_node.flags & ui.CHECKED) != 0
+    let .Some(check_node) = w.a11y.node(check_id) else { assert false; return }
+    assert check_node.role is .Switch && (check_node.flags & ui.CHECKED) == 0
+
+    w.input_with(mut app, .Activate { id: toggle_id }, draw, update)
+    w.input_with(mut app, .Activate { id: check_id }, draw, update)
+    w.input_with(mut app, .Activate { id: button_id }, draw, update)
+    w.input_with(mut app, .Activate { id: disabled_id }, draw, update)
+    assert app.toggles == 1 && app.checks == 1 && app.presses == 1 && app.disabled == 0
+
+    let .Some(disabled_node) = w.a11y.node(disabled_id) else { assert false; return }
+    assert disabled_node.role is .Button && (disabled_node.flags & ui.DISABLED) != 0
+}
+
+priv fn disabled(s: State, mut v: ui.View<Msg>) {
+    glass.settings_page(mut v, "root", s.prefs, "Settings", "detail", false, false,
+        Msg.Disabled, Msg.Disabled, { mut side =>
+            glass.destination(mut side, "row", s.prefs, "Account", false, false, .Disabled)
+        }) { mut body =>
+        glass.checkbox(mut body, "check", s.prefs, "Read", true, false, .Disabled)
+        glass.toggle(mut body, "switch", s.prefs, "Write", false, false, .Disabled)
+        glass.button(mut body, "save", s.prefs, "Save", .Normal, false, .Disabled)
+        glass.picker(mut body, "size", s.prefs, "Size", ["Small"], glass.Picker { open: true }, false, |_| Msg.Disabled)
+        glass.picker(mut body, "empty", s.prefs, "Empty", [], glass.Picker {}, true, |_| Msg.Disabled)
+    }
+}
+
+test "disabled history, navigation and form controls retain roles without activation" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(128, 724.0, 480.0)
+    let sh = ui.Window.headless(.Light)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, disabled)
+    let root = ui.key("root")
+    let history = root.child("content").child("toolbar").child("history")
+    let body = root.child("content").child("detail")
+    let check = body.child("check").child("action")
+    let toggle = body.child("switch").child("action")
+    for id in [history.child("back").child("action"), history.child("forward").child("action"),
+        root.child("sidebar").child("row"), body.child("save"), check, toggle,
+        body.child("size").child("select").child("trigger").child("action"),
+        body.child("empty").child("select").child("trigger").child("action")] {
+        let .Some(n) = w.a11y.node(id) else { assert false; return }
+        assert (n.flags & ui.DISABLED) != 0
+        assert (n.flags & ui.EXPANDED) == 0
+        if id == check || id == toggle { assert n.role is .Switch } else { assert n.role is .Button }
+        assert ((n.flags & ui.CHECKED) != 0) == (id == check)
+        let .Some(rect) = w.rect_of(id) else { assert false; return }
+        let x = rect.x + rect.w * 0.5
+        let y = rect.y + rect.h * 0.5
+        w.input_with(mut s, .Down { x, y }, disabled, update)
+        w.input_with(mut s, .Up { x, y }, disabled, update)
+        w.input_with(mut s, .Activate { id }, disabled, update)
+        w.input_with(mut s, .Focus { id }, disabled, update)
+        w.input_with(mut s, .Key { key: .Space }, disabled, update)
+        assert w.focused() != id && s.disabled == 0
+    }
+}

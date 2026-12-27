@@ -1,0 +1,14 @@
+/// With no arguments this opens the live macOS starter;
+/// `--smoke` runs the headless read-only AppKit snapshot smoke and exits without
+/// creating a window or changing any preference.
+namespace glass_starter
+
+pub fn main() -> u8 {
+    provide { glass.GlassMac, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "--smoke" {
+            return smoke()
+        }
+        desktop_run()
+    }
+}

@@ -1,0 +1,108 @@
+namespace glass.starter
+
+pub enum Msg { Page(u64), Edit(ui.FieldChange), Clear, Back, Forward, Theme(bool), Flip, Marks, Motion, Pick(glass.Pick), Tint(glass.Intensity) }
+
+pub struct State {
+    pub appearance: bool = false
+    pub prefs: glass.Prefs = glass.Prefs {}
+    pub picker: glass.Picker = glass.Picker {}
+    pub intensity: glass.Intensity = .System
+    pub query: ui.TextField = ui.TextField {}
+    pub composition: glass.Composition = glass.Composition.new()
+    pub history: glass.History = glass.History {}
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    glass.settings_page(mut v, "root", p, if s.appearance { "Appearance" } else { "General" },
+        "detail", s.history.can_back(), s.history.can_forward(), Msg.Back, Msg.Forward, { mut side =>
+        let pages = [
+            glass.Item { index: 0, label: "General", enabled: true },
+            glass.Item { index: 1, label: "Appearance", enabled: true },
+        ]
+        glass.settings_navigation(mut side, "nav", p, pages, ["gearshape", "paintpalette"], if s.appearance { 1 } else { 0 }, s.query, s.composition, |move edit| Msg.Edit(move edit), Msg.Clear, |i| Msg.Page(i))
+    }) { mut detail => draw_detail(s, mut detail) }
+}
+
+priv fn draw_detail(s: State, mut detail: ui.View<Msg>) {
+        let p = s.prefs
+        if s.appearance {
+            glass.form(mut detail, "form") { mut fields =>
+                glass.section(mut fields, "display", p, "Appearance", 3) { mut row, index =>
+                    if index == 0 {
+                        glass.toggle(mut row, "theme", p, "Dark appearance", p.dark, true, Msg.Flip)
+                    } else if index == 1 {
+                        glass.checkbox(mut row, "marks", p, "Differentiate without color", p.differentiate, true, Msg.Marks)
+                    } else {
+                        glass.checkbox(mut row, "motion", p, "Reduce motion", p.reduced_motion, true, Msg.Motion)
+                    }
+                }
+                glass.intensity_control(mut fields, "tint", p, s.intensity, |t| Msg.Tint(t))
+                let colors = ["System", "Blue", "Purple"]
+                glass.picker(mut fields, "accent", p, "Accent", colors, s.picker, true, |action| Msg.Pick(action))
+                glass.setting(mut fields, "highlight", p, "Text highlight", "") { mut sample =>
+                    glass.highlighted_text(mut sample, "sample", p, "Sample text")
+                }
+            }
+        } else {
+            glass.description(mut detail, "intro", p, "Preview the window appearance.")
+            let themes = ["Light", "Dark"]
+            glass.choice(mut detail, "preview", p, "Theme", "", themes, if p.dark { 1 } else { 0 }, true, |i| Msg.Theme(i == 1))
+            glass.setting(mut detail, "settings", p, "Appearance", "Adjust tint, accent and motion.") { mut actions =>
+                glass.symbol(mut actions, "icon", p, "paintpalette", 14.0)
+                glass.button(mut actions, "open", p, "Open Appearance", .Normal, true, Msg.Page(1))
+            }
+        }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    on_in(mut s, move msg, mut cmds, ui.key("root"))
+}
+
+pub fn on_in(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, root: ui.Id) {
+    let parent = if s.prefs.unified { root.child("material") } else { root }
+    let nav = parent.child("sidebar").child("nav")
+    if !(msg is .Pick(_)) { s.picker.open = false }
+    match move msg {
+        .Edit(edit) => s.composition.edit(mut s.query, edit)
+        .Clear => {
+            s.composition.clear_and_focus(mut s.query, mut cmds, nav.child("search-row").child("nav-search"))
+        }
+        .Page(index) => {
+            s.composition.reset()
+            glass.remember(mut s.history, if s.appearance { 1 } else { 0 })
+            glass.remember(mut s.history, index)
+            s.appearance = index == 1
+            if glass.matches(if s.appearance { "Appearance" } else { "General" }, s.query.value) {
+                cmds.focus(nav.child("list").child("nav-row-$index").child("action"))
+            } else {
+                cmds.focus(nav.child("search-row").child("nav-search"))
+            }
+        }
+        .Back => {
+            if glass.back(mut s.history) is .Some(index) { s.appearance = index == 1 }
+        }
+        .Forward => {
+            if glass.forward(mut s.history) is .Some(index) { s.appearance = index == 1 }
+        }
+        .Theme(dark) => s.prefs.dark = dark
+        .Flip => s.prefs.dark = !s.prefs.dark
+        .Marks => s.prefs.differentiate = !s.prefs.differentiate
+        .Motion => s.prefs.reduced_motion = !s.prefs.reduced_motion
+        .Tint(value) => {
+            s.intensity = value
+            s.prefs.tint_percent = match value { .System => .None, .Tint(n) => .Some(n) }
+        }
+        .Pick(action) => {
+            if s.picker.apply(action, 3, true) {
+                s.prefs.accent_rgb = match s.picker.selected {
+                    1 => .Some(0x007aff)
+                    2 => .Some(0xaf52de)
+                    _ => .None
+                }
+            }
+            cmds.focus(root.child("content").child("detail").child("form").child("accent")
+                .child("select").child("trigger").child("action"))
+        }
+    }
+}

@@ -1,0 +1,305 @@
+namespace macprocess
+
+priv const TEST_HASH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const TEST_UPPER: str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+priv const TEST_SHORT: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+priv const TEST_LEAF: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const TEST_LEAF_TWO: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+priv fn real_base(td: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.r#test.TempDir.path(td)
+    std.sys.Fs.resolve(raw)?
+}
+
+test "lock creates an owner-only directory and releases on close" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-lock")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let target = "$base/store.lock"
+        assert lock("relative/store") == -1
+        assert lock("$target/") == -1
+        assert lock("$base/./store.lock") == -1
+        assert lock("$base/missing/child") == -1
+        let overlong = "$base/${std.text.repeat("a", 1024u64)}"
+        assert lock(overlong) == -1
+
+        let first = lock(target)
+        assert first >= 0
+        let st = std.sys.Fs.lstat(target)?
+        assert st.kind is .Dir && (st.mode & 63u16) == 0u16
+        assert lock(target) == -1
+        close(first)
+        let second = lock(target)
+        assert second >= 0
+        close(second)
+        close(-1)
+
+        let public_parent = "$base/public"
+        // A restrictive umask can turn a mkdir(0755) into a private
+        // directory. Set the test condition explicitly inside the TempDir.
+        std.sys.Fs.create_dir_mode(public_parent, 0o700)?
+        let parent = Darwin.open(cbytes(public_parent), O_RDONLY | O_DIRECTORY | O_NOFOLLOW) ?? -1
+        assert parent >= 0
+        assert Darwin.fchmod(parent, 0o755) == 0
+        close_fd(parent)
+        assert (std.sys.Fs.lstat(public_parent)?.mode & 63u16) != 0
+        assert lock("$public_parent/store.lock") == -1
+    }
+}
+
+test "cleanup removes only a canonical lowercase hash tree and never follows links" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let root = "$base/root"
+        std.sys.Fs.make_dir_all("$root/$TEST_HASH/sub")?
+        std.sys.Fs.write("$root/$TEST_HASH/sub/file", b"synthetic")?
+        let sub = Darwin.open(cbytes("$root/$TEST_HASH/sub"), O_RDONLY | O_DIRECTORY) ?? -1
+        assert sub >= 0 && Darwin.fchmod(sub, 0o500) == 0
+        close_fd(sub)
+        std.sys.Fs.write("$root/keep", b"keep")?
+        let linked = try {
+            std.sys.Fs.symlink("$root/keep", "$root/$TEST_HASH/escape")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert linked
+        assert cleanup("$root", TEST_HASH) == 1
+        assert !std.sys.Fs.exists("$root/$TEST_HASH")?
+        assert std.sys.Fs.exists("$root/keep")?
+        assert cleanup("$root", TEST_HASH) == 1
+
+        std.sys.Fs.write("$root/$TEST_LEAF_TWO", b"not-a-directory")?
+        assert cleanup("$root", TEST_LEAF_TWO) == 0
+        assert std.sys.Fs.exists("$root/$TEST_LEAF_TWO")?
+        assert cleanup("$root", TEST_UPPER) == 0
+        assert cleanup("$root", TEST_SHORT) == 0
+        assert cleanup("relative", TEST_HASH) == 0
+        assert cleanup("$root/", TEST_HASH) == 0
+        assert cleanup("$root/../root", TEST_HASH) == 0
+    }
+}
+
+test "reset removes only unpacked under a 64-unit canonical offer directory" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let offer = "$base/$TEST_LEAF"
+        std.sys.Fs.make_dir_all("$offer/unpacked/Candidate.app")?
+        std.sys.Fs.write("$offer/unpacked/Candidate.app/file", b"synthetic")?
+        std.sys.Fs.write("$offer/keep", b"keep")?
+        assert reset("$base/$TEST_SHORT") == 0
+        assert reset("$base/${TEST_LEAF}0") == 0
+        assert reset("$offer/") == 0
+        assert reset("relative") == 0
+        assert reset(offer) == 1
+        assert !std.sys.Fs.exists("$offer/unpacked")?
+        assert std.sys.Fs.exists("$offer/keep")?
+        assert reset(offer) == 1
+
+        let wrong = "$base/$TEST_LEAF_TWO"
+        std.sys.Fs.make_dir_all(wrong)?
+        std.sys.Fs.write("$wrong/unpacked", b"file")?
+        assert reset(wrong) == 0
+        assert std.sys.Fs.exists("$wrong/unpacked")?
+
+        let linked_leaf = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let linked_offer = "$base/$linked_leaf"
+        let outside = "$base/keepdir"
+        std.sys.Fs.make_dir_all(linked_offer)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.write("$outside/file", b"keep")?
+        let linked = try {
+            std.sys.Fs.symlink(outside, "$linked_offer/unpacked")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert linked
+        assert reset(linked_offer) == 0
+        assert std.sys.Fs.exists("$outside/file")?
+    }
+}
+
+priv fn synthetic_plist(executable_name: str, version: str) -> str {
+    let text: str = ""
+    text.push(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>"#)
+    text.push(executable_name)
+    text.push("</string>\n<key>CFBundleShortVersionString</key><string>")
+    text.push(version)
+    text.push("</string>\n<key>LSMinimumSystemVersion</key><string>15.0</string>\n</dict></plist>")
+    text
+}
+
+test "version reads an exact synthetic Info.plist pair and executable is one component" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-version")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let app = "$base/Synthetic.app"
+        std.sys.Fs.make_dir_all("$app/Contents")?
+        std.sys.Fs.write("$app/Contents/Info.plist", std.bytes.of_str(synthetic_plist("Synthetic", "1.2.3")))?
+        assert version(app, "1.2.3") == 1
+        assert version(app, "1.2.4") == 0
+        assert version(app, "") == 0
+        assert version("relative", "1.2.3") == 0
+        assert version("$base/Absent.app", "1.2.3") == 0
+        match executable(app) {
+            .Some(path) => assert path == "$app/Contents/MacOS/Synthetic",
+            .None => assert false,
+        }
+        assert current(app) == 0
+        assert current("$base/Absent.app") == 0
+
+        let bad = "$base/Bad.app"
+        std.sys.Fs.make_dir_all("$bad/Contents")?
+        std.sys.Fs.write("$bad/Contents/Info.plist", std.bytes.of_str(synthetic_plist("Bad/Name", "1.2.3")))?
+        assert executable(bad) is .None
+        let array_app = "$base/Array.app"
+        std.sys.Fs.make_dir_all("$array_app/Contents")?
+        std.sys.Fs.write("$array_app/Contents/Info.plist", std.bytes.of_str(r#"<?xml version="1.0"?><plist version="1.0"><array><string>x</string></array></plist>"#))?
+        assert version(array_app, "1.2.3") == 0
+
+        let wrong_min = "$base/Min.app"
+        std.sys.Fs.make_dir_all("$wrong_min/Contents")?
+        std.sys.Fs.write("$wrong_min/Contents/Info.plist",
+            std.bytes.of_str(r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>1.2.3</string><key>LSMinimumSystemVersion</key><string>14.0</string></dict></plist>"#))?
+        assert version(wrong_min, "1.2.3") == 0
+    }
+}
+
+test "guest attribute dictionary resolves CoreFoundation callbacks and numeric pid" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let attributes = guest_attributes(Darwin.getpid()) ?? {
+            assert false
+            return
+        }
+        defer cf_release_safe(attributes)
+        let key = cf_string("pid")
+        assert key != 0u64
+        defer cf_release_safe(key)
+        let value = Darwin.cf_dictionary_get_value(attributes, key)
+        assert value != 0u64
+        assert Darwin.cf_get_type_id(value) != 0u64
+        match guest_attributes(0i32) {
+            .Some(other) => cf_release_safe(other),
+            .None => {},
+        }
+    }
+}
+
+test "running image check matches this signed executable against its own disk image" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path_bytes = [0u8; 4096]
+        let got = Darwin.proc_pidpath(Darwin.getpid(), mut path_bytes, 4096u32)
+        assert got > 0i32
+        let end = cstr_len(path_bytes)
+        assert end > 0u64 && end < 4096u64
+        let self_path = std.text.from_utf8_slice(path_bytes[0u64..end]) ?? {
+            assert false
+            return
+        }
+        assert running_matches(Darwin.getpid(), self_path)
+        assert !running_matches(1i32, self_path)
+        assert !running_matches(Darwin.getpid(), "$self_path/missing")
+    }
+}
+
+test "health gate is shared across app worker lifetimes" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for i in 0..2u64 {
+            let claimed = scope {
+                let worker = fork { Gate.claim() }
+                match std.tasks.Task.join<bool, std.tasks.NoError>(move worker) {
+                    .Ok(value) => value,
+                    .Err(_) => { assert false; false },
+                }
+            }
+            assert claimed == (i == 0)
+        }
+        assert !Gate.claim()
+    }
+}
+
+test "image enforces bounds and refuses unsigned synthetic bundles" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-image")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let app = "$base/Unsigned.app"
+        std.sys.Fs.make_dir_all("$app/Contents")?
+        std.sys.Fs.write("$app/Contents/Info.plist", std.bytes.of_str(synthetic_plist("Unsigned", "1.2.3")))?
+        let short = [0xAAu8; 19]
+        let long = [0xAAu8; 21]
+        assert image(app, mut short) == 0
+        assert image(app, mut long) == 0
+        let out = [0xAAu8; 20]
+        assert image(app, mut out) == 0
+        for i in 0u64..20u64 {
+            assert out[i] == 0xAAu8
+        }
+        assert image("relative", mut out) == 0
+        assert image("$base/Absent.app", mut out) == 0
+    }
+}
+
+test "read enforces bounds, poll timeouts and EOF, and reap closes a synthetic fd" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let pair = PairFds {}
+        assert Darwin.socketpair(1i32, 1i32, 0i32, mut pair) == 0i32
+        let buf = [0u8; 4096]
+        assert read(pair.second, mut buf, 0i32) == -2i32
+        assert read(pair.second, mut buf, -1i32) == -1i32
+        assert read(pair.second, mut buf, 51i32) == -1i32
+        let empty_buf = std.bytes.Bytes.zeroed(0u64)
+        assert read(pair.second, mut empty_buf.slice_mut(0u64, 0u64), 0i32) == -1i32
+        let too_big = [0u8; 4097]
+        assert read(pair.second, mut too_big, 0i32) == -1i32
+
+        let message: [u8] = "abc"
+        assert (try { Darwin.send(pair.first, message, 0i32)? } catch { std.os.Errno { .. } => -1i64 }) == 3i64
+        let got = read(pair.second, mut buf, 50i32)
+        assert got == 3i32 && buf[0] == 97u8 && buf[1] == 98u8 && buf[2] == 99u8
+        close(pair.first)
+        assert read(pair.second, mut buf, 50i32) == 0i32
+        reap(pair.second, 0i32)
+        assert Darwin.close(pair.second) < 0i32
+    }
+}
+
+test "resolve, handoff and non-health ack reject invalid synthetic inputs without spawning" {
+    provide { Native, macidentity.Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macprocess-client")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = real_base(td)?
+        let app = "$base/Unsigned.app"
+        std.sys.Fs.make_dir_all("$app/Contents")?
+        std.sys.Fs.write("$app/Contents/Info.plist", std.bytes.of_str(synthetic_plist("Unsigned", "1.2.3")))?
+
+        let pair = [0i32; 2]
+        assert resolve(app, "ABCDEFGHIJ", "", mut pair) == 0
+        let huge_host = std.text.repeat("a", 254u64)
+        assert resolve(app, "ABCDEFGHIJ", huge_host, mut pair) == 0
+        let one = [0i32; 1]
+        assert resolve(app, "ABCDEFGHIJ", "example.invalid", mut one) == 0
+        assert resolve("relative", "ABCDEFGHIJ", "example.invalid", mut pair) == 0
+        assert resolve(app, "ABCDEFGHIJ", "example.invalid", mut pair) == 0
+        assert pair[0] == 0 && pair[1] == 0
+
+        assert handoff("relative", "ABCDEFGHIJ", -1i32, "{}") == 0
+        assert handoff(app, "ABCDEFGHIJ", -1i32, "") == 0
+        let oversized = std.text.repeat("x", 65537u64)
+        assert handoff(app, "ABCDEFGHIJ", -1i32, oversized) == 0
+        assert handoff(app, "ABCDEFGHIJ", -1i32, "{}") == 0
+
+        assert ack("relative", "ABCDEFGHIJ") == 0
+        assert ack(app, "ABCDEFGHIJ") == 0
+    }
+}

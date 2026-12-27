@@ -1,0 +1,144 @@
+/// Original vector illustrations. The mock never loads a screenshot or photograph.
+namespace settings_mock
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn quad(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, top: u32, bottom: u32) {
+    c.tri(a, b, d, color(top), color(top), color(bottom), 0)
+    c.tri(a, d, e, color(top), color(bottom), color(bottom), 0)
+}
+
+priv fn rainbow(mut v: ui.View<Msg>, width: f32) {
+    v.canvas_static("wheel", ui.Size { w: width, h: width }) { mut c =>
+        let stops: [u32; 9] = [0xff375f, 0xff8200, 0xffdf00, 0x55cc48, 0x00bdf4, 0x007aff, 0x5942ff, 0xbe35e2, 0xff375f]
+        let r = width * 0.5
+        let center = pt(r, r)
+        for i in 0..48u64 {
+            let a = i.to_f32() * 0.1308997 - 1.57
+            let b = a + 0.131
+            let rgb = color(stops[i / 6]).mix_srgb(color(stops[i / 6 + 1]), (i % 6).to_f32() / 6.0)
+            c.tri(center, pt(r + r * std.f32.cos(a), r + r * std.f32.sin(a)),
+                pt(r + r * std.f32.cos(b), r + r * std.f32.sin(b)), rgb.mix_srgb(color(0xffffff), 0.32), rgb, rgb, 0)
+        }
+    }
+}
+
+priv fn miniature(mut v: ui.View<Msg>, mode: Mode) {
+    v.stack("picture", ui.Box { style: v.style(ui.Style { clip_children: true, radius: 5.0 }), ..ui.Box.fill() }) { mut b =>
+        b.canvas_static("desktop", ui.Size { w: 68.0, h: 44.0 }) { mut c =>
+            for i in 0..2u64 {
+                let dark = mode == .Dark || (mode == .Auto && i == 1)
+                let x = i.to_f32() * 34.0
+                let y = if i == 0 { 37.0 } else { 14.0 }
+                let end = if i == 0 { 14.0 } else { 4.0 }
+                let sky: u32 = if dark { 0x473798 } else { 0xc3dcea }
+                let sea: u32 = if dark { 0x151642 } else { 0x4583c5 }
+                let wave: u32 = if dark { 0x282e88 } else { 0x0d4891 }
+                quad(mut c, pt(x, 0.0), pt(x+34.0, 0.0), pt(x+34.0, 44.0), pt(x, 44.0), sky, sea)
+                quad(mut c, pt(x,y), pt(x+34.0,end), pt(x+34.0,end+11.0), pt(x,y+5.0), wave, sea)
+                let left = if i == 0 { 14.0 } else { 34.0 }
+                let paper: u32 = if dark { 0x15151a } else { 0xf6f6fa }
+                quad(mut c, pt(left,24.0),pt(x+34.0,24.0),pt(x+34.0,44.0),pt(left,44.0), paper, paper)
+            }
+        }
+        let floating = b.style(ui.Style { radius: 3.0, bg: .Some(color(if mode == .Dark { 0x141638 } else { 0xe7f0f8 })), shadow_blur: 3.0, shadow_alpha: 0.28 })
+        b.col("sample", ui.Box { pad: ui.Insets { left: 3.0, top: 6.0 } }) { mut layer =>
+            layer.col("palette", ui.Box { style: floating, pad: ui.Insets.all(2.0), ..ui.Box.fixed(37.0, 14.0) }) { mut panel =>
+                let st = panel.style(ui.Style { bg: .Some(color(0x087aff)), radius: 1.0 })
+                panel.rect("selection", ui.Box { h: .Fixed { pt: 5.0 }, style: st })
+            }
+        }
+        b.row("lights", ui.Box { gap: 4.0, pad: ui.Insets { top: 32.0, left: 22.0 } }) { mut lights =>
+            let rgb: [u32; 3] = [0xfe6963, 0xffbf22, 0x29c252]
+            for i in 0..3u64 {
+                let fill = lights.style(ui.Style { corners: .Circle, bg: .Some(color(rgb[i])) })
+                lights.rect("dot-$i", ui.Box { style: fill, ..ui.Box.fixed(6.0, 6.0) })
+            }
+        }
+    }
+}
+
+priv fn landscape(mut c: ui.canvas.Ctx) {
+    quad(mut c, pt(0.0,0.0),pt(268.0,0.0),pt(268.0,152.0),pt(0.0,152.0),0x6caee4,0xf5fbff)
+    quad(mut c, pt(0.0,69.0),pt(268.0,111.0),pt(268.0,152.0),pt(0.0,152.0),0x608459,0x243b20)
+    quad(mut c, pt(0.0,117.0),pt(268.0,96.0),pt(268.0,152.0),pt(0.0,152.0),0x97ad47,0x425022)
+    quad(mut c, pt(108.0,118.0),pt(122.0,118.0),pt(165.0,152.0),pt(57.0,152.0),0x575955,0x373a38)
+    for i in 0..28u64 {
+        let x = 56.0 + (i*37 % 66).to_f32()
+        let y = 93.0 - 0.6 * (33.0 - std.f32.abs(x - 89.0)) + (i*17 % 11).to_f32()
+        c.line(pt(x,y), pt(x+9.0,y+3.0), ui.canvas.StrokeStyle { width: 14.0, ink: color(0xffffff).with_alpha(0.24), caps: ui.CAP_ROUND })
+    }
+    // Curved pavilion with reflective windows, overhanging sunshades and a dark soffit.
+    for i in 0..4u64 {
+        let x = 145.0 + i.to_f32() * 1.5
+        let top = 87.0 + i.to_f32() * 10.0
+        let right = -36.0 + i.to_f32() * 48.0
+        let glass_rgb: u32 = if i == 3 { 0x172b32 } else { 0x39739b }
+        let last = pt(x, top)
+        let h = 6.0
+        for j in 1..=7u64 {
+            let t = j.to_f32() / 7.0
+            let next = pt(x + (268.0-x) * t*t, top + (right-top) * t)
+            let nh = 6.0 + 13.0*t
+            quad(mut c, last, next, pt(next.x, next.y+nh*3.0), pt(last.x,last.y+h*3.0), glass_rgb, 0x091b25)
+            quad(mut c, last, next, pt(next.x, next.y+nh), pt(last.x, last.y+h), 0xfffdf3, 0x9d9c94)
+            last = next
+            h = nh
+        }
+    }
+}
+
+priv fn foliage(mut c: ui.canvas.Ctx) {
+    // Fixed seed: the silhouettes stay still across tint and appearance changes.
+    let n = 137u64
+    for i in 0..114u64 {
+        n = (n * 48271) % 2147483647
+        let right = i > 77
+        let x = if right { 145.0 + (n % 123).to_f32() } else { (n % 113).to_f32() }
+        let y = if right { 118.0 - (x-157.0)*0.06 } else { 46.0 + x*0.60 }
+        let top = y + ((n/256) % 36).to_f32()
+        let spread = 6.0 + ((n/65536)%12).to_f32()
+        let shade: u32 = if i % 3 == 0 { 0x6e893a } else if i % 3 == 1 { 0x394f22 } else { 0x283a17 }
+        c.tri(pt(x-spread,152.0), pt(x,top), pt(x+spread,152.0), color(0x162316), color(shade), color(0x273714), 0)
+        c.line(pt(x,top+6.0),pt(x+1.0,top+10.0),ui.canvas.StrokeStyle { width: spread, ink: color(shade), caps: ui.CAP_ROUND })
+        c.line(pt(x,top),pt(x+2.0,top+2.0),ui.canvas.StrokeStyle { width: 4.0, ink: color(0xbacd57).with_alpha(0.45), caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn chip(mut v: ui.View<Msg>, p: glass.Prefs, key: str, width: f32, icons: [str]) {
+    let amount = if glass.solid(p) { 1.0 } else { 0.2 + (p.tint_percent ?? 0u8).to_f32() * 0.008 }
+    let style = v.style(ui.Style {
+        corners: .Capsule, bg: .Some(color(glass.surface(p)).with_alpha(amount))
+        border: .Some(color(0xffffff).with_alpha(0.58)), border_w: 0.75
+        shadow_alpha: 0.15, shadow_blur: 3.0
+    })
+    v.row(key, ui.Box { style, align: .Center, justify: .Center, gap: 9.0, ..ui.Box.fixed(width, 36.0) }) { mut chip =>
+        for i in 0..icons.len() { glass.symbol(mut chip, "glyph-$i", p, icons[i], 20.0) }
+        if key == "search" {
+            let st = chip.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(color(glass.secondary(p))) })
+            chip.text_box("placeholder", "Search", .Fixed { pt: 84.0 }, .Hug, st)
+        }
+    }
+}
+
+priv fn park(mut v: ui.View<Msg>, p: glass.Prefs, compact: bool) {
+    let st = v.style(ui.Style { radius: 16.0, clip_children: true, bg: .Some(color(if p.dark { 0x484644 } else { 0xeae7e4 })) })
+    v.stack("park", ui.Box { style: st, ..ui.Box.fixed(268.0, if compact { 146.0 } else { 180.0 }) }) { mut art =>
+        let size = ui.Size { w: 268.0, h: 152.0 }
+        art.stack("photo", ui.Box { style: art.style(ui.Style { clip_children: true }), ..ui.Box.fixed(size.w, size.h) }) { mut picture =>
+            picture.canvas_static("sky", size, landscape)
+            picture.canvas_static("trees", size, foliage)
+        }
+        art.row("toolbar", ui.Box { pad: ui.Insets.all(8.0), gap: 6.0 }) { mut bar =>
+            chip(mut bar, p, "share", 72.0, ["square.and.arrow.up", "ellipsis"])
+            chip(mut bar, p, "copy", 36.0, ["square.on.square"])
+            chip(mut bar, p, "search", 132.0, ["magnifyingglass"])
+        }
+        if compact { return }
+        art.row("footer", ui.Box { pad: ui.Insets { top: 160.0, left: 16.0 } }) { mut footer =>
+            let text = footer.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(color(glass.ink(p))) })
+            footer.text("title", "Welcome to the park", text)
+        }
+    }
+    v.decorative()
+}

@@ -1,0 +1,165 @@
+namespace glass.interaction_tests
+
+pub enum Event { Flip, Check, Save, Unavailable }
+
+priv struct Model {
+    prefs: glass.Prefs = glass.Prefs {}
+    on: bool = false
+    checked: bool = false
+    calls: u64 = 0
+    page: bool = false
+}
+
+priv fn update(mut s: Model, move msg: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    s.calls += 1
+    match msg {
+        .Flip => s.on = !s.on
+        .Check => s.checked = !s.checked
+        .Save => s.page = !s.page
+        .Unavailable => s.calls += 10
+    }
+    cmds
+}
+
+priv fn draw(s: Model, mut v: ui.View<Event>) {
+    glass.workspace_page(mut v, "main", s.prefs, "Preferences", if s.page { "other" } else { "detail" }, { mut nav =>
+        for i in 0..18u64 {
+            glass.destination(mut nav, "row-$i", s.prefs, "Page $i", i == 0, i != 1, .Save)
+        }
+    }) { mut body =>
+        glass.toggle(mut body, "toggle", s.prefs, "Allow changes", s.on, true, .Flip)
+        glass.checkbox(mut body, "check", s.prefs, "Play sound", s.checked, s.on, .Check)
+        glass.button(mut body, "off", s.prefs, "Unavailable", .Destructive, false, .Unavailable)
+        glass.setting(mut body, "setting", s.prefs, "Preview", "Open the other page") { mut trailing =>
+            glass.button(mut trailing, "save", s.prefs, "Open", .Primary, true, .Save)
+        }
+        glass.symbol(mut body, "icon", s.prefs, "magnifyingglass", 14.0)
+        for i in 0..20u64 { glass.description(mut body, "line-$i", s.prefs, "Detail $i") }
+    }
+}
+
+test "generated pointer, semantic activation and dependent control sequences" (seed: u64) {
+    let s = Model {}
+    let scene = ui.Scene.open<Event>(256, 720.0, 480.0)
+    let window = ui.Window.headless(.Light)
+    let detail = ui.key("main").child("content").child("detail")
+    let toggle = detail.child("toggle").child("action")
+    let check = detail.child("check").child("action")
+    let expected_on = false
+    let expected_check = false
+    let expected_calls = 0u64
+    let n = seed % 65521
+    for i in 0..12u64 {
+        n = (n * 25173 + 13849) % 65521
+        s.prefs = glass.Prefs {
+            dark: n % 2 == 0
+            differentiate: n % 3 == 0
+            high_contrast: n % 5 == 0
+            reduced_motion: true
+        }
+        scene.invalidate()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let .Some(switch_node) = scene.a11y.node(toggle) else { assert false; return }
+        let .Some(check_node) = scene.a11y.node(check) else { assert false; return }
+        assert switch_node.role is .Switch && check_node.role is .Switch
+        assert ((switch_node.flags & ui.CHECKED) != 0) == expected_on
+        assert ((check_node.flags & ui.CHECKED) != 0) == expected_check
+        assert ((check_node.flags & ui.DISABLED) != 0) == !expected_on
+        let track = detail.child("toggle").child("indicator_row").child("track")
+        assert scene.slab.shown.find(track.child("hint").child("mark")).is_some() == s.prefs.differentiate
+        let .Some(ix) = scene.slab.shown.find(toggle) else { assert false; return }
+        let rect = scene.slab.shown.presented[ix]
+        let x = rect.x + rect.w - 15.0
+        let y = rect.y + rect.h * 0.5
+        let action = (n + i) % 6
+        if action <= 1 {
+            scene.input_with(mut s, .Down { x, y }, draw, update)
+            scene.input_with(mut s, .Up { x: if action == 0 { x } else { 1.0 }, y }, draw, update)
+            if action == 0 {
+                expected_on = !expected_on
+                expected_calls += 1
+            }
+        } else if action == 2 {
+            scene.input_with(mut s, .Activate { id: check }, draw, update)
+            if expected_on {
+                expected_check = !expected_check
+                expected_calls += 1
+            }
+        } else if action == 3 {
+            scene.input_with(mut s, .Activate { id: detail.child("off") }, draw, update)
+        } else {
+            scene.input_with(mut s, .Focus { id: toggle }, draw, update)
+            scene.input_with(mut s, .Key { key: .Space }, draw, update)
+            expected_on = !expected_on
+            expected_calls += 1
+        }
+        assert s.on == expected_on && s.checked == expected_check
+        assert s.calls == expected_calls
+    }
+}
+
+priv fn choices(s: Model, mut v: ui.View<Event>) {
+    let options = ["Small", "Large"]
+    glass.choice(mut v, "size", s.prefs, "Size", "", options, 0, s.on,
+        |i| if i == 1 { Event.Save } else { Event.Unavailable })
+}
+
+test "inline choices expose selection and respect disabled state" {
+    let scene = ui.Scene.open<Event>(64, 420.0, 180.0)
+    let window = ui.Window.headless(.Light)
+    let s = Model {}
+    let options = ui.key("size").child("options")
+    let large = options.child("size-1")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, choices)
+    scene.input_with(mut s, .Activate { id: large }, choices, update)
+    assert s.calls == 0
+    s.on = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, choices)
+    let .Some(small) = scene.a11y.node(options.child("size-0")) else { assert false; return }
+    assert (small.flags & ui.SELECTED) != 0
+    scene.input_with(mut s, .Activate { id: large }, choices, update)
+    assert s.calls == 1 && s.page
+}
+
+test "sidebar and detail wheel input are independent" {
+    let s = Model {}
+    let scene = ui.Scene.open<Event>(256, 720.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("main")
+    let side = root.child("sidebar")
+    let detail = root.child("content").child("detail")
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Wheel { x: 70.0, y: 120.0, dy: 70.0 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.scroll_of(side) > 0.0 && scene.scroll_of(detail) == 0.0
+    let offset = scene.scroll_of(side)
+    scene.input_with(mut s, .Wheel { x: 400.0, y: 190.0, dy: 55.0 }, draw, update)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.scroll_of(detail) > 0.0 && scene.scroll_of(side) == offset
+    let saved = scene.scroll_of(detail)
+    s.page = true
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.scroll_of(root.child("content").child("other")) == 0.0
+    s.page = false
+    scene.invalidate()
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.scroll_of(detail) == saved
+}
+
+test "unified sidebar requests native backing only when permitted" (seed: u64) {
+    let s = Model { prefs: glass.Prefs { unified: true, opaque: seed % 2 == 0, high_contrast: seed % 3 == 0, dark: seed % 5 == 0 } }
+    let scene = ui.Scene.open<Event>(256, 720.0, 360.0)
+    let window = ui.Window.headless(.Light)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let material = ui.key("main").child("material")
+    let .Some(ix) = scene.slab.shown.find(material.child("sidebar")) else { assert false; return }
+    assert scene.slab.shown.presented[ix].w == 210.0
+    let .Some(bg) = scene.slab.shown.style[ix].bg else { assert false; return }
+    let solid = s.prefs.opaque || s.prefs.high_contrast
+    assert bg.a == (if solid { 1.0 } else if s.prefs.dark { 0.66 } else { 0.65 })
+    let backing = scene.slab.shown.find(material.child("backing"))
+    assert backing.is_some() == !solid
+    if backing is .Some(i) { assert scene.slab.shown.style[i].vibrancy }
+}

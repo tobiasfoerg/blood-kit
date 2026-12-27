@@ -1,0 +1,8 @@
+Package {
+    name: "update-helper"
+    entry: "update_helper.main"
+    deps: [
+        Dep { name: "updater", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "updatehelper", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

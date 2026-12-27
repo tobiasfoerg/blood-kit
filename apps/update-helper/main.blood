@@ -1,0 +1,7 @@
+namespace update_helper
+
+pub fn main() -> u8 {
+    provide { updatehelper.InstalledMac, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Dns.Live } {
+        updater.run_helper(std.os.args())
+    }
+}

@@ -1,212 +1,107 @@
-# rune-macos-glass
+# blood-kit
 
-Shared macOS surfaces and controls for Rune. Each builder returns a Rune `El`.
-The application owns the model, window, layout and actions. There is no global
-theme, native bridge to register or bundled artwork.
+Glass builds macOS settings windows. Updater is an experimental update client
+with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.24.
 
-**Start here:** [Complete consumer guide](docs/consumer.md) ·
-[Runnable starter](examples/starter.rs) · [Rune preference lifecycle](docs/preferences.md)
+**Migrating from Rust or Rune?** The last Cargo workspace is
+[`0693d03e`](https://github.com/tobiasfoerg/blood-kit/tree/0693d03ed1e35017f71233c113b890431e2ff8e3).
+Pin Rust consumers to that revision while porting. The Blood packages have a
+new API and build system; Cargo consumers cannot update to this tree directly.
 
-The starter combines a searchable destination list, a Reset action, switches,
-a checkbox and an anchored pop-up menu. Use `g.toggle_row("alerts", "Desktop alerts", "", s.alerts, true,
-|s: &mut Model, on| s.alerts = on)` for a row with one shared visible and
-accessible label. Rune already handles preference changes.
+## Build a Settings window
 
-## Try it
+[Glass](pkg/glass/README.md#use-in-another-app) supplies the sidebar, search,
+forms and controls. Your app owns the data and actions. Start with the
+[live window](apps/glass-starter/desktop.blood) to follow appearance and accessibility
+changes while the window is open.
 
-```sh
-cargo run --locked --example starter
-cargo run --locked --example gallery
-cargo run --locked --example settings
-```
-
-In Palette Studio, save a palette, filter Favorites, then open Settings to
-show hex values or change the window tint. In Delivery Settings, turn on
-Desktop alerts to enable sound. Changes take effect immediately in this
-session. Appearance adjusts the same glass treatment as the gallery. Neither
-sample changes system settings, sends messages or persists any data.
-
-Use `GLASS_DEMO_SIZE=compact` or `GLASS_DEMO_SIZE=wide` before either
-command to start a resizable native window at a different size.
-
-### System Settings visual test
+Try the [showcase](apps/glass-showcase/main.blood) from the repository root:
 
 ```sh
-cargo run --locked --offline --example system_settings
-cargo test --locked --offline --example system_settings
-sh tests/render-system-settings.sh
+blood pkg fetch
+blood run glass_showcase.main
 ```
 
-The [mock](examples/system_settings.rs) starts in Appearance. Try Dark,
-drag Liquid Glass, select a color, then search for “contrast” and open
-Accessibility. Menu Bar is also interactive. Other categories are layout
-placeholders. All edits live in memory. See the [comparison notes](docs/system-settings-mock.md)
-for sources, image sizes and differences.
+For a closer look at the Appearance and Menu Bar panes, run
+`blood run settings_mock.main`. The [System Settings mock](apps/settings-mock/README.md)
+uses synthetic data and includes a script to render six views offscreen.
 
-### SF Symbols
+## Add updates
 
-`g.symbol("heart", 16.0, SymbolWeight::Regular, g.ink())` returns a decorative element
-or `None`. Keep the accessible name on the button or row. `g.navigation_icon`
-accepts a symbol name paired with a fallback Rune template. `g.magnifier`
-and `g.checkmark` include their own fallbacks.
+[Updater](pkg/updater/README.md#application-contract) checks for releases,
+downloads a selected build and coordinates restart and recovery. Start with the
+[offline consumer](tests/updater_consumer/main.blood). It checks that automatic
+updates are off and an unverified app cannot proceed.
 
-On macOS, the local `appkit` crate builds a small Objective-C bridge using
-the installed SDK via `xcrun`. It asks `NSImage` for a system symbol on the
-main thread and draws a monochrome template into memory. Rune applies the
-current tint. The cache key includes symbol name, logical size, weight and
-backing pixel dimensions. No symbol font or Apple artwork ships with the
-crate. Missing names, other platforms and off-main-thread views fall back.
+**Experimental.** Keep Sparkle in production. Blood TLS and cryptography are
+unaudited, and a signed, notarized upgrade and rollback still need verification.
 
-Run `GLASS_SYMBOL_TRACE=1 cargo test --offline --locked --test symbols` for
-the main-thread check. Use the same environment variable on an example to
-trace cache misses. Worker-thread tests exercise fallback behavior.
+## Pin packages in another app
 
-## Git dependency
+Use the [Glass manifest](pkg/glass/README.md#use-in-another-app) or the
+[Updater client and helper manifests](pkg/updater/README.md#application-contract).
+Replace `REV` with the full 40-character commit you reviewed. Keep all Kit
+packages at that revision. Run `blood pkg lock` from the consumer root and
+review `package.lock` before `blood pkg fetch`. Each package includes the MIT
+license. The [external consumer check](tests/git-consumers.sh) shows the
+complete dependency and callback grants for each executable.
 
-Replace `<commit>` with the full SHA of the revision you want to test.
-For a local checkout, see the [consumer guide](docs/consumer.md).
+## Check the kit
 
-```toml
-[dependencies]
-rune-macos-glass = { git = "https://github.com/tobiasfoerg/rune-macos-glass-kit", rev = "<commit>" }
-```
-
-Commit the app's Cargo.lock. The library re-exports `rune`. If the app already imports Rune
-directly, use the same source and revision to share `El`, `Cx` and `Color`:
-
-```toml
-rune = { git = "https://github.com/anomalyco/rune", rev = "be70cf723229dabfcb0d3dbc78a7a8feebeec783" }
-```
-
-```rust
-use rune_macos_glass::{Glass, Intensity, WindowStyle, rune::{AppSpec, Cx, El, col}};
-
-#[derive(Default)]
-struct Preferences { tint: Intensity }
-
-fn view(s: &Preferences, cx: &mut Cx<Preferences>) -> El {
-    let g = Glass::system(cx).with_intensity(s.tint);
-    let panel = g.appearance("glass", |s: &mut Preferences, tint| s.tint = tint);
-    g.preferences("Settings", col().child(panel))
-}
-
-fn launch() {
-    let spec = AppSpec::new("Settings", (460.0, 320.0), Preferences::default, view);
-    WindowStyle::Settings.app(spec).run();
-}
-```
-
-Pair `WindowStyle::Settings` with `preferences` or `WindowStyle::Workspace`
-with `workspace`. The host configures a transparent window, real macOS
-traffic lights and drag regions. The layouts supply a Rune title and
-toolbar. For custom chrome, set `WindowOptions::default().transparent(true)`
-on your own Rune app. See [settings](examples/settings.rs) for pane switching
-and [gallery](examples/gallery.rs) for navigation and search.
-
-Use unique stable keys, including across filtered lists. Pass your
-current `TextEdit` and a mutable accessor for the same field. Read its `.text` to filter.
-The callback's model type must match the host window.
-
-## Materials and accessibility
-
-- Read `Glass::system(cx)` on every pass. Avoid caching `Glass` in your model.
-  Control accents (including graphite), keyboard focus and text selection
-  come from separate Rune `Cx` colors. Rune observes AppKit color changes.
-  The system appearance and accessibility flags refresh when the host updates
-  them. The type now contains private system values: migrate any `Glass`
-  struct literals to `Glass::system(cx)`.
-- Reduce Transparency or Increase Contrast forces solid surfaces. Increase
-  Contrast strengthens separators and focus outlines. Reduce Motion removes
-  the switch thumb spring. Differentiate Without Color adds switch marks and
-  a check on the selected navigation item. Disabled actions skip Tab.
-  To require a solid background set `g.opaque = true`.
-  When previewing a different appearance, force opaque mode too: the live
-  macOS material follows the window appearance.
-- Use `window` for a single seamless backing with an inset and legibility tint.
-  Use `surface` for a custom root or independent panels. On a
-  transparent macOS window Rune replaces the surface fill with a native
-  underlay. Glass uses `NSGlassEffectView` where supported; older systems
-  can use a visual effect view. An opaque parent hides the underlay.
-  The sidebar uses a neutral overlay (0.65 light, 0.66 dark) over one backing.
-  Forms and the workspace heading use opaque paper. Native view count stays
-  independent of the number of controls.
-- Headless rendering uses the fallback fill. Other platforms and reduced
-  transparency skip native requests. Use `RUNE_SYSTEM_MATERIAL=off` to
-  compare Rune's fallback on macOS. Check live glass against a patterned
-  desktop; headless snapshots cannot show desktop refraction.
-- Supply meaningful accessible labels. Tab through controls and use Return
-  to activate buttons. Use arrows to switch panes and Space to toggle.
-  The host decides shortcuts, initial focus and any destructive confirmation.
-
-### System material and local tint
-
-`Intensity::System` leaves the native regular material to AppKit. The library
-uses neutral layers for legibility and an opaque reading surface in the
-workspace. The pinned Rune implementation does not expose a supported getter
-for the user's Clear/Tinted setting or its numeric amount. Its macOS
-`NSGlassEffectView` path ignores `MaterialParams` tint/blur overrides. We
-don't read undocumented defaults or use private backdrop filters.
-
-`Intensity::Tint(0..=100)` adds a neutral wash over that same backing. Clear
-means zero **additional** tint; it cannot undo the user's system tint. The
-System button removes the override. The sample strip illustrates the wash on
-an accent gradient; the native title bar and sidebar show it over the real
-window material. Solid mode disables the slider but still permits reset.
-These percentages do not describe AppKit blur, refraction or a system value.
-
-## Verify
-
-See [Contributing](CONTRIBUTING.md) for Vite+ setup, hooks, and release checks.
-The [changelog](CHANGELOG.md) tracks source releases.
+Use macOS 15+ with Xcode Command Line Tools. The workspace pins Blood
+0.0.24. Run these checks sequentially from the repository root:
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo test --locked --doc
-sh tests/render.sh
-cargo run --locked --example gallery -- --scene light --snap target/light.png
-cargo run --locked --example gallery -- --scene dark --snap target/dark.png
-cargo run --locked --example gallery -- --scene settings --snap target/settings.png
+blood --version
+blood pkg fetch
+blood check
+blood lint
+blood test
+blood test pkg/ --engine native --release
+blood test apps/ tests/ --engine native --release
+mkdir -p target
+blood build update_helper.main -o target/BloodUpdater
+blood build settings_mock.main -o target/SettingsMock
+blood run glass_starter.main -- --smoke
+blood run glass_showcase.main -- --smoke
+state="$(mktemp -d)"
+blood run consumer.main -- "$(cd "$state" && pwd -P)"
+sh tests/git-consumers.sh
 ```
 
-`tests/render.sh` writes light and dark compact/wide scenes and keyboard
-replays to `target/renders`. The runtime tests simulate accessibility
-preferences without changing system settings. For native checks, run the
-examples without scene flags and compare with `RUNE_SYSTEM_MATERIAL=off`.
+The [offline client](tests/updater_consumer/main.blood) uses an unsigned,
+synthetic app in a disposable directory. The last check fetches the committed
+`HEAD` as a Git dependency in three independent workspaces. It runs the
+Glass smoke and offline client, builds the helper without launching it and
+checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
+the same commit from GitHub after publication.
 
-See [native reference measurements](docs/native-reference.md) and
-[UI research](docs/research/ui/README.md) for geometry, appearance sources
-and the verification procedure.
+## Release the kit
 
-### Generated interaction tests
+Glass and Updater share one version. Use [Conventional Commits](https://www.conventionalcommits.org/)
+for commits and squash titles: `fix:` for patches, `feat:` for features,
+and `!` plus a `BREAKING CHANGE:` footer for incompatible changes. Review
+the final squash message, including any `Release-As:` override.
 
-[Tear tests](docs/tear.md) drive real Rune runtimes through keyboard,
-pointer, IME, menu, accessibility and simulated preference changes.
-Run `cargo test --locked --tests _sequences -- --nocapture` for per-action
-counts. The normal all-targets command includes the models and properties.
+Release PRs are disabled by default. A skipped proposal does not verify the build.
+When enabled, on pushes to `main`, [Release Please](.github/workflows/release-please.yml)
+proposes changes to `version.txt`, `.release-please-manifest.json` and
+[CHANGELOG.md](CHANGELOG.md). The initial `0.0.0` means unpublished. The
+first proposal is `0.1.0`, counting changes after `0693d03`, the last Rune
+commit. Its earlier release notes were a proposal only.
 
-The [destination tests](tests/destinations.rs) use Tear to generate 100
-destination indices. Each case opens a Rune runtime with one matching row,
-tabs from search into the list and presses Enter. `original-index-once`
-checks that the callback receives the original index exactly once.
-
-```sh
-PBT_SEED=42 cargo test --locked --test destinations filtered_destination_keeps_original_index
-```
-
-To replay a failure, replace `PBT_SEED=42` with `PBT_REPLAY=<token>` using
-the token Tear prints. Keep `.tear-failures/` local.
-
-## License
-
-The kit and its AppKit helper are available under the [MIT License](https://github.com/tobiasfoerg/rune-macos-glass-kit/blob/main/LICENSE).
-Copyright © 2026 Tobias Foerg. Both crates have registry
-publishing disabled. The Git checkout includes the `appkit` helper needed
-on macOS. No Apple artwork or third-party screenshots are distributed.
-
-[Rune](https://github.com/anomalyco/rune/blob/be70cf723229dabfcb0d3dbc78a7a8feebeec783/LICENSE)
-and the development dependency [Tear](https://github.com/anomalyco/tear/blob/v0.4.0/LICENSE)
-are MIT licensed, copyright 2026 Anomaly. Their licenses apply to those
-dependencies. See also [Rune's third-party notices](https://github.com/anomalyco/rune/blob/be70cf723229dabfcb0d3dbc78a7a8feebeec783/THIRD_PARTY_NOTICES.md)
-for additional component and font licenses.
+1. **Enable only with approval.** Allow the pinned action and GitHub Actions PR
+   creation, then set the repository Actions variable `BLOOD_KIT_RELEASE_PRS` to `true`.
+   Require human review and the macOS `kit` check on `main`. The built-in
+   `GITHUB_TOKEN` needs contents and pull-request write access. The release
+   job checks out no code and runs no PR scripts. No extra secret is needed.
+2. **Review the PR.** Inspect the diff, version and notes. For a bot-created
+   or updated PR, a writer may need to select **Approve workflows to run**.
+   Verify the latest revision passed `kit` before merging. If CI is missing,
+   stop. Merging records the version only.
+3. **Publish separately, with explicit approval.** Verify the merged commit
+   passed checks and both version files agree. Tag that exact commit `vX.Y.Z`
+   and publish the reviewed notes manually on GitHub. Verify the tag target,
+   then replace `autorelease: pending` on the merged PR with `autorelease: tagged`.
+   Leave it pending until then: it blocks further proposals. The next push
+   to `main` picks up changes since that tag.

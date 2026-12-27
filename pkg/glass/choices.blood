@@ -1,0 +1,280 @@
+namespace glass
+
+/// The tint value used by the intensity control. System leaves the host tint
+/// untouched; Tint(0) is an explicit clear tint.
+@derive(Copy, Eq)
+pub enum Intensity {
+    System,
+    Tint(u8),
+}
+
+priv fn clamp_percent(value: u8) -> u8 {
+    if value > 100u8 { 100u8 } else { value }
+}
+
+priv fn tint_value(value: Intensity) -> u8 {
+    match value {
+        .System => 0u8
+        .Tint(percent) => clamp_percent(percent)
+    }
+}
+
+priv fn tint_from_slider(value: f32) -> Intensity {
+    let bounded = if !std.f32.is_finite(value) {
+        if value > 0.0 { 100.0 } else { 0.0 }
+    } else {
+        std.num.clamp(value, 0.0, 100.0)
+    }
+    let percent = std.f32.round(bounded).to_u8()
+    Intensity.Tint(percent)
+}
+
+/// Inline choices. Each option is its own native button,
+/// so the host supplies pointer, keyboard, and accessibility behavior. `pick`
+/// receives the option's stable zero-based index.
+///
+/// The caller should keep option order stable between draws. Invalid selected
+/// indices are displayed as no selection. Enabled buttons emit their own index.
+pub fn choice<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    p: Prefs,
+    label: str,
+    detail: str,
+    options: [str],
+    selected: u64,
+    enabled: bool,
+    pick: |u64| -> Msg,
+) {
+    let selected_ok = selected < options.len()
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        description(mut v, "${key}-label", p, label)
+        if detail.len() > 0 {
+            description(mut v, "${key}-detail", p, detail)
+        }
+        v.row("options", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..options.len() {
+                let active = selected_ok && i == selected
+                let title = if active { "✓ ${options[i]}" } else { options[i].clone() }
+                button(mut v, "${key}-${i}", p, title, .Normal, enabled, pick(i))
+                v.describe(
+                    ui.SELECTABLE | (if active { ui.SELECTED } else { 0u8 }) | (if enabled { 0u8 } else { ui.DISABLED }),
+                    if active { "Selected" } else { "" },
+                )
+            }
+        }
+        if options.is_empty() {
+            description(mut v, "${key}-unavailable", p, "Unavailable")
+        }
+    }
+}
+
+/// Caller-owned pop-up state. Re-selecting the same item closes the menu
+/// without requesting a second value change.
+@derive(Copy, Eq)
+pub enum Pick { Toggle, Cancel, Preview(u64), Choose(u64) }
+
+@derive(Copy, Eq)
+pub struct Picker {
+    pub selected: u64 = 0
+    pub open: bool = false
+    pub preview: Option<u64> = .None
+}
+
+pub fn Picker.apply(mut state: Picker, action: Pick, count: u64, enabled: bool) -> bool {
+    if !(action is .Preview(_)) { state.preview = .None }
+    if !enabled || count == 0 {
+        state.open = false
+        state.preview = .None
+        return false
+    }
+    match action {
+        .Toggle => state.open = !state.open
+        .Cancel => state.open = false
+        .Preview(index) => {
+            if state.open && index < count { state.preview = .Some(index) }
+        }
+        .Choose(index) => {
+            if !state.open || index >= count { return false }
+            state.open = false
+            if index == state.selected { return false }
+            state.selected = index
+            return true
+        }
+    }
+    false
+}
+
+priv fn menu_keys<Msg>(mut v: ui.View<Msg>, index: u64, count: u64, send: |Pick| -> Msg) {
+    v.on_key(.Escape, ui.Mods {}, send(.Cancel))
+    v.on_key(.Down, ui.Mods {}, send(.Preview(if index + 1 < count { index + 1 } else { 0 })))
+    v.on_key(.Up, ui.Mods {}, send(.Preview(if index > 0 { index - 1 } else { count - 1 })))
+    v.on_key(.Home, ui.Mods {}, send(.Preview(0)))
+    v.on_key(.End, ui.Mods {}, send(.Preview(count - 1)))
+}
+
+/// Expand in the parent scroll region so even a trigger against the lower
+/// edge can be scrolled up. Longer menus get their own bounded viewport.
+pub fn picker<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, options: [str], state: Picker, enabled: bool, send: |Pick| -> Msg) {
+    let available = enabled && !options.is_empty()
+    let open = available && state.open
+    let current = if open { state.preview ?? state.selected } else { state.selected }
+    let value = if current < options.len() { options[current].clone() }
+        else if available { "Choose…" } else { "Unavailable" }
+    let menu_h = std.num.min<f32>(options.len().to_f32() * 26.0 + 10.0, std.num.max<f32>(62.0, v.height() * 0.55))
+    let row = v.open_row(key, ui.Box { w: .Fill, h: .Fixed { pt: 37.0 + (if open { menu_h } else { 0.0 }) }, gap: 8.0, pad: ui.Insets { top: 4.5 } })
+    defer v.end(move row)
+    let text = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(color(ink(p))) })
+    v.row("copy", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut r =>
+        r.text_box("label", label, .Fill, .Hug, text)
+    }
+    let select = v.open_col("select", ui.Box { w: .Hug })
+    defer v.end(move select)
+    let trigger = v.open_stack("trigger", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } })
+    let previewing = open && state.preview.is_some()
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+        color: .Some(ui.Color.clear()), pad: ui.Insets.zero()
+        bg: .Some(if previewing { color(selection(p)).with_alpha(0.13) } else { ui.Color.clear() })
+        hover_bg: .Some(color(ink(p)).with_alpha(0.06))
+        border: .Some(ui.Color.clear())
+        border_w: if p.high_contrast { 2.0 } else { 1.5 }
+        pressed_border: .Some(color(focus(p)))
+        radius: 6.0
+        focus_for: v.scope_id().child("action")
+    })
+    v.button_box("action", label, .Fill, .Fill, style, send(if previewing { Pick.Choose(current) } else { Pick.Toggle }))
+    v.describe(if !available { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 }, value)
+    if open { menu_keys(mut v, if current < options.len() { current } else { 0 }, options.len(), send) }
+    else if available { v.on_key(.Down, ui.Mods {}, send(.Toggle)) }
+    v.row("arrow", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, right: 4.0 } }) { mut v =>
+        v.decorative()
+        let value_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(color(if available { ink(p) } else { secondary(p) })) })
+        v.text("value", value, value_style)
+        v.decorative()
+        let circle = v.style(ui.Style { corners: .Capsule, bg: .Some(color(if p.dark { 0x48484a } else { 0xe4e4e4 })) })
+        v.stack("circle", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: circle }) { mut v =>
+            v.system_symbol("icon", "chevron.up.chevron.down", 20.0, 10.0, 1, .Color { color: color(ink(p)) })
+        }
+    }
+    v.end(move trigger)
+    if !open { return }
+    let popup = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(color(line(p)))
+        bg: .Some(color(surface(p))), shadow_blur: 4.0, shadow_alpha: 0.12
+    })
+    let bounds = ui.Box { w: .Hug, min_w: 86.0, h: .Fixed { pt: menu_h }, style: popup, pad: ui.Insets.all(4.0) }
+    let limit = ((menu_h - 10.0) / 26.0).to_u64()
+    // Keep the keyboard cursor visible even if the pointer previously
+    // scrolled the list. A focused key route stays on the trigger.
+    let follow = previewing && current < options.len() && options.len() > limit
+    let start = if follow && current >= limit { current + 1 - limit } else { 0 }
+    let end = if follow { std.num.min<u64>(options.len(), start + limit) } else { options.len() }
+    let menu = if follow { v.open_col("menu", bounds) } else { v.open_scroll("menu", bounds) }
+    for i in start..end {
+        let item = v.open_row_ix(i, ui.Box { h: .Fixed { pt: 26.0 } })
+        let active = state.selected == i
+        let preview = state.preview == .Some(i)
+        let option = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), radius: 5.0
+            color: .Some(color(if preview { selection_foreground(p) } else { ink(p) })), pad: ui.Insets.xy(8.0, 5.0)
+            bg: .Some(if preview { color(selection(p)) } else { ui.Color.clear() }), hover_bg: .Some(color(selection(p)))
+            hover_color: .Some(color(selection_foreground(p)))
+            focus_for: v.scope_id().child("item")
+        })
+        v.button_box("item", if active { "✓ ${options[i]}" } else { options[i] }, .Fill, .Fill, option, send(.Choose(i)))
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        menu_keys(mut v, i, options.len(), send)
+        v.end(move item)
+    }
+    v.end(move menu)
+    if follow {
+        v.on_input(|move e| {
+            if e.kind is .Wheel { dy, .. } {
+                if dy < 0.0 && current > 0 { return .Send(send(.Preview(current - 1))) }
+                if dy > 0.0 && current + 1 < options.len() { return .Send(send(.Preview(current + 1))) }
+            }
+            .Pass
+        })
+    }
+}
+
+/// Standalone tint track for previews. Keep the same action ID and key
+/// increments as the kit slider while following the window's accent color.
+pub fn tint_slider<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, value: Intensity, width: f32, change: |Intensity| -> Msg) {
+    let percent = tint_value(value)
+    let amount = percent.to_f32()
+    let track = std.num.max<f32>(24.0, width)
+    let spec = ui.kit.SliderSpec { min: 0.0, max: 100.0, step: 1.0, width: track }
+    let off = solid(p)
+    let root = v.style(ui.Style { opacity: if off { 0.55 } else { 1.0 } })
+    v.stack(key, ui.Box { style: root, ..ui.Box.fixed(track, 24.0) }) { mut slider =>
+        let owner = slider.scope_id().child("action")
+        let style = slider.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        slider.button_box("action", "Tint intensity", .Fill, .Fill, style, change(tint_from_slider(amount + 1.0)))
+        slider.describe_u64(if off { ui.DISABLED } else { 0u8 }, percent.to_u64())
+        let rtl = slider.rtl()
+        if !off {
+            slider.on_drag(|e| {
+                if e.kind is .Cancel { return .None }
+                let r = (e.x - e.rect.x - 10.0) / (track - 20.0)
+                let next = ui.kit.slider_from_ratio(if rtl { 1.0 - r } else { r }, spec)
+                if next == amount { .None } else { .Some(change(tint_from_slider(next))) }
+            })
+            slider.on_key(.Left, ui.Mods {}, change(tint_from_slider(amount + (if rtl { 1.0 } else { -1.0 }))))
+            slider.on_key(.Right, ui.Mods {}, change(tint_from_slider(amount + (if rtl { -1.0 } else { 1.0 }))))
+            slider.on_key(.Up, ui.Mods {}, change(tint_from_slider(amount + 1.0)))
+            slider.on_key(.Down, ui.Mods {}, change(tint_from_slider(amount - 1.0)))
+            slider.on_key(.PageUp, ui.Mods {}, change(tint_from_slider(amount + 10.0)))
+            slider.on_key(.PageDown, ui.Mods {}, change(tint_from_slider(amount - 10.0)))
+            slider.on_key(.Home, ui.Mods {}, change(.Tint(0)))
+            slider.on_key(.End, ui.Mods {}, change(.Tint(100)))
+        }
+        let x = (track - 20.0) * amount * 0.01
+        let rail = slider.style(ui.Style { corners: .Capsule, bg: .Some(color(line(p))) })
+        let fill = slider.style(ui.Style { corners: .Capsule, bg: .Some(color(accent(p))) })
+        let knob = slider.style(ui.Style {
+            corners: .Capsule, bg: .Some(color(0xffffff)), shadow_blur: 3.0, shadow_alpha: 0.23
+            focus_for: owner, border_w: 0.5, border: .Some(color(0x000000).with_alpha(0.13))
+        })
+        slider.row("track", ui.Box { h: .Fill, align: .Center }) { mut r =>
+            r.row("rail", ui.Box { style: rail, h: .Fixed { pt: 6.0 } }) { mut stripe =>
+                if percent > 0 { stripe.rect("fill", ui.Box { style: fill, ..ui.Box.fixed(x + 10.0, 6.0) }) }
+            }
+        }
+        slider.decorative()
+        slider.row("handle", ui.Box { h: .Fill, align: .Center }) { mut r =>
+            r.spacer("space", .Fixed { pt: x }, .Fill)
+            r.rect("thumb", ui.Box { style: knob, ..ui.Box.fixed(20.0, 16.0) })
+        }
+        slider.decorative()
+    }
+}
+
+/// A tint intensity slider with an explicit System reset. Pointer drags and
+/// keyboard/accessibility actions emit `Tint(0..=100)`; System is restored by
+/// the reset button. Opaque preferences disable the slider but leave reset
+/// available, matching the native glass settings behavior.
+pub fn intensity_control<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    p: Prefs,
+    value: Intensity,
+    change: |Intensity| -> Msg,
+) {
+    v.row(key, ui.Box { h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center }) { mut v =>
+        description(mut v, "${key}-clear", p, "Clear")
+        let width: f32 = if v.width() < 660.0 { 112.0 } else { 180.0 }
+        tint_slider(mut v, "${key}-slider", p, value, width, change)
+        description(mut v, "${key}-tinted", p, "Tinted")
+        button(
+            mut v,
+            "${key}-system",
+            p,
+            "System",
+            .Normal,
+            value != Intensity.System,
+            change(Intensity.System),
+        )
+    }
+}

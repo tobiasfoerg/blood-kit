@@ -1,0 +1,28 @@
+namespace updater
+
+// The app shares one health gate across workers. The one-shot supervisor has a
+// separate implementation and is never a dependency of the desktop.
+pub bundle Mac = { macidentity.Native, macarchive.Native, macprocess.Native, Client }
+
+priv layer Client: Native needs { macidentity.Native, macarchive.Native, macprocess.Native } {
+    fn lock(path: str) -> i32 { macprocess.lock(path) }
+    fn close(fd: i32) { macprocess.close(fd) }
+    fn identity(path: str, id: str, team: str, build: u64) -> i32 {
+        macidentity.identity(path, id, team, build)
+    }
+    fn current(path: str) -> i32 { macprocess.current(path) }
+    fn version(path: str, version: str) -> i32 { macprocess.version(path, version) }
+    fn extract(fd: i32, dest: str, maximum: u64) -> i32 { macarchive.extract(fd, dest, maximum) }
+    fn cleanup(root: str, hash: str) -> i32 { macprocess.cleanup(root, hash) }
+    fn reset(dir: str) -> i32 { macprocess.reset(dir) }
+    fn handoff(path: str, team: str, lock: i32, ticket: str) -> i32 {
+        macprocess.handoff(path, team, lock, ticket)
+    }
+    fn ack(path: str, team: str) -> i32 { macprocess.ack(path, team) }
+    fn image(path: str, mut out: [u8]) -> i32 { macprocess.image(path, mut out) }
+    fn resolve(app: str, team: str, host: str, mut pair: [i32]) -> i32 {
+        macprocess.resolve(app, team, host, mut pair)
+    }
+    fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 { macprocess.read(fd, mut bytes, ms) }
+    fn reap(fd: i32, pid: i32) { macprocess.reap(fd, pid) }
+}

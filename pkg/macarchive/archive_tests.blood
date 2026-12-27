@@ -1,0 +1,546 @@
+/// Synthetic validation tests for `macarchive.extract`. Every test writes only
+/// into an owned disposable TempDir (0700) and uses generated ZIP bytes.
+namespace macarchive
+
+// ---------------------------------------------------------------------------
+// Pure validation and normalization tests
+// ---------------------------------------------------------------------------
+
+test "host path and archive component validation match the reference rules" {
+    assert prepare_host_path("/tmp/ok") is .Some(path)
+        && path.parent == "/tmp" && path.name == "ok"
+    assert prepare_host_path("/ok") is .Some(root_path)
+        && root_path.parent == "/" && root_path.name == "ok"
+    assert prepare_host_path("").is_none()
+    assert prepare_host_path("/").is_none()
+    assert prepare_host_path("/tmp/").is_none()
+    assert prepare_host_path("relative").is_none()
+    assert prepare_host_path("/tmp/..").is_none()
+    assert prepare_host_path("/tmp/.").is_none()
+    assert prepare_host_path("/tmp/a\nb").is_none()
+    assert prepare_host_path("/tmp/\0a").is_none()
+
+    assert split_archive("Candidate.app/Contents/Info.plist", false) is .Some(comps)
+        && comps.len() == 3u64 && comps[0] == "Candidate.app"
+        && comps[2] == "Info.plist"
+    assert split_archive("Candidate.app/", true) is .Some(dir_comps)
+        && dir_comps.len() == 1u64
+    assert split_archive("Candidate.app/", false).is_none()
+    assert split_archive("/Candidate.app/a", false).is_none()
+    assert split_archive("Candidate.app\\a", false).is_none()
+    assert split_archive("Candidate.app//a", false).is_none()
+    assert split_archive("Candidate.app/./a", false).is_none()
+    assert split_archive("Candidate.app/../a", false).is_none()
+    assert split_archive("Candidate.app/a\nb", false).is_none()
+
+    assert validate_symlink_target("../Frameworks/lib.dylib", 2u64)
+    assert validate_symlink_target("Frameworks/lib.dylib", 2u64)
+    assert !validate_symlink_target("../escape", 0u64)
+    assert !validate_symlink_target("/absolute", 2u64)
+    assert validate_symlink_target("dir/../../../escape", 2u64)
+    assert !validate_symlink_target("dir/../../../../escape", 2u64)
+    assert !validate_symlink_target("dir\\escape", 2u64)
+    assert !validate_symlink_target("dir/", 2u64)
+
+    let name_ok = "Candidate.app/"
+    name_ok.push(std.text.repeat("a", 255u64))
+    assert split_archive(name_ok, false) is .Some(max_name_comps)
+        && max_name_comps.len() == 2u64
+    let name_bad = "Candidate.app/"
+    name_bad.push(std.text.repeat("a", 256u64))
+    assert split_archive(name_bad, false).is_none()
+
+    let comps_ok = "Candidate.app"
+    for _ in 0..127u64 { comps_ok.push("/d") }
+    assert split_archive(comps_ok, false) is .Some(max_components)
+        && max_components.len() == 128u64
+    let comps_bad = "Candidate.app"
+    for _ in 0..128u64 { comps_bad.push("/d") }
+    assert split_archive(comps_bad, false).is_none()
+
+    let path_ok = "/"
+    path_ok.push(std.text.repeat("p", 4095u64))
+    assert prepare_host_path(path_ok) is .Some(long_path)
+        && long_path.parent == "/" && long_path.name.len == 4095u64
+    let path_bad = "/"
+    path_bad.push(std.text.repeat("p", 4096u64))
+    assert prepare_host_path(path_bad).is_none()
+}
+
+test "normalization folds NFD decomposition and POSIX lowercase for duplicate keys" {
+    provide { Native } {
+        let .Some(upper) = normalize_key("Candidate.APP") else { assert false; return }
+        assert upper == "candidate.app"
+        let .Some(composed) = normalize_key("Café") else { assert false; return }
+        let .Some(decomposed) = normalize_key("Cafe\u{301}") else { assert false; return }
+        assert composed == decomposed
+        let .Some(upper_cafe) = normalize_key("CAFÉ") else { assert false; return }
+        assert upper_cafe == composed
+        let .Some(a) = normalize_key("a") else { assert false; return }
+        let .Some(b) = normalize_key("b") else { assert false; return }
+        assert a != b
+        assert normalize_key("").is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic ZIP builder (stored method, Unix external mode bits)
+// ---------------------------------------------------------------------------
+
+priv struct TestEntry {
+    name: str
+    data: Vec<u8>
+    mode: u32
+    flags: u16 = 0u16
+    bad_crc: bool = false
+}
+
+priv fn test_regular(name: str, contents: str) -> TestEntry {
+    TestEntry { name: name.clone(), data: std.bytes.of_str(contents), mode: 0o100644u32 }
+}
+
+priv fn test_file_mode(name: str, contents: str, mode: u32) -> TestEntry {
+    TestEntry { name: name.clone(), data: std.bytes.of_str(contents), mode }
+}
+
+priv fn test_dir(name: str) -> TestEntry {
+    TestEntry { name: name.clone(), data: [], mode: 0o040755u32 }
+}
+
+priv fn test_dir_mode(name: str, mode: u32) -> TestEntry {
+    TestEntry { name: name.clone(), data: [], mode }
+}
+
+priv fn test_link(name: str, target: str) -> TestEntry {
+    TestEntry { name: name.clone(), data: std.bytes.of_str(target), mode: 0o120777u32 }
+}
+
+priv fn test_crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for i in 0..bytes.len {
+        crc ^= bytes[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb8_8320u32
+            } else {
+                crc >>= 1u32
+            }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn test_zip(entries: Vec<TestEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let offsets: Vec<u32> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        offsets.push(out.len().to_u32())
+        let name_bytes: [u8] = entry.name
+        let data_bytes: [u8] = entry.data
+        let crc: u32 = test_crc32(data_bytes)
+        let crc: u32 = if entry.bad_crc { crc ^ 1u32 } else { crc }
+        let size: u32 = data_bytes.len.to_u32()
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(entry.flags)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name_bytes.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bytes)
+        out.push_bytes(data_bytes)
+    }
+    let cd_start: u32 = out.len().to_u32()
+    let index: u64 = 0
+    for entry in entries {
+        let name_bytes: [u8] = entry.name
+        let data_bytes: [u8] = entry.data
+        let crc: u32 = test_crc32(data_bytes)
+        let crc: u32 = if entry.bad_crc { crc ^ 1u32 } else { crc }
+        let size: u32 = data_bytes.len.to_u32()
+        out.push_u32_le(0x0201_4b50u32)
+        out.push_u16_le(0x0314u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(entry.flags)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(size)
+        out.push_u32_le(size)
+        out.push_u16_le(name_bytes.len.to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(entry.mode << 16u32)
+        out.push_u32_le(offsets[index])
+        out.push_bytes(name_bytes)
+        index += 1u64
+    }
+    let cd_end: u32 = out.len().to_u32()
+    let count: u16 = entries.len().to_u16()
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_end - cd_start)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+    out
+}
+
+priv fn test_run_extract(zip_path: str, dest: str, maximum: u64) -> i32
+    needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(zip_path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    extract(fd.borrow().raw_fd(), dest, maximum)
+}
+
+priv fn test_zip_run(root: str, zip_name: str, dest_name: str,
+                     entries: Vec<TestEntry>, maximum: u64) -> i32
+    needs { Native, std.sys.Fs } fails { std.sys.IoError } {
+    let zip_path = std.path.join(root, zip_name)
+    let dest = std.path.join(root, dest_name)
+    let bytes = test_zip(entries)
+    std.sys.Fs.write(zip_path, bytes)?
+    test_run_extract(zip_path, dest, maximum)?
+}
+
+// ---------------------------------------------------------------------------
+// Extraction behavior and safety tests
+// ---------------------------------------------------------------------------
+
+test "valid archive extracts Candidate.app with modes, directories, links and ignored metadata" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-valid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let entries: Vec<TestEntry> = [
+            test_dir("Example.app/"),
+            test_dir_mode("Example.app/Contents/", 0o040750u32),
+            test_file_mode("Example.app/Contents/Info.plist", "<plist/>", 0o100640u32),
+            test_file_mode("Example.app/Contents/Executable", "#!/bin/sh\n", 0o100755u32),
+            test_link("Example.app/Contents/Link", "Info.plist"),
+            test_dir("__MACOSX/"),
+            test_regular("__MACOSX/._Info.plist", "ignored-metadata"),
+        ]
+        assert test_zip_run(root, "valid.zip", "unpacked", entries, 1_000_000u64)? == 1
+
+        let dest = std.path.join(root, "unpacked")
+        let app = std.path.join(dest, "Candidate.app")
+        let content = std.path.join(app, "Contents")
+        assert std.sys.Fs.exists(dest)?
+        assert !std.sys.Fs.exists(std.path.join(dest, "Example.app"))?
+        assert !std.sys.Fs.exists(std.path.join(dest, "__MACOSX"))?
+        assert std.sys.Fs.read_text(std.path.join(content, "Info.plist"))? == "<plist/>"
+        assert std.sys.Fs.read_text(std.path.join(content, "Executable"))? == "#!/bin/sh\n"
+        assert std.sys.Fs.read_link(std.path.join(content, "Link"))? == "Info.plist"
+
+        let dest_stat = std.sys.Fs.lstat(dest)?
+        assert dest_stat.kind is .Dir && (dest_stat.mode & 0o777u16) == 0o700u16
+        let app_stat = std.sys.Fs.lstat(app)?
+        assert app_stat.kind is .Dir && (app_stat.mode & 0o777u16) == 0o755u16
+        let content_stat = std.sys.Fs.lstat(content)?
+        assert content_stat.kind is .Dir && (content_stat.mode & 0o777u16) == 0o750u16
+        let info_stat = std.sys.Fs.lstat(std.path.join(content, "Info.plist"))?
+        assert info_stat.kind is .File && (info_stat.mode & 0o777u16) == 0o640u16
+        let exe_stat = std.sys.Fs.lstat(std.path.join(content, "Executable"))?
+        assert exe_stat.kind is .File && (exe_stat.mode & 0o777u16) == 0o755u16
+        let link_stat = std.sys.Fs.lstat(std.path.join(content, "Link"))?
+        assert link_stat.kind is .Symlink
+    }
+}
+
+test "cleanup can remove a read-only directory after applying ZIP modes" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-rollback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let entries: Vec<TestEntry> = [test_dir_mode("Example.app/", 0o040500), test_regular("Example.app/data", "abc")]
+        assert test_zip_run(root, "readonly.zip", "unpacked", entries, 1000)? == 1
+        let fd = open_host_dir(root)
+        assert fd >= 0
+        remove_tree_named(fd, "unpacked")
+        assert Native.close(fd) == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "unpacked"))?
+    }
+}
+
+test "implicit directories and zero permission bits use the reference defaults" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-defaults")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let entries: Vec<TestEntry> = [
+            test_dir_mode("Default.app/", 0o040000u32),
+            test_file_mode("Default.app/Default.txt", "default-file", 0o100000u32),
+            test_file_mode("Default.app/Implicit/Deep/file.bin", "nested", 0o100000u32),
+        ]
+        assert test_zip_run(root, "defaults.zip", "out", entries, 1_000_000u64)? == 1
+        let app = std.path.join(std.path.join(root, "out"), "Candidate.app")
+        let app_stat = std.sys.Fs.lstat(app)?
+        assert app_stat.kind is .Dir && (app_stat.mode & 0o777u16) == 0o755u16
+        let file_stat = std.sys.Fs.lstat(std.path.join(app, "Default.txt"))?
+        assert file_stat.kind is .File && (file_stat.mode & 0o777u16) == 0o644u16
+        let implicit_stat = std.sys.Fs.lstat(std.path.join(app, "Implicit"))?
+        assert implicit_stat.kind is .Dir && (implicit_stat.mode & 0o777u16) == 0o755u16
+        let deep_stat = std.sys.Fs.lstat(std.path.join(app, "Implicit/Deep"))?
+        assert deep_stat.kind is .Dir && (deep_stat.mode & 0o777u16) == 0o755u16
+        assert std.sys.Fs.read_text(std.path.join(app, "Implicit/Deep/file.bin"))? == "nested"
+    }
+}
+
+test "case-folded and Unicode-decomposed duplicate paths are rejected before creating dest" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-dup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let case_entries: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/Info.txt", "one"),
+            test_regular("Candidate.app/info.txt", "two"),
+        ]
+        assert test_zip_run(root, "case.zip", "case-out", case_entries, 1_000_000u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "case-out"))?
+
+        let unicode_entries: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/Café.txt", "one"),
+            test_regular("Candidate.app/Cafe\u{301}.txt", "two"),
+        ]
+        assert test_zip_run(root, "unicode.zip", "unicode-out", unicode_entries, 1_000_000u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "unicode-out"))?
+
+        let file_dir_duplicate: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/Same", "file"),
+            test_dir("Candidate.app/same/"),
+        ]
+        assert test_zip_run(root, "filedup.zip", "filedup-out", file_dir_duplicate, 1_000_000u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "filedup-out"))?
+
+        let meta_duplicate: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/f", "x"),
+            test_dir("__MACOSX/"),
+            test_dir("__MACOSX/"),
+        ]
+        assert test_zip_run(root, "metadup.zip", "metadup-out", meta_duplicate, 1_000_000u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "metadup-out"))?
+    }
+}
+
+test "unsafe paths, links, permission bits and encryption are rejected" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-reject")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let absolute: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("/Candidate.app/evil", "x"),
+        ]
+        assert test_zip_run(root, "absolute.zip", "r-absolute", absolute, 1_000_000u64)? == 0
+        let traversal: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/../evil", "x"),
+        ]
+        assert test_zip_run(root, "traversal.zip", "r-traversal", traversal, 1_000_000u64)? == 0
+        let backslash: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/bslink", "dir\\escape"),
+        ]
+        assert test_zip_run(root, "backslash.zip", "r-backslash", backslash, 1_000_000u64)? == 0
+        let wrong_root: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Other.app/evil", "x"),
+        ]
+        assert test_zip_run(root, "wrongroot.zip", "r-wrongroot", wrong_root, 1_000_000u64)? == 0
+        let wrong_suffix: Vec<TestEntry> = [
+            test_dir("App/"),
+            test_regular("App/evil", "x"),
+        ]
+        assert test_zip_run(root, "suffix.zip", "r-suffix", wrong_suffix, 1_000_000u64)? == 0
+
+        let escape_link: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/escape", "../outside"),
+        ]
+        assert test_zip_run(root, "escape.zip", "r-escape", escape_link, 1_000_000u64)? == 0
+        let absolute_link: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/absolute", "/etc/passwd"),
+        ]
+        assert test_zip_run(root, "abslink.zip", "r-abslink", absolute_link, 1_000_000u64)? == 0
+        let empty_link: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/empty", ""),
+        ]
+        assert test_zip_run(root, "emptylink.zip", "r-emptylink", empty_link, 1_000_000u64)? == 0
+        let meta_link: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_dir("__MACOSX/"),
+            test_link("__MACOSX/link", "target"),
+        ]
+        assert test_zip_run(root, "metalink.zip", "r-metalink", meta_link, 1_000_000u64)? == 0
+
+        let setuid: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_file_mode("Candidate.app/setuid", "x", 0o104755u32),
+        ]
+        assert test_zip_run(root, "setuid.zip", "r-setuid", setuid, 1_000_000u64)? == 0
+        let setgid: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_file_mode("Candidate.app/setgid", "x", 0o102755u32),
+        ]
+        assert test_zip_run(root, "setgid.zip", "r-setgid", setgid, 1_000_000u64)? == 0
+        let sticky: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_file_mode("Candidate.app/sticky", "x", 0o101755u32),
+        ]
+        assert test_zip_run(root, "sticky.zip", "r-sticky", sticky, 1_000_000u64)? == 0
+        let encrypted: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            TestEntry { name: "Candidate.app/secret", data: std.bytes.of_str("x"),
+                mode: 0o100644u32, flags: 1u16 },
+        ]
+        assert test_zip_run(root, "encrypted.zip", "r-encrypted", encrypted, 1_000_000u64)? == 0
+
+        for name in ["r-absolute", "r-traversal", "r-backslash", "r-wrongroot", "r-suffix",
+            "r-escape", "r-abslink", "r-emptylink", "r-metalink", "r-setuid", "r-setgid",
+            "r-sticky", "r-encrypted"] {
+            assert !std.sys.Fs.exists(std.path.join(root, name))?
+        }
+    }
+}
+
+test "expansion limits bound declared files, symlink targets and metadata; zero is refused" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-limit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let exact: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/ten", "0123456789"),
+        ]
+        assert test_zip_run(root, "exact-low.zip", "l-low", exact, 9u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "l-low"))?
+        let exact_ok: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/ten", "0123456789"),
+        ]
+        assert test_zip_run(root, "exact.zip", "l-ok", exact_ok, 10u64)? == 1
+        assert std.sys.Fs.read_text(std.path.join(root, "l-ok/Candidate.app/ten"))? == "0123456789"
+
+        let zero: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/ten", "0123456789"),
+        ]
+        assert test_zip_run(root, "zero.zip", "l-zero", zero, 0u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "l-zero"))?
+
+        let link_small: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/link", "abc"),
+        ]
+        assert test_zip_run(root, "linksmall.zip", "l-linksmall", link_small, 2u64)? == 0
+        let link_exact: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_link("Candidate.app/link", "abc"),
+        ]
+        assert test_zip_run(root, "linkexact.zip", "l-linkexact", link_exact, 3u64)? == 1
+        assert std.sys.Fs.read_link(std.path.join(root, "l-linkexact/Candidate.app/link"))? == "abc"
+
+        let meta_counted: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_dir("__MACOSX/"),
+            test_regular("__MACOSX/meta", "1234"),
+            test_regular("Candidate.app/a", "z"),
+        ]
+        assert test_zip_run(root, "metacount.zip", "l-meta-low", meta_counted, 4u64)? == 0
+        let meta_counted_ok: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_dir("__MACOSX/"),
+            test_regular("__MACOSX/meta", "1234"),
+            test_regular("Candidate.app/a", "z"),
+        ]
+        assert test_zip_run(root, "metacount2.zip", "l-meta-ok", meta_counted_ok, 5u64)? == 1
+        assert !std.sys.Fs.exists(std.path.join(root, "l-meta-ok/__MACOSX"))?
+    }
+}
+
+test "destination, input fd and malformed archive failures return zero without partial output" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-guards")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let good: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/file", "ok"),
+        ]
+        let zip_path = std.path.join(root, "good.zip")
+        std.sys.Fs.write(zip_path, test_zip(good))?
+        let fd = std.sys.Fs.open(zip_path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+
+        let existing = std.path.join(root, "existing")
+        std.sys.Fs.make_dir_all(existing)?
+        let sentinel = std.path.join(existing, "keep.txt")
+        std.sys.write_text(sentinel, "keep")?
+        assert extract(raw, existing, 1_000_000u64) == 0
+        assert std.sys.Fs.read_text(sentinel)? == "keep"
+
+        let existing_file = std.path.join(root, "existing-file")
+        std.sys.write_text(existing_file, "not-a-dir")?
+        assert extract(raw, existing_file, 1_000_000u64) == 0
+        assert std.sys.Fs.read_text(existing_file)? == "not-a-dir"
+
+        assert extract(raw, "", 1_000_000u64) == 0
+        assert extract(raw, "relative/out", 1_000_000u64) == 0
+        let trailing = std.path.join(root, "trailing")
+        assert extract(raw, "$trailing/", 1_000_000u64) == 0
+        assert extract(raw, std.path.join(root, ".."), 1_000_000u64) == 0
+        assert extract(raw, std.path.join(root, "bad\nname"), 1_000_000u64) == 0
+        assert extract(-1i32, std.path.join(root, "negative"), 1_000_000u64) == 0
+        assert extract(raw, std.path.join(root, "no-limit"), 0u64) == 0
+
+        let empty = std.path.join(root, "empty.zip")
+        std.sys.Fs.write(empty, [])?
+        let empty_fd = std.sys.Fs.open(empty, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move empty_fd)
+        assert extract(empty_fd.borrow().raw_fd(), std.path.join(root, "empty-out"), 1_000_000u64) == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "empty-out"))?
+
+        let truncated = std.path.join(root, "truncated.zip")
+        let bytes = test_zip(good)
+        let cut: Vec<u8> = std.slice.to_vec(bytes[0..10u64])
+        std.sys.Fs.write(truncated, cut)?
+        let truncated_fd = std.sys.Fs.open(truncated, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move truncated_fd)
+        assert extract(truncated_fd.borrow().raw_fd(), std.path.join(root, "trunc-out"), 1_000_000u64) == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "trunc-out"))?
+    }
+}
+
+test "corrupted compressed data fails extraction and removes the private staging tree" {
+    provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("macarchive-cleanup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let entries: Vec<TestEntry> = [
+            test_dir("Candidate.app/"),
+            test_regular("Candidate.app/good", "first-ok"),
+            TestEntry { name: "Candidate.app/bad", data: std.bytes.of_str("corrupt-me"),
+                mode: 0o100644u32, bad_crc: true },
+        ]
+        assert test_zip_run(root, "badcrc.zip", "cleanup-out", entries, 1_000_000u64)? == 0
+        assert !std.sys.Fs.exists(std.path.join(root, "cleanup-out"))?
+    }
+}

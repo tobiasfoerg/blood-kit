@@ -1,0 +1,774 @@
+namespace glass_showcase
+
+pub enum Msg {
+    Page(u64),
+    Back,
+    Forward,
+    Edit(ui.FieldChange),
+    Clear,
+    ToggleLogin,
+    ToggleBackground,
+    ToggleUpdates,
+    ToggleAlerts,
+    ToggleSound,
+    TogglePreviews,
+    ToggleDigest,
+    PickAccent(glass.Pick),
+    PickDay(glass.Pick),
+    Dark,
+    Contrast,
+    Differentiate,
+    Motion,
+    Opaque,
+    Tint(glass.Intensity),
+    ToggleAnalytics,
+    ToggleCrashes,
+    ToggleKeepQuery,
+    ClearHistory,
+    PrefsChanged,
+    Tab(bool),
+    Reset,
+}
+
+pub struct State {
+    pub page: u64 = 0
+    pub prefs: glass.Prefs = glass.Prefs { unified: true }
+    priv baseline: glass.Prefs = glass.Prefs { unified: true }
+    pub login: bool = false
+    pub background: bool = true
+    pub updates: bool = true
+    pub alerts: bool = true
+    pub sound: bool = true
+    pub previews: bool = true
+    pub digest: bool = true
+    pub day: u64 = 0
+    pub accent: u64 = 0
+    pub intensity: glass.Intensity = .System
+    pub analytics: bool = false
+    pub crashes: bool = false
+    pub keep_query: bool = true
+    pub query: ui.TextField = ui.TextField {}
+    pub composition: glass.Composition = glass.Composition.new()
+    pub history: glass.History = glass.History {}
+    pub accent_picker: glass.Picker = glass.Picker {}
+    pub day_picker: glass.Picker = glass.Picker {}
+    priv fd: i32 = -1i32
+    priv traversal: glass.Traversal = glass.Traversal.new()
+}
+
+/// The window opens on General with an empty history and default settings.
+pub fn initial() -> State {
+    let s = State { prefs: glass.Prefs { unified: true } }
+    glass.remember(mut s.history, 0)
+    s
+}
+
+priv fn page_key(index: u64) -> str {
+    if index == 1 { "appearance" } else if index == 2 { "notifications" } else if index == 3 { "privacy" } else { "general" }
+}
+
+priv fn page_title(index: u64) -> str {
+    if index == 1 { "Appearance" } else if index == 2 { "Notifications" } else if index == 3 { "Privacy" } else { "General" }
+}
+
+priv fn changed(s: State) -> bool {
+    s.login
+        || !s.background
+        || !s.updates
+        || !s.alerts
+        || !s.sound
+        || !s.previews
+        || !s.digest
+        || s.day != 0
+        || s.accent != 0
+        || s.intensity != glass.Intensity.System
+        || s.analytics
+        || s.crashes
+        || !s.keep_query
+        || s.prefs != s.baseline
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    let pages = [
+        glass.Item { index: 0, label: "General", enabled: true },
+        glass.Item { index: 1, label: "Appearance", enabled: true },
+        glass.Item { index: 2, label: "Notifications", enabled: true },
+        glass.Item { index: 3, label: "Privacy", enabled: true },
+    ]
+    let symbols = ["gearshape", "paintpalette", "bell", "lock.shield"]
+    glass.settings_page(
+        mut v,
+        "settings",
+        p,
+        page_title(s.page),
+        page_key(s.page),
+        s.history.can_back(),
+        s.history.can_forward(),
+        Msg.Back,
+        Msg.Forward,
+        { mut side =>
+            glass.settings_navigation(
+                mut side,
+                "nav",
+                p,
+                pages,
+                symbols,
+                s.page,
+                s.query,
+                s.composition,
+                |move edit| Msg.Edit(move edit),
+                Msg.Clear,
+                |i| Msg.Page(i),
+            )
+        },
+        { mut body => draw_page(s, mut body) },
+    )
+}
+
+priv fn draw_page(s: State, mut v: ui.View<Msg>) {
+    glass.form(mut v, "form") { mut fields =>
+        if s.page == 1 {
+            appearance(s, mut fields)
+        } else if s.page == 2 {
+            notifications(s, mut fields)
+        } else if s.page == 3 {
+            privacy(s, mut fields)
+        } else {
+            general(s, mut fields)
+        }
+    }
+}
+
+priv fn general(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    if p.system_colors {
+        glass.section(mut v, "colors", p, "", 1) { mut row, _ =>
+            glass.setting(mut row, "highlight", p, "Text highlight", "") { mut sample =>
+                glass.highlighted_text(mut sample, "sample", p, "Sample text")
+            }
+        }
+    }
+    glass.section(mut v, "startup", p, "Startup", 2) { mut row, index =>
+        if index == 0 {
+            glass.toggle_row(
+                mut row,
+                "login",
+                p,
+                "Open at login",
+                "Start Glass Showcase when you sign in.",
+                s.login,
+                true,
+                .ToggleLogin,
+            )
+        } else {
+            glass.toggle_row(
+                mut row,
+                "background",
+                p,
+                "Keep running in the background",
+                "Continue delivering notifications after the window closes.",
+                s.background,
+                true,
+                .ToggleBackground,
+            )
+        }
+    }
+    glass.section(mut v, "updates", p, "Updates", 1) { mut row, _ =>
+        glass.toggle_row(
+            mut row,
+            "automatic",
+            p,
+            "Check for updates automatically",
+            "Download new releases over the stable channel.",
+            s.updates,
+            true,
+            .ToggleUpdates,
+        )
+    }
+    glass.section(mut v, "reset", p, "Reset", 1) { mut row, _ =>
+        glass.setting(
+            mut row,
+            "reset_all",
+            p,
+            "Reset all settings",
+            "Restore every pane to its original values.",
+        ) { mut actions =>
+            glass.button(mut actions, "reset", p, "Reset", .Normal, changed(s), .Reset)
+        }
+    }
+}
+
+priv fn appearance(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    glass.section(mut v, "display", p, "Display", 5) { mut row, index =>
+        if index == 0 {
+            glass.toggle_row(
+                mut row,
+                "dark",
+                p,
+                "Dark appearance",
+                "Use dark colors throughout the window.",
+                p.dark,
+                true,
+                .Dark,
+            )
+        } else if index == 1 {
+            glass.toggle_row(
+                mut row,
+                "contrast",
+                p,
+                "Increase contrast",
+                "Strengthen borders and text contrast.",
+                p.high_contrast,
+                true,
+                .Contrast,
+            )
+        } else if index == 2 {
+            glass.toggle_row(
+                mut row,
+                "differentiate",
+                p,
+                "Differentiate without color",
+                "Add a checkmark to selected controls.",
+                p.differentiate,
+                true,
+                .Differentiate,
+            )
+        } else if index == 3 {
+            glass.toggle_row(
+                mut row,
+                "motion",
+                p,
+                "Reduce motion",
+                "Turn off animated control transitions.",
+                p.reduced_motion,
+                true,
+                .Motion,
+            )
+        } else {
+            glass.toggle_row(
+                mut row,
+                "opaque",
+                p,
+                "Use solid surfaces",
+                "Remove window tint and transparency.",
+                p.opaque,
+                true,
+                .Opaque,
+            )
+        }
+    }
+    glass.section(mut v, "accent_section", p, "Accent", 1) { mut row, _ =>
+        glass.picker(
+            mut row,
+            "accent",
+            p,
+            "Accent color",
+            ["System", "Blue", "Purple"],
+            s.accent_picker,
+            true,
+            |action| Msg.PickAccent(action),
+        )
+    }
+    glass.section(mut v, "tint_section", p, "Window tint", 1) { mut row, _ =>
+        glass.intensity_control(mut row, "tint", p, s.intensity, |value| Msg.Tint(value))
+    }
+}
+
+priv fn notifications(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    glass.section(mut v, "messages", p, "Messages", 4) { mut row, index =>
+        if index == 0 {
+            glass.toggle_row(
+                mut row,
+                "alerts",
+                p,
+                "Desktop alerts",
+                "Show banners when messages arrive.",
+                s.alerts,
+                true,
+                .ToggleAlerts,
+            )
+        } else if index == 1 {
+            glass.toggle_row(
+                mut row,
+                "sound",
+                p,
+                "Play a sound",
+                "Requires desktop alerts.",
+                s.sound,
+                s.alerts,
+                .ToggleSound,
+            )
+        } else if index == 2 {
+            glass.toggle_row(
+                mut row,
+                "previews",
+                p,
+                "Show message previews",
+                "Requires desktop alerts.",
+                s.previews,
+                s.alerts,
+                .TogglePreviews,
+            )
+        } else {
+            glass.toggle_row(
+                mut row,
+                "digest",
+                p,
+                "Weekly summary",
+                "Receive a digest of unread messages.",
+                s.digest,
+                true,
+                .ToggleDigest,
+            )
+        }
+    }
+    glass.section(mut v, "schedule", p, "Schedule", 1) { mut row, _ =>
+        glass.picker(
+            mut row,
+            "day",
+            p,
+            "Delivery day",
+            ["Monday", "Wednesday", "Friday"],
+            s.day_picker,
+            s.digest,
+            |action| Msg.PickDay(action),
+        )
+    }
+}
+
+priv fn privacy(s: State, mut v: ui.View<Msg>) {
+    let p = s.prefs
+    glass.section(mut v, "diagnostics", p, "Diagnostics", 2) { mut row, index =>
+        if index == 0 {
+            glass.toggle_row(
+                mut row,
+                "analytics",
+                p,
+                "Share anonymous usage data",
+                "Helps improve the showcase. No personal data is collected.",
+                s.analytics,
+                true,
+                .ToggleAnalytics,
+            )
+        } else {
+            glass.toggle_row(
+                mut row,
+                "crashes",
+                p,
+                "Send crash reports",
+                "Requires anonymous usage data.",
+                s.crashes,
+                s.analytics,
+                .ToggleCrashes,
+            )
+        }
+    }
+    glass.section(mut v, "search", p, "Search", 1) { mut row, _ =>
+        glass.toggle_row(
+            mut row,
+            "keep_query",
+            p,
+            "Keep search when switching panes",
+            "Leave the current search text in place as you browse.",
+            s.keep_query,
+            true,
+            .ToggleKeepQuery,
+        )
+    }
+    glass.section(mut v, "history", p, "History", 1) { mut row, _ =>
+        glass.setting(
+            mut row,
+            "clear_history",
+            p,
+            "Clear navigation history",
+            "Disable Back and Forward until you visit another pane.",
+        ) { mut actions =>
+            glass.button(
+                mut actions,
+                "clear",
+                p,
+                "Clear",
+                .Normal,
+                s.history.can_back() || s.history.can_forward(),
+                .ClearHistory,
+            )
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { glass.GlassMac } {
+    let nav = if s.prefs.unified {
+        ui.key("settings").child("material").child("sidebar").child("nav")
+    } else {
+        ui.key("settings").child("sidebar").child("nav")
+    }
+    if !(msg is .PrefsChanged) && !(msg is .Tab(_)) {
+        if !(msg is .PickAccent(_)) { s.accent_picker.open = false }
+        if !(msg is .PickDay(_)) { s.day_picker.open = false }
+    }
+    match move msg {
+        .Tab(reverse) => s.traversal.tab(reverse, mut cmds)
+        .Edit(edit) => s.composition.edit(mut s.query, edit)
+        .Clear => {
+            s.composition.clear_and_focus(mut s.query, mut cmds, nav.child("search-row").child("nav-search"))
+        }
+        .Page(index) => {
+            if index < 4 && index != s.page {
+                s.composition.reset()
+                if !s.keep_query { s.query.set("") }
+                glass.remember(mut s.history, s.page)
+                glass.remember(mut s.history, index)
+                s.page = index
+            }
+            if index < 4 {
+                cmds.focus(nav.child("list").child("nav-row-$index").child("action"))
+            }
+        }
+        .Back => {
+            if glass.back(mut s.history) is .Some(index) {
+                s.page = index
+                s.composition.reset()
+                if !s.keep_query { s.query.set("") }
+            }
+        }
+        .Forward => {
+            if glass.forward(mut s.history) is .Some(index) {
+                s.page = index
+                s.composition.reset()
+                if !s.keep_query { s.query.set("") }
+            }
+        }
+        .ToggleLogin => s.login = !s.login
+        .ToggleBackground => s.background = !s.background
+        .ToggleUpdates => s.updates = !s.updates
+        .ToggleAlerts => s.alerts = !s.alerts
+        .ToggleSound => {
+            if s.alerts { s.sound = !s.sound }
+        }
+        .TogglePreviews => {
+            if s.alerts { s.previews = !s.previews }
+        }
+        .ToggleDigest => s.digest = !s.digest
+        .PickAccent(action) => {
+            if s.accent_picker.apply(action, 3, true) {
+                s.accent = s.accent_picker.selected
+                s.prefs.accent_rgb = match s.accent {
+                    1 => .Some(0x007aff)
+                    2 => .Some(0xaf52de)
+                    _ => s.baseline.accent_rgb
+                }
+            }
+            cmds.focus(ui.key("settings").child("content").child("appearance").child("form")
+                .child("accent_section").child("accent").child("select").child("trigger").child("action"))
+        }
+        .PickDay(action) => {
+            if s.day_picker.apply(action, 3, s.digest) {
+                s.day = s.day_picker.selected
+            }
+            if s.digest {
+                cmds.focus(ui.key("settings").child("content").child("notifications").child("form")
+                    .child("schedule").child("day").child("select").child("trigger").child("action"))
+            }
+        }
+        .Dark => s.prefs.dark = !s.prefs.dark
+        .Contrast => s.prefs.high_contrast = !s.prefs.high_contrast
+        .Differentiate => s.prefs.differentiate = !s.prefs.differentiate
+        .Motion => s.prefs.reduced_motion = !s.prefs.reduced_motion
+        .Opaque => s.prefs.opaque = !s.prefs.opaque
+        .Tint(value) => {
+            s.intensity = value
+            s.prefs.tint_percent = match value {
+                .System => .None
+                .Tint(n) => .Some(n)
+            }
+        }
+        .ToggleAnalytics => s.analytics = !s.analytics
+        .ToggleCrashes => {
+            if s.analytics { s.crashes = !s.crashes }
+        }
+        .ToggleKeepQuery => s.keep_query = !s.keep_query
+        .ClearHistory => {
+            s.history = glass.History {}
+            glass.remember(mut s.history, s.page)
+        }
+        .PrefsChanged => {
+            let fresh = glass.Prefs { unified: true, ..glass.refresh(mut s.fd, s.baseline) }
+            s.baseline = fresh
+            let old = s.prefs
+            let accent = if s.accent_picker.selected == 0 { fresh.accent_rgb } else { old.accent_rgb }
+            s.prefs = glass.Prefs { accent_rgb: accent, tint_percent: old.tint_percent, ..fresh }
+        }
+        .Reset => {
+            s = State { prefs: s.baseline, baseline: s.baseline, fd: s.fd }
+            glass.remember(mut s.history, 0)
+        }
+    }
+}
+
+priv fn reduce(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { glass.GlassMac } {
+    update(mut s, move msg, mut cmds)
+    cmds
+}
+
+pub fn main() -> u8 {
+    provide { glass.GlassMac, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--smoke" { return smoke() }
+        if args.len() > 0 && args[0] == "--render" { return render(args) }
+        run_window()
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let p = s.prefs
+    sh.window_with(ui.app.MAIN, "Glass Showcase", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(724.0, 628.0)
+            min: .Some(ui.app.Size.new(560.0, 360.0))
+            toolbar: .Unified { sidebar_w: if glass.solid(p) { 0.0 } else { glass.SETTINGS_SIDEBAR } }
+        }
+        theme: if p.dark { .Dark } else { .Light }
+        motion: if p.reduced_motion { .Reduced } else { .Full }
+    })
+    glass.subscribe(mut sh, s.fd, .PrefsChanged)
+}
+
+priv fn live_draw(_window: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    glass.tab_keys(mut v, |reverse| Msg.Tab(reverse))
+    draw(s, mut v)
+}
+
+priv fn run_window() -> u8 needs { ui.WindowHost, glass.GlassMac } {
+    let fd = -1i32
+    let sampled = glass.refresh(mut fd, glass.Prefs {})
+    defer glass.watch_stop()
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    let s = initial()
+    s.prefs = glass.Prefs { unified: true, ..sampled }
+    s.baseline = s.prefs
+    s.fd = fd
+    while runner.next(mut s, shell, live_draw, |mut state: State, move msg: Msg, mut cmds: ui.Cmds<Msg>| {
+        update(mut state, move msg, mut cmds)
+    }) { s.traversal.after_turn(mut runner, ui.app.MAIN) }
+    if runner.has_open_error(ui.app.MAIN) { return 2u8 }
+    0u8
+}
+
+priv fn render(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 5 { return 2u8 }
+    let width = std.num.parse_u64(args[2]) ?? return 2u8
+    let height = std.num.parse_u64(args[3]) ?? return 2u8
+    if width == 0 || height == 0 || width > 4096 || height > 4096 { return 2u8 }
+    let light = args[4] == "light"
+    let dark = args[4] == "dark"
+    if !light && !dark { return 2u8 }
+    let w: f32 = std.num.max<u64>(width, 560u64).to_f32()
+    let h: f32 = std.num.max<u64>(height, 360u64).to_f32()
+    let s = initial()
+    s.prefs.dark = dark
+    // Deterministic offscreen fixtures only. These values never enter the native adapter.
+    if args.len() > 5 {
+        let variant = args[5]
+        if variant != "neutral" && variant != "distinct" && variant != "contrast" { return 2u8 }
+        let contrast = variant == "contrast"
+        s.prefs = glass.Prefs {
+            unified: true, system_colors: true, dark
+            high_contrast: contrast, reduced_motion: contrast, opaque: contrast, differentiate: contrast
+            accent_rgb: .Some(0x858585)
+            selection_rgb: .Some(if dark { 0x585858 } else { 0x676767 })
+            selection_foreground_rgb: .Some(0xffffff)
+            focus_rgb: .Some(0x939393)
+            highlight_rgb: .Some(if variant == "distinct" { 0xf3cb72 } else { 0xcacaca })
+            highlight_foreground_rgb: .Some(0x161616)
+        }
+    }
+    s.baseline = s.prefs
+    let window = ui.Window.open(w, h, "Glass Showcase", if dark { .Dark } else { .Light }, .Headless { scale: .Retina2x })
+    defer window.close()
+    if !window.is_open() { return 3u8 }
+    let scene = ui.Scene.open<Msg>(256, w, h)
+    scene.prefer(.Instant)
+    let kind = scene.step_host_with(s, mut window, draw)
+    let _ = window.present_offscreen(mut scene, kind, true)
+    let size = window.pixel_size()
+    let px = std.buf.filled<u8>(size.byte_len(), 0u8)
+    let wrote = {
+        let dst = std.buf.slice_u8_mut(mut px, 0, size.byte_len())
+        window.read_pixels(mut dst)
+    }
+    if wrote == 0 || wrote != size.byte_len() { return 4u8 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.buf.slice<u8>(px, 0, wrote))
+    std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move bytes)) ?? return 5u8
+    std.sys.Stdio.write_out("pixels ${size.w} ${size.h}\n") ?? ()
+    let root = ui.key("settings")
+    let side = root.child("material").child("sidebar")
+    let nav = side.child("nav")
+    let content = root.child("content")
+    let toolbar = content.child("toolbar")
+    let page = content.child("general")
+    report(scene, side, "sidebar")
+    report(scene, nav.child("search-row").child("nav-search"), "search")
+    report(scene, nav.child("list").child("nav-row-0"), "selected")
+    report(scene, content.child("toolbar").child("history").child("back").child("action"), "back")
+    report(scene, content.child("toolbar").child("history").child("forward").child("action"), "forward")
+    report(scene, toolbar.child("title"), "title")
+    report(scene, page, "page")
+    report(scene, page.child("form").child("startup"), "startup")
+    report(scene, page.child("form").child("startup").child("login"), "login")
+    report(scene, page.child("form").child("startup").child("background"), "background")
+    report(scene, page.child("form").child("reset"), "reset")
+    0u8
+}
+
+priv fn report(scene: ui.Scene<Msg>, key: ui.Id, label: str) needs { std.sys.Stdio } {
+    if scene.rect_of(key) is .Some(r) {
+        std.sys.Stdio.write_out("$label ${r.x} ${r.y} ${r.w} ${r.h}\n") ?? ()
+    }
+}
+
+priv fn smoke() -> u8 needs { glass.GlassMac } {
+    let s = initial()
+    let scene = ui.Scene.open<Msg>(256, 724.0, 628.0)
+    let window = ui.Window.headless(.Light)
+    let root = ui.key("settings")
+    let side = root.child("material").child("sidebar")
+    let nav = side.child("nav")
+    let search = nav.child("search-row").child("nav-search")
+    let rows = nav.child("list")
+    let content = root.child("content")
+    let toolbar = content.child("toolbar")
+    let back = toolbar.child("history").child("back").child("action")
+    let forward = toolbar.child("history").child("forward").child("action")
+    let general = content.child("general")
+    let appearance = content.child("appearance")
+    let notifications = content.child("notifications")
+    let privacy = content.child("privacy")
+
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(side_rect) = scene.rect_of(side) else { return 1u8 }
+    assert side_rect.w == 216.0 && s.page == 0
+    assert scene.slab.shown.find(general.child("form").child("startup").child("login").child("action")).is_some()
+    assert scene.slab.shown.find(back).is_some() && scene.slab.shown.find(forward).is_some()
+    let .Some(back_off) = scene.a11y.node(back) else { return 1u8 }
+    let .Some(forward_off) = scene.a11y.node(forward) else { return 1u8 }
+    assert (back_off.flags & ui.DISABLED) != 0 && (forward_off.flags & ui.DISABLED) != 0
+
+    scene.input_with(mut s, .Focus { id: search }, draw, reduce)
+    scene.input_with(mut s, .Commit { text: "app", composed: false }, draw, reduce)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value == "app" && s.page == 0
+    assert scene.slab.shown.find(rows.child("nav-row-1")).is_some()
+    assert scene.slab.shown.find(rows.child("nav-row-0")).is_none()
+    scene.input_with(mut s, .Activate { id: nav.child("search-row").child("clear") }, draw, reduce)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value.is_empty() && scene.focused() == search
+    scene.input_with(mut s, .Focus { id: search }, draw, reduce)
+    scene.input_with(mut s, .Commit { text: "missing", composed: false }, draw, reduce)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.slab.shown.find(rows.child("nav-empty")).is_some() && s.page == 0
+    scene.input_with(mut s, .Activate { id: nav.child("search-row").child("clear") }, draw, reduce)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert s.query.value.is_empty()
+
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-1").child("action") }, draw, reduce)
+    assert s.page == 1 && glass.History.can_back(s.history) && !glass.History.can_forward(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let detail = appearance.child("form")
+    assert scene.slab.shown.find(detail.child("display").child("dark").child("action")).is_some()
+    assert scene.slab.shown.find(general.child("form")).is_none()
+    scene.input_with(mut s, .Activate { id: detail.child("display").child("dark").child("action") }, draw, reduce)
+    assert s.prefs.dark
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(dark_on) = scene.a11y.node(detail.child("display").child("dark").child("action")) else { return 1u8 }
+    assert (dark_on.flags & ui.CHECKED) != 0
+
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-2").child("action") }, draw, reduce)
+    assert s.page == 2
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let messages = notifications.child("form").child("messages")
+    let alerts = messages.child("alerts").child("action")
+    let sound = messages.child("sound").child("action")
+    scene.input_with(mut s, .Activate { id: alerts }, draw, reduce)
+    assert !s.alerts
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(sound_off) = scene.a11y.node(sound) else { return 1u8 }
+    assert (sound_off.flags & ui.DISABLED) != 0
+    let before_sound = s.sound
+    scene.input_with(mut s, .Activate { id: sound }, draw, reduce)
+    assert s.sound == before_sound
+    scene.input_with(mut s, .Activate { id: alerts }, draw, reduce)
+    assert s.alerts
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(sound_on) = scene.a11y.node(sound) else { return 1u8 }
+    assert (sound_on.flags & ui.DISABLED) == 0
+
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-3").child("action") }, draw, reduce)
+    assert s.page == 3
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let diagnostics = privacy.child("form").child("diagnostics")
+    let analytics = diagnostics.child("analytics").child("action")
+    let crashes = diagnostics.child("crashes").child("action")
+    let .Some(crashes_off) = scene.a11y.node(crashes) else { return 1u8 }
+    assert (crashes_off.flags & ui.DISABLED) != 0
+    scene.input_with(mut s, .Activate { id: analytics }, draw, reduce)
+    assert s.analytics
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(crashes_on) = scene.a11y.node(crashes) else { return 1u8 }
+    assert (crashes_on.flags & ui.DISABLED) == 0
+    scene.input_with(mut s, .Activate { id: crashes }, draw, reduce)
+    assert s.crashes
+
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(back_on) = scene.a11y.node(back) else { return 1u8 }
+    let .Some(forward_off) = scene.a11y.node(forward) else { return 1u8 }
+    assert (back_on.flags & ui.DISABLED) == 0 && (forward_off.flags & ui.DISABLED) != 0
+    assert glass.History.can_back(s.history) && !glass.History.can_forward(s.history)
+
+    scene.input_with(mut s, .Activate { id: back }, draw, reduce)
+    assert s.page == 2 && glass.History.can_back(s.history) && glass.History.can_forward(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(forward_ready) = scene.a11y.node(forward) else { return 1u8 }
+    assert (forward_ready.flags & ui.DISABLED) == 0
+    scene.input_with(mut s, .Activate { id: forward }, draw, reduce)
+    assert s.page == 3 && !glass.History.can_forward(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Activate { id: back }, draw, reduce)
+    scene.input_with(mut s, .Activate { id: back }, draw, reduce)
+    assert s.page == 1
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    assert scene.slab.shown.find(appearance.child("form").child("display")).is_some()
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-2").child("action") }, draw, reduce)
+    assert s.page == 2 && !glass.History.can_forward(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(branch_forward) = scene.a11y.node(forward) else { return 1u8 }
+    assert (branch_forward.flags & ui.DISABLED) != 0
+
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-3").child("action") }, draw, reduce)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let clear_history = privacy.child("form").child("history").child("clear_history").child("clear")
+    scene.input_with(mut s, .Activate { id: clear_history }, draw, reduce)
+    assert !glass.History.can_back(s.history) && !glass.History.can_forward(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(cleared_back) = scene.a11y.node(back) else { return 1u8 }
+    assert (cleared_back.flags & ui.DISABLED) != 0
+
+    scene.input_with(mut s, .Activate { id: rows.child("nav-row-0").child("action") }, draw, reduce)
+    assert s.page == 0
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let reset = general.child("form").child("reset").child("reset_all").child("reset")
+    let .Some(reset_on) = scene.a11y.node(reset) else { return 1u8 }
+    assert (reset_on.flags & ui.DISABLED) == 0
+    scene.input_with(mut s, .Activate { id: reset }, draw, reduce)
+    assert s.page == 0 && !s.prefs.dark && !s.analytics && !s.crashes && s.alerts && s.sound && s.digest
+    assert s.background && s.updates && s.keep_query && s.day == 0 && s.accent == 0
+    assert s.intensity == glass.Intensity.System && !glass.History.can_back(s.history)
+    let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+    let .Some(reset_off) = scene.a11y.node(reset) else { return 1u8 }
+    assert (reset_off.flags & ui.DISABLED) != 0
+    0u8
+}
