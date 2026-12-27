@@ -439,6 +439,19 @@ test "a throwing color getter leaves other slots available" {
         assert sample.highlight_rgb == .Some(0xcc9966u32)
         assert glass_fixture.Fixture.sample_mode(1) == 1i32
         assert glass.snapshot().accent_rgb.is_some()
+        assert glass_fixture.Fixture.sample_mode(5) == 1i32
+        assert glass.mac_highlight_rgb() == glass.RGB_UNAVAILABLE
+        assert glass.mac_accent_rgb() == 0x336699u32
+        assert glass.mac_highlight_rgb() == 0xcc9966u32
+    }
+}
+
+test "a throwing color conversion affects only that sample" {
+    provide { glass.GlassMac, glass_fixture.Fixture } {
+        assert glass_fixture.Fixture.sample_mode(6) == 1i32
+        defer glass_fixture.Fixture.sample_mode(0)
+        assert glass.mac_accent_rgb() == glass.RGB_UNAVAILABLE
+        assert glass.mac_accent_rgb() == 0x336699u32
     }
 }
 

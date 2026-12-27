@@ -64,14 +64,29 @@ static void glass_fixture_instrument_observer(id observer, SEL selector) {
 
 // Change only the getters in this test process. Mode 1 supplies colors,
 // mode 2 also inverts Reduce Motion, mode 3 fails a synchronous snapshot,
-// mode 4 fails just the accent getter inside the drawing scope.
+// modes 4 and 5 throw once in the accent and highlight getters respectively,
+// mode 6 returns a color that throws during conversion.
 // Restore the original implementations on exit, including on early returns.
 static IMP originalAccent, originalHighlight, originalMotion;
 static int32_t sampleMode;
 
+@interface GlassFixtureThrowingColor : NSColor
+@end
+@implementation GlassFixtureThrowingColor
+- (NSColor *)colorUsingColorSpace:(NSColorSpace *)space {
+    sampleMode = 1;
+    [NSException raise:@"GlassFixtureConversionFailure" format:@"injected conversion failure"];
+    return nil;
+}
+@end
+
 static NSColor *fixture_color(id self, SEL selector) {
     (void)self;
-    if (sampleMode == 4 && selector == @selector(controlAccentColor)) {
+    if (sampleMode == 6 && selector == @selector(controlAccentColor)) {
+        return [GlassFixtureThrowingColor new];
+    }
+    if ((sampleMode == 4 && selector == @selector(controlAccentColor)) ||
+        (sampleMode == 5 && selector == @selector(selectedTextBackgroundColor))) {
         // Later AppKit colors may themselves consult controlAccentColor.
         sampleMode = 1;
         [NSException raise:@"GlassFixtureColorFailure" format:@"injected color failure"];

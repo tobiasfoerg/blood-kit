@@ -416,7 +416,13 @@ priv fn drawing_block_imp(block: DrawingBlock) needs { GlassNativeSys } {
 priv fn guard_color_imp(ctx: Option<GlassObj>) needs { GlassNativeSys } {
     let .Some(holder) = ctx else { return }
     let .Some(slot) = int_at(holder, 1u64) else { return }
-    let color = resolve_slot(GlassNativeSys.color_class(), slot.to_u32())
+    // Call both AppKit helpers directly from the guard. On Blood 0.0.24
+    // arm64, an intervening direct-backend frame can prevent an Objective-C
+    // exception from reaching blood_objc_try during lookup or conversion.
+    let color = match named_color(GlassNativeSys.color_class(), slot.to_u32()) {
+        .Some(named) => rgb_from_color(named, slot.to_u32())
+        .None => RGB_UNAVAILABLE
+    }
     let _ = append_u32(holder, color)
 }
 
@@ -567,13 +573,6 @@ priv fn rgb_from_color(color: GlassObj, slot: u32) -> u32 needs { GlassNativeSys
         return (clamp_byte(r) << 16u32) | (clamp_byte(g) << 8u32) | clamp_byte(b)
     }
     (clamp_byte(red) << 16u32) | (clamp_byte(green) << 8u32) | clamp_byte(blue)
-}
-
-priv fn resolve_slot(color_cls: GlassClass, slot: u32) -> u32 needs { GlassNativeSys } {
-    match named_color(color_cls, slot) {
-        .Some(color) => rgb_from_color(color, slot)
-        .None => RGB_UNAVAILABLE
-    }
 }
 
 priv fn flags_pooled() -> u64 needs { GlassNativeSys } {
