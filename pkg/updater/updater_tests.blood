@@ -2,7 +2,7 @@ namespace updater
 
 test "interrupted health keeps the backup until a locked terminal receipt matches the running image" {
     provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-health")?
+        let td = std.r#test.TempDir.with_prefix("bloods-health")?
         defer std.r#test.TempDir.close_quiet(move td)
         let path = std.r#test.TempDir.path(td)
         let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
@@ -52,7 +52,7 @@ test "interrupted health keeps the backup until a locked terminal receipt matche
 test "interrupted commit and failed rollback require a different higher recovery image" {
     provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
         for restoring in [false, true] {
-            let td = std.r#test.TempDir.with_prefix("kit-reinstall")?
+            let td = std.r#test.TempDir.with_prefix("bloods-reinstall")?
             defer std.r#test.TempDir.close_quiet(move td)
             let path = std.r#test.TempDir.path(td)
             let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
@@ -192,7 +192,7 @@ priv fn abc(offset: u64, _limit: u64) -> Option<Vec<u8>> {
 
 test "two app keys, channels and transactions stay separate even under one root" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-apps")?
+        let td = std.r#test.TempDir.with_prefix("bloods-apps")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "state")?
         let (a, raw, sig) = fixture(root, false)?
@@ -247,7 +247,7 @@ test "offline feed validation enforces the same bounds and host syntax as poll" 
 
 test "consent, build order, on-disk bytes and host identity must all pass" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-identity")?
+        let td = std.r#test.TempDir.with_prefix("bloods-identity")?
         defer std.r#test.TempDir.close_quiet(move td)
         let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
         let u = check(t, .Stable, .Check, t.app_id, 1, 1, raw, sig)?
@@ -279,7 +279,7 @@ test "consent, build order, on-disk bytes and host identity must all pass" {
 
 test "unsigned application cannot hand off, stale or corrupt journals fail closed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, Mac } {
-        let td = std.r#test.TempDir.with_prefix("kit-recovery")?
+        let td = std.r#test.TempDir.with_prefix("bloods-recovery")?
         defer std.r#test.TempDir.close_quiet(move td)
         let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
         let a = App { trust: t, bundle: std.r#test.TempDir.join(td, "Synthetic.app")?, team: "ABCDEFGHIJ", installed: 1 }

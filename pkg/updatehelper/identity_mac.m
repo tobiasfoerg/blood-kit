@@ -5,7 +5,7 @@
 // subprocesses. Every malformed input, missing proof, unsupported platform or
 // Security API error returns 0.
 #if !__has_feature(objc_arc)
-#error "pkg/updater/identity_mac.m requires -fobjc-arc"
+#error "pkg/updatehelper/identity_mac.m requires -fobjc-arc"
 #endif
 
 #import <Foundation/Foundation.h>
@@ -24,9 +24,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char *const kit_minimum_os_version = "15.0";
+static const char *const bloods_minimum_os_version = "15.0";
 
-static uint32_t kit_read_u32(const uint8_t *bytes, bool big_endian) {
+static uint32_t bloods_read_u32(const uint8_t *bytes, bool big_endian) {
     if (big_endian) {
         return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
                ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
@@ -35,13 +35,13 @@ static uint32_t kit_read_u32(const uint8_t *bytes, bool big_endian) {
            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static uint64_t kit_read_u64(const uint8_t *bytes, bool big_endian) {
-    uint64_t high = (uint64_t)kit_read_u32(bytes, big_endian);
-    uint64_t low = (uint64_t)kit_read_u32(bytes + 4, big_endian);
+static uint64_t bloods_read_u64(const uint8_t *bytes, bool big_endian) {
+    uint64_t high = (uint64_t)bloods_read_u32(bytes, big_endian);
+    uint64_t low = (uint64_t)bloods_read_u32(bytes + 4, big_endian);
     return big_endian ? ((high << 32) | low) : ((low << 32) | high);
 }
 
-static uint32_t kit_host_cpu_type(void) {
+static uint32_t bloods_host_cpu_type(void) {
 #if defined(__arm64__)
     return CPU_TYPE_ARM64;
 #elif defined(__x86_64__)
@@ -51,12 +51,12 @@ static uint32_t kit_host_cpu_type(void) {
 #endif
 }
 
-static bool kit_host_os_supported(void) {
+static bool bloods_host_os_supported(void) {
     NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
     return version.majorVersion >= 15;
 }
 
-static bool kit_minimum_os_supported(uint32_t packed) {
+static bool bloods_minimum_os_supported(uint32_t packed) {
     uint32_t major = packed >> 16;
     uint32_t minor = (packed >> 8) & 0xffu;
     uint32_t patch = packed & 0xffu;
@@ -70,7 +70,7 @@ static bool kit_minimum_os_supported(uint32_t packed) {
     return (uint64_t)patch <= host_patch;
 }
 
-static bool kit_utf8_string(const uint8_t *bytes, uint64_t length,
+static bool bloods_utf8_string(const uint8_t *bytes, uint64_t length,
                             NSString *__strong *out) {
     if (!bytes || length == 0 || length > (uint64_t)NSUIntegerMax) {
         return false;
@@ -90,7 +90,7 @@ static bool kit_utf8_string(const uint8_t *bytes, uint64_t length,
     return true;
 }
 
-static bool kit_path_input(const uint8_t *bytes, uint64_t length,
+static bool bloods_path_input(const uint8_t *bytes, uint64_t length,
                            bool require_app_suffix, char path[PATH_MAX],
                            NSString *__strong *out_path) {
     if (!bytes || length == 0 || length >= (uint64_t)PATH_MAX ||
@@ -105,7 +105,7 @@ static bool kit_path_input(const uint8_t *bytes, uint64_t length,
         }
     }
     NSString *string = nil;
-    if (!kit_utf8_string(bytes, length, &string)) return false;
+    if (!bloods_utf8_string(bytes, length, &string)) return false;
     if (!string.isAbsolutePath) return false;
     memcpy(path, bytes, (size_t)length);
     path[length] = '\0';
@@ -113,7 +113,7 @@ static bool kit_path_input(const uint8_t *bytes, uint64_t length,
     return true;
 }
 
-static bool kit_valid_bundle_id(const uint8_t *bytes, uint64_t length) {
+static bool bloods_valid_bundle_id(const uint8_t *bytes, uint64_t length) {
     if (!bytes || length == 0 || length > 255) return false;
     bool segment_has_character = false;
     for (uint64_t i = 0; i < length; i++) {
@@ -133,7 +133,7 @@ static bool kit_valid_bundle_id(const uint8_t *bytes, uint64_t length) {
     return segment_has_character;
 }
 
-static bool kit_valid_team_id(const uint8_t *bytes, uint64_t length) {
+static bool bloods_valid_team_id(const uint8_t *bytes, uint64_t length) {
     if (!bytes || length != 10) return false;
     for (uint64_t i = 0; i < length; i++) {
         uint8_t c = bytes[i];
@@ -144,11 +144,11 @@ static bool kit_valid_team_id(const uint8_t *bytes, uint64_t length) {
     return true;
 }
 
-static bool kit_valid_build(uint64_t build) {
+static bool bloods_valid_build(uint64_t build) {
     return build != 0 && build < 1000000000000000000ULL;
 }
 
-static bool kit_join_path(const char *base, const char *name,
+static bool bloods_join_path(const char *base, const char *name,
                           char out[PATH_MAX]) {
     size_t base_length = strlen(base);
     size_t name_length = strlen(name);
@@ -164,7 +164,7 @@ static bool kit_join_path(const char *base, const char *name,
     return true;
 }
 
-static bool kit_canonical_existing(const char *path, bool want_directory,
+static bool bloods_canonical_existing(const char *path, bool want_directory,
                                    bool want_regular) {
     char resolved[PATH_MAX];
     if (!realpath(path, resolved)) return false;
@@ -177,7 +177,7 @@ static bool kit_canonical_existing(const char *path, bool want_directory,
     return false;
 }
 
-static bool kit_read_file(const char *path, size_t maximum,
+static bool bloods_read_file(const char *path, size_t maximum,
                           uint8_t **out_bytes, size_t *out_length) {
     *out_bytes = NULL;
     *out_length = 0;
@@ -221,7 +221,7 @@ static bool kit_read_file(const char *path, size_t maximum,
     return true;
 }
 
-static bool kit_read_regular_prefix(const char *path, uint8_t out[4],
+static bool bloods_read_regular_prefix(const char *path, uint8_t out[4],
                                     size_t *out_count) {
     *out_count = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -247,19 +247,19 @@ static bool kit_read_regular_prefix(const char *path, uint8_t out[4],
     return true;
 }
 
-static bool kit_macho_magic(const uint8_t magic[4]) {
-    uint32_t little = kit_read_u32(magic, false);
+static bool bloods_macho_magic(const uint8_t magic[4]) {
+    uint32_t little = bloods_read_u32(magic, false);
     return little == MH_MAGIC || little == MH_CIGAM ||
            little == MH_MAGIC_64 || little == MH_CIGAM_64 ||
            little == FAT_MAGIC || little == FAT_CIGAM ||
            little == FAT_MAGIC_64 || little == FAT_CIGAM_64;
 }
 
-static bool kit_validate_slice(const uint8_t *bytes, size_t length,
+static bool bloods_validate_slice(const uint8_t *bytes, size_t length,
                                uint32_t expected_cpu, bool has_expected_cpu,
                                bool require_execute, bool *saw_host) {
     if (!bytes || length < 28) return false;
-    uint32_t magic_little = kit_read_u32(bytes, false);
+    uint32_t magic_little = bloods_read_u32(bytes, false);
     bool big_endian = false;
     bool is_64 = false;
     if (magic_little == MH_MAGIC) {
@@ -279,10 +279,10 @@ static bool kit_validate_slice(const uint8_t *bytes, size_t length,
     }
     size_t header_size = is_64 ? 32u : 28u;
     if (length < header_size) return false;
-    uint32_t cpu_type = kit_read_u32(bytes + 4, big_endian);
-    uint32_t file_type = kit_read_u32(bytes + 12, big_endian);
-    uint32_t command_count = kit_read_u32(bytes + 16, big_endian);
-    uint32_t commands_size = kit_read_u32(bytes + 20, big_endian);
+    uint32_t cpu_type = bloods_read_u32(bytes + 4, big_endian);
+    uint32_t file_type = bloods_read_u32(bytes + 12, big_endian);
+    uint32_t command_count = bloods_read_u32(bytes + 16, big_endian);
+    uint32_t commands_size = bloods_read_u32(bytes + 20, big_endian);
     if (has_expected_cpu && cpu_type != expected_cpu) return false;
     if (cpu_type != CPU_TYPE_ARM64 && cpu_type != CPU_TYPE_X86_64) {
         return false;
@@ -300,17 +300,17 @@ static bool kit_validate_slice(const uint8_t *bytes, size_t length,
     uint32_t minimum_os = 0;
     for (uint32_t i = 0; i < command_count; i++) {
         if (offset + 8 > commands_end) return false;
-        uint32_t command = kit_read_u32(bytes + offset, big_endian);
+        uint32_t command = bloods_read_u32(bytes + offset, big_endian);
         uint32_t command_size =
-            kit_read_u32(bytes + offset + 4, big_endian);
+            bloods_read_u32(bytes + offset + 4, big_endian);
         if (command_size < 8 || (uint64_t)command_size > commands_end - offset) {
             return false;
         }
         if (command == LC_BUILD_VERSION) {
             if (command_size < 24) return false;
             uint32_t platform =
-                kit_read_u32(bytes + offset + 8, big_endian);
-            uint32_t minos = kit_read_u32(bytes + offset + 12, big_endian);
+                bloods_read_u32(bytes + offset + 8, big_endian);
+            uint32_t minos = bloods_read_u32(bytes + offset + 12, big_endian);
             if (platform == PLATFORM_MACOS) {
                 saw_macos = true;
                 saw_version = true;
@@ -320,7 +320,7 @@ static bool kit_validate_slice(const uint8_t *bytes, size_t length,
             }
         } else if (command == LC_VERSION_MIN_MACOSX) {
             if (command_size < 16) return false;
-            uint32_t minos = kit_read_u32(bytes + offset + 8, big_endian);
+            uint32_t minos = bloods_read_u32(bytes + offset + 8, big_endian);
             saw_macos = true;
             saw_version = true;
             if (minos > minimum_os) minimum_os = minos;
@@ -333,21 +333,21 @@ static bool kit_validate_slice(const uint8_t *bytes, size_t length,
     }
     if (offset != commands_end) return false;
     if (!saw_version || !saw_macos || saw_other_platform) return false;
-    if (!kit_minimum_os_supported(minimum_os)) return false;
-    if (cpu_type == kit_host_cpu_type()) *saw_host = true;
+    if (!bloods_minimum_os_supported(minimum_os)) return false;
+    if (cpu_type == bloods_host_cpu_type()) *saw_host = true;
     return true;
 }
 
-static bool kit_validate_macho_bytes(const uint8_t *bytes, size_t length,
+static bool bloods_validate_macho_bytes(const uint8_t *bytes, size_t length,
                                      bool require_execute) {
     if (!bytes || length < 28) return false;
-    uint32_t host_cpu = kit_host_cpu_type();
+    uint32_t host_cpu = bloods_host_cpu_type();
     if (host_cpu == 0) return false;
     bool saw_host = false;
-    uint32_t magic_big = kit_read_u32(bytes, true);
+    uint32_t magic_big = bloods_read_u32(bytes, true);
     if (magic_big == FAT_MAGIC || magic_big == FAT_MAGIC_64) {
         bool is_64 = magic_big == FAT_MAGIC_64;
-        uint32_t count = kit_read_u32(bytes + 4, true);
+        uint32_t count = bloods_read_u32(bytes + 4, true);
         size_t entry_size = is_64 ? 32u : 20u;
         if (count == 0 || count > 64 ||
             8 + (uint64_t)count * (uint64_t)entry_size > (uint64_t)length) {
@@ -356,22 +356,22 @@ static bool kit_validate_macho_bytes(const uint8_t *bytes, size_t length,
         for (uint32_t i = 0; i < count; i++) {
             const uint8_t *entry =
                 bytes + 8 + (size_t)i * entry_size;
-            uint32_t cpu_type = kit_read_u32(entry, true);
+            uint32_t cpu_type = bloods_read_u32(entry, true);
             uint64_t slice_offset;
             uint64_t slice_size;
             if (is_64) {
-                slice_offset = kit_read_u64(entry + 8, true);
-                slice_size = kit_read_u64(entry + 16, true);
+                slice_offset = bloods_read_u64(entry + 8, true);
+                slice_size = bloods_read_u64(entry + 16, true);
             } else {
-                slice_offset = (uint64_t)kit_read_u32(entry + 8, true);
-                slice_size = (uint64_t)kit_read_u32(entry + 12, true);
+                slice_offset = (uint64_t)bloods_read_u32(entry + 8, true);
+                slice_size = (uint64_t)bloods_read_u32(entry + 12, true);
             }
             if (slice_offset > (uint64_t)length ||
                 slice_size > (uint64_t)length - slice_offset ||
                 slice_size < 28) {
                 return false;
             }
-            if (!kit_validate_slice(bytes + (size_t)slice_offset,
+            if (!bloods_validate_slice(bytes + (size_t)slice_offset,
                                     (size_t)slice_size, cpu_type, true,
                                     require_execute, &saw_host)) {
                 return false;
@@ -379,30 +379,30 @@ static bool kit_validate_macho_bytes(const uint8_t *bytes, size_t length,
         }
         return saw_host;
     }
-    uint32_t magic_little = kit_read_u32(bytes, false);
+    uint32_t magic_little = bloods_read_u32(bytes, false);
     if (magic_little != MH_MAGIC && magic_little != MH_MAGIC_64 &&
         magic_little != MH_CIGAM && magic_little != MH_CIGAM_64) {
         return false;
     }
-    if (!kit_validate_slice(bytes, length, 0, false, require_execute,
+    if (!bloods_validate_slice(bytes, length, 0, false, require_execute,
                             &saw_host)) {
         return false;
     }
     return saw_host;
 }
 
-static bool kit_validate_macho_file(const char *path, bool require_execute) {
+static bool bloods_validate_macho_file(const char *path, bool require_execute) {
     uint8_t *bytes = NULL;
     size_t length = 0;
-    if (!kit_read_file(path, (size_t)1024 * 1024 * 1024, &bytes, &length)) {
+    if (!bloods_read_file(path, (size_t)1024 * 1024 * 1024, &bytes, &length)) {
         return false;
     }
-    bool valid = kit_validate_macho_bytes(bytes, length, require_execute);
+    bool valid = bloods_validate_macho_bytes(bytes, length, require_execute);
     free(bytes);
     return valid;
 }
 
-static NSString *kit_requirement_text(NSString *identifier, NSString *team,
+static NSString *bloods_requirement_text(NSString *identifier, NSString *team,
                                       bool require_notarized) {
     NSMutableString *text = [NSMutableString
         stringWithString:@"anchor apple generic"];
@@ -417,7 +417,7 @@ static NSString *kit_requirement_text(NSString *identifier, NSString *team,
     return text;
 }
 
-static SecRequirementRef kit_create_requirement(NSString *text) {
+static SecRequirementRef bloods_create_requirement(NSString *text) {
     SecRequirementRef requirement = NULL;
     OSStatus status = SecRequirementCreateWithString(
         (__bridge CFStringRef)text, kSecCSDefaultFlags, &requirement);
@@ -428,7 +428,7 @@ static SecRequirementRef kit_create_requirement(NSString *text) {
     return requirement;
 }
 
-static NSDictionary *kit_copy_signing_info(SecStaticCodeRef code) {
+static NSDictionary *bloods_copy_signing_info(SecStaticCodeRef code) {
     CFDictionaryRef information = NULL;
     OSStatus status = SecCodeCopySigningInformation(
         code, kSecCSSigningInformation, &information);
@@ -436,7 +436,7 @@ static NSDictionary *kit_copy_signing_info(SecStaticCodeRef code) {
     return (__bridge_transfer NSDictionary *)information;
 }
 
-static bool kit_check_code(const char *path, bool is_directory,
+static bool bloods_check_code(const char *path, bool is_directory,
                            SecRequirementRef requirement,
                            NSString *expected_identifier,
                            NSString *expected_team) {
@@ -461,7 +461,7 @@ static bool kit_check_code(const char *path, bool is_directory,
                            kSecCSStrictValidate | kSecCSCheckNestedCode;
         if (SecStaticCodeCheckValidity(code, flags, requirement) ==
             errSecSuccess) {
-            NSDictionary *information = kit_copy_signing_info(code);
+            NSDictionary *information = bloods_copy_signing_info(code);
             if (information) {
                 id identifier =
                     information[(__bridge NSString *)kSecCodeInfoIdentifier];
@@ -496,7 +496,7 @@ static bool kit_check_code(const char *path, bool is_directory,
     }
 }
 
-static bool kit_has_bundle_suffix(const char *name) {
+static bool bloods_has_bundle_suffix(const char *name) {
     static const char *const suffixes[] = {
         ".app", ".framework", ".xpc", ".appex", ".bundle", ".plugin"
     };
@@ -512,7 +512,7 @@ static bool kit_has_bundle_suffix(const char *name) {
     return false;
 }
 
-static bool kit_walk_nested(const char *directory_path,
+static bool bloods_walk_nested(const char *directory_path,
                             SecRequirementRef nested_requirement,
                             NSString *team, const char *skip_file,
                             int depth) {
@@ -530,7 +530,7 @@ static bool kit_walk_nested(const char *directory_path,
         const char *name = entry->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         char child[PATH_MAX];
-        if (!kit_join_path(directory_path, name, child)) {
+        if (!bloods_join_path(directory_path, name, child)) {
             ok = false;
             break;
         }
@@ -541,14 +541,14 @@ static bool kit_walk_nested(const char *directory_path,
         }
         if (S_ISLNK(status.st_mode)) continue;
         if (S_ISDIR(status.st_mode)) {
-            if (kit_has_bundle_suffix(name)) {
-                if (!kit_check_code(child, true, nested_requirement, nil,
+            if (bloods_has_bundle_suffix(name)) {
+                if (!bloods_check_code(child, true, nested_requirement, nil,
                                     team)) {
                     ok = false;
                     break;
                 }
             }
-            if (!kit_walk_nested(child, nested_requirement, team, skip_file,
+            if (!bloods_walk_nested(child, nested_requirement, team, skip_file,
                                  depth + 1)) {
                 ok = false;
                 break;
@@ -557,13 +557,13 @@ static bool kit_walk_nested(const char *directory_path,
             if (skip_file && strcmp(child, skip_file) == 0) continue;
             uint8_t magic[4];
             size_t count = 0;
-            if (!kit_read_regular_prefix(child, magic, &count)) {
+            if (!bloods_read_regular_prefix(child, magic, &count)) {
                 ok = false;
                 break;
             }
-            if (count < 4 || !kit_macho_magic(magic)) continue;
-            if (!kit_validate_macho_file(child, false) ||
-                !kit_check_code(child, false, nested_requirement, nil, team)) {
+            if (count < 4 || !bloods_macho_magic(magic)) continue;
+            if (!bloods_validate_macho_file(child, false) ||
+                !bloods_check_code(child, false, nested_requirement, nil, team)) {
                 ok = false;
                 break;
             }
@@ -576,7 +576,7 @@ static bool kit_walk_nested(const char *directory_path,
     return ok;
 }
 
-static bool kit_executable_component(NSString *name, char out[PATH_MAX]) {
+static bool bloods_executable_component(NSString *name, char out[PATH_MAX]) {
     if (![name isKindOfClass:[NSString class]] || name.length == 0 ||
         name.length > 255 || [name isEqualToString:@"."] ||
         [name isEqualToString:@".."] || [name hasPrefix:@"-"] ||
@@ -601,31 +601,31 @@ static bool kit_executable_component(NSString *name, char out[PATH_MAX]) {
     return true;
 }
 
-static bool kit_verify_helper(const uint8_t *path_bytes, uint64_t path_length,
+static bool bloods_verify_helper(const uint8_t *path_bytes, uint64_t path_length,
                               const uint8_t *team_bytes,
                               uint64_t team_length);
 
-static bool kit_verify_app(const uint8_t *path_bytes, uint64_t path_length,
+static bool bloods_verify_app(const uint8_t *path_bytes, uint64_t path_length,
                            const uint8_t *bundle_bytes, uint64_t bundle_length,
                            const uint8_t *team_bytes, uint64_t team_length,
                            uint64_t build) {
     if (!path_bytes || !bundle_bytes || !team_bytes) return false;
-    if (!kit_valid_bundle_id(bundle_bytes, bundle_length) ||
-        !kit_valid_team_id(team_bytes, team_length) ||
-        !kit_valid_build(build)) {
+    if (!bloods_valid_bundle_id(bundle_bytes, bundle_length) ||
+        !bloods_valid_team_id(team_bytes, team_length) ||
+        !bloods_valid_build(build)) {
         return false;
     }
     NSString *bundle = nil;
     NSString *team = nil;
     NSString *path = nil;
     char app_path[PATH_MAX];
-    if (!kit_utf8_string(bundle_bytes, bundle_length, &bundle) ||
-        !kit_utf8_string(team_bytes, team_length, &team) ||
-        !kit_path_input(path_bytes, path_length, true, app_path, &path)) {
+    if (!bloods_utf8_string(bundle_bytes, bundle_length, &bundle) ||
+        !bloods_utf8_string(team_bytes, team_length, &team) ||
+        !bloods_path_input(path_bytes, path_length, true, app_path, &path)) {
         return false;
     }
-    if (!kit_host_os_supported()) return false;
-    if (!kit_canonical_existing(app_path, true, false)) return false;
+    if (!bloods_host_os_supported()) return false;
+    if (!bloods_canonical_existing(app_path, true, false)) return false;
 
     char contents_path[PATH_MAX];
     char info_path[PATH_MAX];
@@ -634,46 +634,46 @@ static bool kit_verify_app(const uint8_t *path_bytes, uint64_t path_length,
     char helper_path[PATH_MAX];
     char executable_path[PATH_MAX];
     struct stat status;
-    if (!kit_join_path(app_path, "Contents", contents_path)) return false;
+    if (!bloods_join_path(app_path, "Contents", contents_path)) return false;
     if (lstat(contents_path, &status) != 0 || S_ISLNK(status.st_mode) ||
         !S_ISDIR(status.st_mode) ||
-        !kit_canonical_existing(contents_path, true, false)) {
+        !bloods_canonical_existing(contents_path, true, false)) {
         return false;
     }
-    if (!kit_join_path(contents_path, "Info.plist", info_path)) return false;
-    if (!kit_canonical_existing(info_path, false, true)) return false;
-    if (!kit_join_path(contents_path, "MacOS", macos_path)) return false;
+    if (!bloods_join_path(contents_path, "Info.plist", info_path)) return false;
+    if (!bloods_canonical_existing(info_path, false, true)) return false;
+    if (!bloods_join_path(contents_path, "MacOS", macos_path)) return false;
     if (lstat(macos_path, &status) != 0 || S_ISLNK(status.st_mode) ||
         !S_ISDIR(status.st_mode) ||
-        !kit_canonical_existing(macos_path, true, false)) {
+        !bloods_canonical_existing(macos_path, true, false)) {
         return false;
     }
-    if (!kit_join_path(contents_path, "Helpers", helpers_path) ||
+    if (!bloods_join_path(contents_path, "Helpers", helpers_path) ||
         lstat(helpers_path, &status) != 0 || S_ISLNK(status.st_mode) ||
         !S_ISDIR(status.st_mode) ||
-        !kit_canonical_existing(helpers_path, true, false) ||
-        !kit_join_path(helpers_path, "BloodUpdater", helper_path) ||
-        !kit_verify_helper((const uint8_t *)helper_path,
+        !bloods_canonical_existing(helpers_path, true, false) ||
+        !bloods_join_path(helpers_path, "BloodUpdater", helper_path) ||
+        !bloods_verify_helper((const uint8_t *)helper_path,
                            (uint64_t)strlen(helper_path), team_bytes,
                            team_length)) {
         return false;
     }
 
     NSString *app_requirement_text =
-        kit_requirement_text(bundle, team, true);
+        bloods_requirement_text(bundle, team, true);
     SecRequirementRef app_requirement =
-        kit_create_requirement(app_requirement_text);
+        bloods_create_requirement(app_requirement_text);
     if (!app_requirement) return false;
     SecRequirementRef nested_requirement = NULL;
     bool valid = false;
     do {
-        if (!kit_check_code(app_path, true, app_requirement, bundle, team)) {
+        if (!bloods_check_code(app_path, true, app_requirement, bundle, team)) {
             break;
         }
 
         uint8_t *plist_bytes = NULL;
         size_t plist_length = 0;
-        if (!kit_read_file(info_path, (size_t)8 * 1024 * 1024, &plist_bytes,
+        if (!bloods_read_file(info_path, (size_t)8 * 1024 * 1024, &plist_bytes,
                            &plist_length)) {
             break;
         }
@@ -716,7 +716,7 @@ static bool kit_verify_app(const uint8_t *path_bytes, uint64_t path_length,
         if (![minimum_os isKindOfClass:[NSString class]] ||
             ![minimum_os
                 isEqualToString:[NSString stringWithUTF8String:
-                                    kit_minimum_os_version]]) {
+                                    bloods_minimum_os_version]]) {
             break;
         }
         if (![platforms isKindOfClass:[NSArray class]] ||
@@ -728,23 +728,23 @@ static bool kit_verify_app(const uint8_t *path_bytes, uint64_t path_length,
             break;
         }
         char executable_component[PATH_MAX];
-        if (!kit_executable_component(executable, executable_component)) break;
-        if (!kit_join_path(macos_path, executable_component,
+        if (!bloods_executable_component(executable, executable_component)) break;
+        if (!bloods_join_path(macos_path, executable_component,
                            executable_path)) {
             break;
         }
         if (lstat(executable_path, &status) != 0 ||
             S_ISLNK(status.st_mode) || !S_ISREG(status.st_mode) ||
             (status.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0 ||
-            !kit_canonical_existing(executable_path, false, true)) {
+            !bloods_canonical_existing(executable_path, false, true)) {
             break;
         }
-        if (!kit_validate_macho_file(executable_path, true)) break;
+        if (!bloods_validate_macho_file(executable_path, true)) break;
 
-        NSString *nested_text = kit_requirement_text(nil, team, false);
-        nested_requirement = kit_create_requirement(nested_text);
+        NSString *nested_text = bloods_requirement_text(nil, team, false);
+        nested_requirement = bloods_create_requirement(nested_text);
         if (!nested_requirement) break;
-        if (!kit_walk_nested(app_path, nested_requirement, team,
+        if (!bloods_walk_nested(app_path, nested_requirement, team,
                              executable_path, 0)) {
             break;
         }
@@ -755,45 +755,45 @@ static bool kit_verify_app(const uint8_t *path_bytes, uint64_t path_length,
     return valid;
 }
 
-static bool kit_verify_helper(const uint8_t *path_bytes, uint64_t path_length,
+static bool bloods_verify_helper(const uint8_t *path_bytes, uint64_t path_length,
                               const uint8_t *team_bytes,
                               uint64_t team_length) {
     if (!path_bytes || !team_bytes) return false;
-    if (!kit_valid_team_id(team_bytes, team_length)) return false;
+    if (!bloods_valid_team_id(team_bytes, team_length)) return false;
     NSString *team = nil;
     NSString *path = nil;
     char helper_path[PATH_MAX];
-    if (!kit_utf8_string(team_bytes, team_length, &team) ||
-        !kit_path_input(path_bytes, path_length, false, helper_path, &path)) {
+    if (!bloods_utf8_string(team_bytes, team_length, &team) ||
+        !bloods_path_input(path_bytes, path_length, false, helper_path, &path)) {
         return false;
     }
-    if (!kit_host_os_supported()) return false;
-    if (!kit_canonical_existing(helper_path, false, true)) return false;
+    if (!bloods_host_os_supported()) return false;
+    if (!bloods_canonical_existing(helper_path, false, true)) return false;
     struct stat status;
     if (lstat(helper_path, &status) != 0 || S_ISLNK(status.st_mode) ||
         !S_ISREG(status.st_mode) ||
         (status.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) {
         return false;
     }
-    if (!kit_validate_macho_file(helper_path, true)) return false;
+    if (!bloods_validate_macho_file(helper_path, true)) return false;
 
     NSString *identifier = @"dev.blood-kit.updater";
-    NSString *text = kit_requirement_text(identifier, team, false);
-    SecRequirementRef requirement = kit_create_requirement(text);
+    NSString *text = bloods_requirement_text(identifier, team, false);
+    SecRequirementRef requirement = bloods_create_requirement(text);
     if (!requirement) return false;
-    bool valid = kit_check_code(helper_path, false, requirement, identifier,
+    bool valid = bloods_check_code(helper_path, false, requirement, identifier,
                                 team);
     CFRelease(requirement);
     return valid;
 }
 
-int32_t kit_update_identity(const uint8_t *path, uint64_t path_length,
+int32_t bloods_update_identity(const uint8_t *path, uint64_t path_length,
                             const uint8_t *bundle, uint64_t bundle_length,
                             const uint8_t *team, uint64_t team_length,
                             uint64_t build) {
     @autoreleasepool {
         @try {
-            return kit_verify_app(path, path_length, bundle, bundle_length,
+            return bloods_verify_app(path, path_length, bundle, bundle_length,
                                   team, team_length, build) ? 1 : 0;
         } @catch (NSException *exception) {
             (void)exception;
@@ -802,11 +802,11 @@ int32_t kit_update_identity(const uint8_t *path, uint64_t path_length,
     }
 }
 
-int32_t kit_update_helper_identity(const uint8_t *path, uint64_t path_length,
+int32_t bloods_update_helper_identity(const uint8_t *path, uint64_t path_length,
                                    const uint8_t *team, uint64_t team_length) {
     @autoreleasepool {
         @try {
-            return kit_verify_helper(path, path_length, team, team_length)
+            return bloods_verify_helper(path, path_length, team, team_length)
                        ? 1
                        : 0;
         } @catch (NSException *exception) {

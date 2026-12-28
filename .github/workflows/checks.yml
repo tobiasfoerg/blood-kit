@@ -1,4 +1,4 @@
-name: Kit checks
+name: Bloods checks
 on:
   push:
     branches: [main]
@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 jobs:
-  kit:
+  bloods:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -30,7 +30,7 @@ jobs:
           test -x "$binary"
           dirname "$binary" >> "$GITHUB_PATH"
           echo 'BLOOD_TOOLCHAIN_AUTO=0' >> "$GITHUB_ENV"
-      - name: Verify workspace and package pins
+      - name: Check the active Blood version from the root and each member
         run: |
           for dir in . pkg/* apps/* tests/*/; do
             (cd "$dir" && blood --version | grep -F 'blood 0.0.24 ')
@@ -45,7 +45,9 @@ jobs:
       - run: blood build settings_mock.main -o "$RUNNER_TEMP/SettingsMock"
       - run: blood run glass_starter.main -- --smoke
       - run: blood run glass_showcase.main -- --smoke
-      - run: blood run consumer.main -- "$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
+      - run: |
+          state="$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
+          blood run consumer.main -- "$(cd "$state" && pwd -P)"
       - name: Verify independent Git imports and helper isolation
         run: sh tests/git-consumers.sh
       - run: git diff --exit-code -- package.lock

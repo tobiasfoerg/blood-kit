@@ -11,7 +11,7 @@ jobs:
   propose:
     if: >-
       github.ref_name == github.event.repository.default_branch &&
-      vars.BLOOD_KIT_RELEASE_PRS == 'true'
+      vars.BLOODS_RELEASE_PRS == 'true'
     permissions:
       contents: write
       pull-requests: write

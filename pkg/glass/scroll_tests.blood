@@ -121,7 +121,6 @@ test "keyboard tab reaches lower form controls skips disabled and wraps" {
     let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
     assert w.focused() == scroll_switch(0)
     let page = scroll_page()
-    // PageDown scrolls the focused control's page and PageUp returns to the top.
     input_with_reveal(mut w, mut s, .Key { key: .PageDown }, draw_form, scroll_on)
     let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
     assert w.scroll_of(page) > 0.0
@@ -143,11 +142,9 @@ test "keyboard tab reaches lower form controls skips disabled and wraps" {
     let .Some(rect) = w.rect_of(scroll_reset()) else { assert false; return }
     assert rect.y >= 53.0 && rect.y + rect.h <= 360.0
     assert w.control(scroll_reset()) is .Some(_)
-    // Space activates the revealed Reset button.
     input_with_reveal(mut w, mut s, .Key { key: .Space }, draw_form, scroll_on)
     let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
     assert s.resets == 1
-    // Next Tab wraps to the fixed Search field, and Shift-Tab comes back.
     input_with_reveal(mut w, mut s, .Key { key: .Tab }, draw_form, scroll_on)
     let _ = w.step_with(s, mut win, ui.OutlineText {}, draw_form)
     assert w.focused() == scroll_search()

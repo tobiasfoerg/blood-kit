@@ -1,18 +1,6 @@
-/// Native Blood AppKit bridge for the public `glass.GlassMac` host. Every
-/// bridge operation is a main-thread snapshot; off-main-thread calls report
-/// unavailable. The bridge reads AppKit state, registers observers, and writes
-/// wakeup bytes to a private non-blocking self-pipe. Sidebar size is sampled
-/// through a short-lived, unattached scratch NSTableView configured only with
-/// the public default row size style; it is released before returning. The
-/// bridge never writes defaults, changes system settings, synthesizes a fixed
-/// appearance, or opens a window.
-///
-/// No exported service C ABI exists for this bridge: `MacHost` is a Blood
-/// service, `GlassMacLive` is its provider layer, and `GlassMac` is the public
-/// bundle that existing roots provide as `provide { glass.GlassMac }`. The
-/// only C-ABI definitions are private `@c_fn` callbacks the Objective-C
-/// runtime invokes (observer methods, drawing block and guard bodies), with distinct
-/// symbol names and no `@export` wrappers. The package uses no `std.Unsafe`.
+/// AppKit snapshots and observer state belong to the main thread.
+/// Notifications wake the event loop through a non-blocking self-pipe.
+/// The bridge never writes defaults or opens a window.
 namespace glass
 
 /// Sealed Objective-C runtime handles (private word; never forged from integers).
@@ -30,9 +18,8 @@ priv struct GlassSel { priv raw: u64 }
 
 // Darwin arm64 noescape block ABI (clang.llvm.org/docs/Block-ABI-Apple.html).
 // Blood 0.0.24 cannot check the external objc package's Unsafe helpers.
-// AppKit borrows this literal, its descriptor and the caller's context
-// only for the synchronous drawing
-// scope. No object is owned by the block or copied to the heap.
+// AppKit borrows the block, descriptor and context only during synchronous
+// drawing. The block owns no objects and is never copied to the heap.
 @repr(C)
 priv struct DrawingBlock {
     isa: std.ffi.Ptr<u8>
@@ -68,9 +55,8 @@ priv const SLOT_SCROLLER_NOTE: u64 = 10u64
 priv const SLOT_REGISTERED: u64 = 11u64
 priv const STATE_SLOTS: u64 = 12u64
 
-// Watcher guard-context operations and shared fields. The existing Objective-C
-// guard callback dispatches on WATCH_CTX_OP so watcher acquisition, rollback,
-// stop, drain lookup, and signaling all run inside @try boundaries.
+// WATCH_CTX_OP lets one Objective-C guard handle every watcher operation,
+// including rollback after partial registration.
 priv const WATCH_OP_START: i32 = 0i32
 priv const WATCH_OP_CLEANUP: i32 = 1i32
 priv const WATCH_OP_STOP: i32 = 2i32
@@ -90,7 +76,6 @@ priv const REMOVE_KVO: i32 = 0i32
 /// Objective-C runtime and POSIX system bindings. Selectors, classes, and C
 /// symbols are admitted by `package.blood`'s `ffi.symbols`.
 priv extern service GlassNativeSys {
-    // AppKit / Foundation classes and selectors (read-only reads plus observers).
     @objc_class("NSApplication")
     fn application_class() -> GlassClass
     @objc("sharedApplication")
@@ -256,18 +241,12 @@ priv extern service GlassNativeSys {
     fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
 
-    // Stable addresses of exported AppKit name constants used only as unique
-    // per-application associated-object keys (never dereferenced, so no
-    // raw-pointer read or std.Unsafe is needed).
+    // Only the stable address is used as the associated-object key.
     @c_symbol("NSSystemColorsDidChangeNotification")
     fn state_key_address() -> std.ffi.Ptr<u8>
 
-    // Blood @c_fn callbacks are invoked by Objective-C with only C-ABI inputs.
-    // Each @c_fn is its own effect root and declares a direct
-    // `needs { GlassNativeSys }` binding, with no `provide` block and no
-    // `std.Unsafe`; no caller gains raw pointer access. Each distinct callback
-    // has one @c_fn definition and one address-only @c_symbol binding; no
-    // duplicate C-symbol indirection is emitted.
+    // Each Objective-C callback is an effect root. Its @c_symbol binding
+    // supplies the address of the matching @c_fn to the runtime.
     @c_symbol("glass_watcher_observe_imp")
     fn observe_callback_addr() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> ()>
     @c_symbol("glass_watcher_signal_imp")
@@ -788,9 +767,8 @@ priv fn watcher_class() -> Option<GlassClass> needs { GlassNativeSys } {
     .Some(cls)
 }
 
-/// Create a fresh watcher identity for each active start. A main-queued wakeup
-/// from an older watcher is ignored after restart by comparing `this` against
-/// the current state's watcher before touching any AppKit state.
+/// Give each start a new identity so queued signals from a stopped watcher
+/// cannot wake its replacement.
 priv fn new_watcher() -> Option<GlassObj> needs { GlassNativeSys } {
     let cls = match watcher_class() {
         .Some(value) => value
@@ -799,12 +777,8 @@ priv fn new_watcher() -> Option<GlassObj> needs { GlassNativeSys } {
     GlassNativeSys.new_object(cls)
 }
 
-/// Coalesce a wakeup into main-thread context. Object and KVO notification
-/// selectors can run on the posting thread; an off-main callback touches only
-/// the watcher identity and dispatches `glassSignal:` to the main thread. It
-/// never touches AppKit or dereferences the associated state off-main. The
-/// main-thread handler re-checks that the watcher is still the current one, so
-/// a queued wakeup from a stopped/restarted watcher is ignored.
+/// Notifications can arrive on the posting thread. Pass only the watcher
+/// identity to the main thread, where the handler checks it before signaling.
 priv fn dispatch_watcher_signal(watcher: GlassObj) needs { GlassNativeSys } {
     if GlassNativeSys.pthread_main_np() != 0i32 {
         signal_change(watcher)
@@ -1375,8 +1349,7 @@ priv fn watch_stop_pooled() needs { GlassNativeSys } {
 
 // MARK: - Public Blood service, layer, and bundle
 
-/// Backend seam implemented by the native AppKit layer. External callers use
-/// the public helpers and wire `provide { glass.GlassMac }`.
+/// Read-only snapshots and change notifications for Glass.
 pub service MacHost {
     fn flags() -> u64
     fn accent_rgb() -> u32
@@ -1391,9 +1364,7 @@ pub service MacHost {
     fn watch_stop()
 }
 
-/// Blood AppKit provider layer. Every method calls the Blood implementation
-/// directly; no exported C ABI entry point, extern service wrapper, or
-/// `std.Unsafe` is involved.
+/// Live AppKit implementation of `MacHost`.
 pub layer GlassMacLive: MacHost needs { GlassNativeSys } {
     fn flags() -> u64 { flags_pooled() }
     fn accent_rgb() -> u32 { color_pooled(0u32) }
@@ -1408,6 +1379,5 @@ pub layer GlassMacLive: MacHost needs { GlassNativeSys } {
     fn watch_stop() { watch_stop_pooled() }
 }
 
-/// Public provider bundle. Roots keep writing `provide { glass.GlassMac }`
-/// and helpers keep asking `needs { glass.GlassMac }`.
+/// Provide at the application root with `provide { glass.GlassMac }`.
 pub bundle GlassMac = { GlassMacLive }

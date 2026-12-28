@@ -1,6 +1,4 @@
-// Headless regression fixture for the Glass subscription bridge and adapter.
-// Native helper symbols are implemented in fixture_mac.m; tests live in
-// fixture_tests.blood. Nothing here opens a visible window or activates the app.
+// Headless, process-local AppKit subscription tests.
 Package {
     name: "glass_subscription"
     src: "."

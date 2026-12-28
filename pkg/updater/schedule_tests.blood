@@ -1,12 +1,6 @@
 namespace updater
 
-priv fn sched_fixture(root: str, beta: bool) -> (Trust, str, [u8; 64]) fails { std.Malformed } {
-    fixture(root, beta)?
-}
-
-/// Build another locally consistent offer for the same trust. Tests only;
-/// directory/should_offer checks pins and metadata, not a detached signature
-/// again.
+// The variant is for local scheduling checks only. Its signature covers the original offer.
 priv fn sched_variant(u: Update, channel: Channel, origin: str, build: u64) -> Update {
     Update {
         data: Metadata {
@@ -54,10 +48,10 @@ priv fn sched_rejects_invalid(t: Trust, raw: str, mode: u32) -> bool needs { std
 
 test "defaults are stable and opt-out, manual works, timers reset on launch and opt-in" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-schedule-default")?
+        let td = std.r#test.TempDir.with_prefix("bloods-schedule-default")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "state")?
-        let (t, raw, sig) = sched_fixture(root, false)?
+        let (t, raw, sig) = fixture(root, false)?
         let invalid = Trust { app_id: "org..example", ..t.clone() }
         let bad: Option<Settings> = try launch(invalid, 100)
         assert bad.is_none() && !std.sys.Fs.exists(store(invalid))?
@@ -126,11 +120,11 @@ test "defaults are stable and opt-out, manual works, timers reset on launch and 
 
 test "dev is opt-in with confirmation, checks faster, and focus is separately bounded" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-schedule-dev")?
+        let td = std.r#test.TempDir.with_prefix("bloods-schedule-dev")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "state")?
-        let (alpha, _, _) = sched_fixture(root.clone(), false)?
-        let (beta, raw, sig) = sched_fixture(root, true)?
+        let (alpha, _, _) = fixture(root, false)?
+        let (beta, raw, sig) = fixture(root, true)?
         let u = check(beta, .Dev, .Check, beta.app_id, 1, 0, raw, sig)?
 
         let no_dev = try {
@@ -194,11 +188,11 @@ test "dev is opt-in with confirmation, checks faster, and focus is separately bo
 
 test "skip and defer are durable, channel/build-bound, and newer builds supersede" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-schedule-offer")?
+        let td = std.r#test.TempDir.with_prefix("bloods-schedule-offer")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "state")?
-        let (alpha, raw, sig) = sched_fixture(root.clone(), false)?
-        let (beta, beta_raw, beta_sig) = sched_fixture(root, true)?
+        let (alpha, raw, sig) = fixture(root, false)?
+        let (beta, beta_raw, beta_sig) = fixture(root, true)?
         let stable2 = check(alpha, .Stable, .Check, alpha.app_id, 1, 0, raw, sig)?
         let stable3 = sched_variant(stable2, .Stable, "https://alpha.example", 3)
 
@@ -258,11 +252,11 @@ test "skip and defer are durable, channel/build-bound, and newer builds supersed
 
 test "preferences are isolated per app and reject malformed, wrong-app and loose files" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-schedule-durable")?
+        let td = std.r#test.TempDir.with_prefix("bloods-schedule-durable")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = std.r#test.TempDir.join(td, "state")?
-        let (alpha, _, _) = sched_fixture(root.clone(), false)?
-        let (beta, _, _) = sched_fixture(root.clone(), true)?
+        let (alpha, _, _) = fixture(root, false)?
+        let (beta, _, _) = fixture(root, true)?
 
         let alpha_state = set_automatic(alpha, true, 100)?
         assert alpha_state.automatic && settings(alpha)?.automatic
@@ -275,7 +269,7 @@ test "preferences are isolated per app and reject malformed, wrong-app and loose
         let alpha_path = std.path.join(store(alpha), "schedule")
         let valid = std.sys.Fs.read_text(alpha_path)?
         let st = std.sys.Fs.stat(alpha_path)?
-        assert (st.mode & 63) == 0 && (st.mode & 511) == 384
+        assert (st.mode & 511) == 384
 
         // A stale temp file never blocks the next atomic replacement.
         sched_write_tmp(alpha, "stale garbage")?

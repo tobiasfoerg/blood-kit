@@ -22,15 +22,18 @@ press Return to select or Escape to cancel.
 
 ```sh
 blood test apps/settings-mock/
-sh apps/settings-mock/render.sh
+mkdir -p target/settings-mock
+blood build settings_mock.main -o target/settings-mock/SettingsMock
+target/settings-mock/SettingsMock --render light target/settings-mock/light.png
 ```
 
-The script writes a runnable `SettingsMock` and six 2× PNGs under
-`target/settings-mock/`. These are offscreen renders of the same view. The
-live window adds native traffic lights and material. The park and tiles are
-original illustrations; the preview approximates glass with tinted surfaces.
+The example renders a 2× PNG offscreen. For another preset, change the scene
+name and output filename. The six presets are `light`, `dark`, `compact`,
+`menu`, `display` and `tinted`.
 
-Use `SettingsMock --render SCENE output.png` for individual comparisons.
+The live window adds native traffic lights and material. The park and tiles
+are original illustrations; the preview approximates glass with tinted surfaces.
+
 `system`, `system-lower`, `system-compact`, `system-compact-theme` and
 `system-compact-lower` read the current AppKit snapshot. The icon and widget
 styles, folder color, glass slider and wallpaper material switch are local

@@ -13,7 +13,7 @@ blood run glass_starter.main
 
 Choose **Appearance**. Changes stay in the preview. For an offscreen check,
 run `blood run glass_starter.main -- --smoke`. With cached dependencies use
-`blood pkg fetch --offline`. See [all workspace checks](../../README.md#check-the-kit).
+`blood pkg fetch --offline`. See [all workspace checks](../../README.md#check-bloods).
 
 ## Use in another app
 
@@ -37,7 +37,7 @@ Package {
     deps: [
         Dep {
             name: "glass"
-            source: .Git { url: "https://github.com/tobiasfoerg/blood-kit.git", rev: "REV", path: "pkg/glass" }
+            source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/glass" }
             allow_ffi: true
             allow_callbacks: [
                 "glass_guard_appearance_imp", "glass_guard_color_imp", "glass_guard_flags_imp",
@@ -217,8 +217,10 @@ one byte to the self-pipe. Give the app one owner for this process-wide watch.
 Start with `fd = -1i32`. Before the first draw and on every change message call
 `glass.refresh(mut fd, previous)`; declare `glass.subscribe(mut sh, fd, msg)`
 in the shell. This drains the pipe and samples the latest values once per wake.
-When setup or sampling fails, it retries every two seconds and preserves the
-last available snapshot. Healthy windows use `Shell.fd` alone. Close Runner
+If watch setup or draining fails, `refresh` still uses a successful sample.
+If sampling fails, it keeps the previous snapshot and retires the watch.
+In either case `subscribe` retries every two seconds until the watch and
+sample both succeed. Healthy windows use `Shell.fd` alone. Close Runner
 before `glass.watch_stop()`. See [subscription.blood](subscription.blood).
 
 `glass.mac_snapshot` captures `NSApplication.effectiveAppearance` once on the

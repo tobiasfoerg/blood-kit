@@ -2,7 +2,7 @@ namespace updater
 
 test "app identity requires the canonical updater helper path" {
     provide { Mac, std.sys.SystemFs, std.sys.SystemEnv } {
-        let td = std.r#test.TempDir.with_prefix("kit-helper-identity")?
+        let td = std.r#test.TempDir.with_prefix("bloods-helper-identity")?
         defer std.r#test.TempDir.close_quiet(move td)
         let app = std.r#test.TempDir.join(td, "Synthetic.app")?
         let contents = std.path.join(app, "Contents")

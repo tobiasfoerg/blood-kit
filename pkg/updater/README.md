@@ -8,7 +8,7 @@ successful upgrade of a signed product.
 ## Application contract
 
 Use one worker in the app and one separate helper executable. To try the
-[offline client](../../tests/updater_consumer/main.blood) from the Kit root:
+[offline client](../../tests/updater_consumer/main.blood) from the Bloods root:
 
 ```sh
 blood pkg fetch
@@ -28,7 +28,7 @@ and to the separate helper executable:
 ```blood
 Dep {
     name: "updater"
-    source: .Git { url: "https://github.com/tobiasfoerg/blood-kit.git", rev: "REV", path: "pkg/updater" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updater" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }
@@ -58,7 +58,7 @@ additional dependency at the same revision:
 ```blood
 Dep {
     name: "updatehelper"
-    source: .Git { url: "https://github.com/tobiasfoerg/blood-kit.git", rev: "REV", path: "pkg/updatehelper" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updatehelper" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }

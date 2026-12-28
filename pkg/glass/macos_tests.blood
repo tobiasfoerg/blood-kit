@@ -61,43 +61,37 @@ test "unavailable snapshots fall back to defaults without forcing overrides" {
 }
 
 test "map_colors keeps six independent colors and marks successful host snapshots" {
-    let flags = glass.FLAG_AVAILABLE
+    let appearance = glass.FLAG_AVAILABLE
         | glass.FLAG_DARK
         | glass.FLAG_REDUCE_MOTION
         | glass.FLAG_INCREASE_CONTRAST
         | glass.FLAG_DIFFERENTIATE
-    let p = glass.map_colors(
-        flags,
-        0x112233u32,
-        0x445566u32,
-        0x778899u32,
-        0xaabbccu32,
-        0xddeeffu32,
-        0x010203u32,
-    )
-    assert p.system_colors
-    assert p.dark && p.high_contrast && p.reduced_motion && p.differentiate && !p.opaque
-    assert p.accent_rgb == .Some(0x112233u32)
-    assert p.focus_rgb == .Some(0x445566u32)
-    assert p.selection_rgb == .Some(0x778899u32)
-    assert p.selection_foreground_rgb == .Some(0xaabbccu32)
-    assert p.highlight_rgb == .Some(0xddeeffu32)
-    assert p.highlight_foreground_rgb == .Some(0x010203u32)
-    assert glass.accent(p) == 0x112233u32
-    assert glass.focus(p) == 0x445566u32
-    assert glass.selection(p) == 0x778899u32
-
-    let unavailable = glass.map_colors(
-        0u64,
-        0x112233u32,
-        0x445566u32,
-        0x778899u32,
-        0xaabbccu32,
-        0xddeeffu32,
-        0x010203u32,
-    )
-    assert unavailable == glass.Prefs {}
-    assert !unavailable.system_colors
+    let layout = glass.FLAG_AVAILABLE | glass.FLAG_SIDEBAR_LARGE | glass.FLAG_SCROLLBARS_ALWAYS
+    for flags in [appearance, layout, 0u64] {
+        let p = glass.map_colors(
+            flags, 0x112233u32, 0x445566u32, 0x778899u32,
+            0xaabbccu32, 0xddeeffu32, 0x010203u32,
+        )
+        if flags == 0u64 {
+            assert p == glass.Prefs {} && !p.system_colors
+            continue
+        }
+        assert p.system_colors
+        if flags == appearance {
+            assert p.dark && p.high_contrast && p.reduced_motion && p.differentiate && !p.opaque
+        } else {
+            assert p.sidebar_size == 2 && p.always_show_scrollbars
+        }
+        assert p.accent_rgb == .Some(0x112233u32)
+        assert p.focus_rgb == .Some(0x445566u32)
+        assert p.selection_rgb == .Some(0x778899u32)
+        assert p.selection_foreground_rgb == .Some(0xaabbccu32)
+        assert p.highlight_rgb == .Some(0xddeeffu32)
+        assert p.highlight_foreground_rgb == .Some(0x010203u32)
+        assert glass.accent(p) == 0x112233u32
+        assert glass.focus(p) == 0x445566u32
+        assert glass.selection(p) == 0x778899u32
+    }
 
     let partial = glass.map_colors(
         glass.FLAG_AVAILABLE | glass.FLAG_REDUCE_TRANSPARENCY,
@@ -142,57 +136,6 @@ test "sidebar size and scroll bar flags map independently and unknown size stays
     assert unavailable == glass.Prefs {}
     assert unavailable.sidebar_size == 1
     assert !unavailable.always_show_scrollbars
-}
-
-test "map_colors carries sidebar size and scroll bar preference with six colors" {
-    let p = glass.map_colors(
-        glass.FLAG_AVAILABLE | glass.FLAG_SIDEBAR_LARGE | glass.FLAG_SCROLLBARS_ALWAYS,
-        0x112233u32,
-        0x445566u32,
-        0x778899u32,
-        0xaabbccu32,
-        0xddeeffu32,
-        0x010203u32,
-    )
-    assert p.system_colors
-    assert p.sidebar_size == 2
-    assert p.always_show_scrollbars
-    assert p.accent_rgb == .Some(0x112233u32)
-    assert p.focus_rgb == .Some(0x445566u32)
-    assert p.selection_rgb == .Some(0x778899u32)
-    assert p.selection_foreground_rgb == .Some(0xaabbccu32)
-    assert p.highlight_rgb == .Some(0xddeeffu32)
-    assert p.highlight_foreground_rgb == .Some(0x010203u32)
-}
-
-test "actual AppKit bridge is available read-only" {
-    provide { glass.GlassMac } {
-        let short = [123u32; 5]
-        assert glass.mac_snapshot(mut short) == 0u64 && short[0] == 123u32
-        assert glass.available()
-        let p = glass.snapshot()
-        assert p.system_colors
-        assert p.accent_rgb.is_some()
-        assert p.focus_rgb.is_some()
-        assert p.selection_rgb.is_some()
-        assert p.selection_foreground_rgb.is_some()
-        assert p.highlight_rgb.is_some()
-        assert p.highlight_foreground_rgb.is_some()
-        assert glass.watch_drain() == -1i32
-        let fd = glass.watch_start()
-        assert fd >= 0i32
-        assert glass.watch_start() == fd
-        let _ = glass.watch_drain()
-
-        glass.watch_stop()
-        assert glass.watch_drain() == -1i32
-        glass.watch_stop()
-        let fd2 = glass.watch_start()
-        assert fd2 >= 0i32
-        let _ = glass.watch_drain()
-        glass.watch_stop()
-        assert glass.watch_drain() == -1i32
-    }
 }
 
 @derive(Copy)
@@ -240,19 +183,7 @@ priv extern service GlassTestEvents {
     fn pool_pop(token: std.ffi.Ptr<u8>) = "objc_autoreleasePoolPop"
 }
 
-priv fn post_system_colors() needs { GlassTestEvents } {
-    match GlassTestEvents.pool_push() {
-        .Some(token) => {
-            defer GlassTestEvents.pool_pop(token)
-            let .Some(name) = GlassTestEvents.make_string(GlassTestEvents.string_class(), std.ffi.cstr_static("NSSystemColorsDidChangeNotification")) else { return }
-            let center = GlassTestEvents.default_center(GlassTestEvents.notification_center_class())
-            GlassTestEvents.post(center, name, .None)
-        }
-        .None => {}
-    }
-}
-
-priv fn post_layout_notification(notification: std.ffi.CStr) needs { GlassTestEvents } {
+priv fn post_default_notification(notification: std.ffi.CStr) needs { GlassTestEvents } {
     match GlassTestEvents.pool_push() {
         .Some(token) => {
             defer GlassTestEvents.pool_pop(token)
@@ -279,6 +210,9 @@ priv fn post_workspace_accessibility() needs { GlassTestEvents } {
 
 test "native snapshot, flags, and individual color slots agree" {
     provide { glass.GlassMac } {
+        let short = [123u32; 5]
+        assert glass.mac_snapshot(mut short) == 0u64 && short[0] == 123u32
+        assert glass.available()
         let flags = glass.mac_flags()
         assert (flags & glass.FLAG_AVAILABLE) != 0u64
         let colors: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
@@ -299,18 +233,9 @@ test "native snapshot, flags, and individual color slots agree" {
         assert p.reduced_motion == ((flags & glass.FLAG_REDUCE_MOTION) != 0u64)
         assert p.opaque == ((flags & glass.FLAG_REDUCE_TRANSPARENCY) != 0u64)
         assert p.differentiate == ((flags & glass.FLAG_DIFFERENTIATE) != 0u64)
-    }
-}
-
-test "native snapshot exposes effective sidebar size and scroll bar preference" {
-    provide { glass.GlassMac } {
-        let flags = glass.mac_flags()
-        assert (flags & glass.FLAG_AVAILABLE) != 0u64
         let code = flags & glass.FLAG_SIDEBAR_SIZE_MASK
         assert code == glass.FLAG_SIDEBAR_SMALL || code == glass.FLAG_SIDEBAR_MEDIUM || code == glass.FLAG_SIDEBAR_LARGE
-        let p = glass.snapshot()
         assert p.system_colors
-        assert p.sidebar_size <= 2
         if code == glass.FLAG_SIDEBAR_SMALL {
             assert p.sidebar_size == 0
         } else if code == glass.FLAG_SIDEBAR_MEDIUM {
@@ -319,8 +244,12 @@ test "native snapshot exposes effective sidebar size and scroll bar preference" 
             assert p.sidebar_size == 2
         }
         assert p.always_show_scrollbars == ((flags & glass.FLAG_SCROLLBARS_ALWAYS) != 0u64)
-        assert p.accent_rgb.is_some() && p.focus_rgb.is_some() && p.selection_rgb.is_some()
-        assert p.selection_foreground_rgb.is_some() && p.highlight_rgb.is_some() && p.highlight_foreground_rgb.is_some()
+        assert p.accent_rgb == .Some(colors[0])
+        assert p.focus_rgb == .Some(colors[1])
+        assert p.selection_rgb == .Some(colors[2])
+        assert p.selection_foreground_rgb == .Some(colors[3])
+        assert p.highlight_rgb == .Some(colors[4])
+        assert p.highlight_foreground_rgb == .Some(colors[5])
     }
 }
 
@@ -331,7 +260,7 @@ test "watcher observes system notifications, drains the pipe, and restarts clean
         assert fd >= 0i32
         assert glass.watch_start() == fd
         let _ = glass.watch_drain()
-        post_system_colors()
+        post_default_notification(std.ffi.cstr_static("NSSystemColorsDidChangeNotification"))
         assert glass.watch_drain() > 0i32
         post_workspace_accessibility()
         assert glass.watch_drain() > 0i32
@@ -341,7 +270,7 @@ test "watcher observes system notifications, drains the pipe, and restarts clean
         glass.watch_stop()
         let fd2 = glass.watch_start()
         assert fd2 >= 0i32
-        post_system_colors()
+        post_default_notification(std.ffi.cstr_static("NSSystemColorsDidChangeNotification"))
         assert glass.watch_drain() > 0i32
         glass.watch_stop()
         assert glass.watch_drain() == -1i32
@@ -354,10 +283,10 @@ test "preferred scroller style and app activation independently wake the watcher
         assert fd >= 0i32
         defer glass.watch_stop()
         let _ = glass.watch_drain()
-        post_layout_notification(std.ffi.cstr_static("NSPreferredScrollerStyleDidChangeNotification"))
+        post_default_notification(std.ffi.cstr_static("NSPreferredScrollerStyleDidChangeNotification"))
         assert glass.watch_drain() > 0i32
         assert glass.watch_drain() == 0i32
-        post_layout_notification(std.ffi.cstr_static("NSApplicationDidBecomeActiveNotification"))
+        post_default_notification(std.ffi.cstr_static("NSApplicationDidBecomeActiveNotification"))
         assert glass.watch_drain() > 0i32
         assert glass.watch_drain() == 0i32
     }

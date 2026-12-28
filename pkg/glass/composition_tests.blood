@@ -63,7 +63,7 @@ priv fn click(mut w: ui.Scene<Msg>, mut s: Fixture, mut win: ui.Window, id: ui.I
 }
 
 test "pointer Clear matches ordinary composed commit at the live caret and selection" {
-    for mode in 0..4u64 {
+    for select in [false, true] {
         for via_pointer in [false, true] {
             let s = Fixture {}
             let scene = ui.Scene.open<Msg>(128, 420.0, 360.0)
@@ -74,7 +74,7 @@ test "pointer Clear matches ordinary composed commit at the live caret and selec
             scene.input_with(mut s, .Commit { text: "abcd", composed: false }, draw, update)
             let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
             for _j in 0..2u64 {
-                scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { shift: mode >= 2 } }, draw, update)
+                scene.input_with(mut s, .Key { key: .Left, mods: ui.Mods { shift: select } }, draw, update)
             }
             let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
             scene.input_with(mut s, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 }, draw, update)
@@ -85,7 +85,7 @@ test "pointer Clear matches ordinary composed commit at the live caret and selec
             } else {
                 send(mut scene, mut s, mut window, .Commit { text: "に", composed: true })
             }
-            let expected = if mode < 2 { "abにcd" } else { "abに" }
+            let expected = if select { "abに" } else { "abにcd" }
             assert s.field.value == expected
             assert scene.focused() == id.field && scene.eph.preedit.is_none()
         }
@@ -244,7 +244,6 @@ test "Clear after pointer reposition avoids a stale insertion" {
     send(mut scene, mut s, mut window, .Preedit { text: "に", cursor_start: 3, cursor_end: 3 })
     assert scene.eph.preedit_text().len() == 3
     click(mut scene, mut s, mut window, id.clear)
-    assert !s.field.value.contains("に")
     assert s.field.value == "abcd"
     click(mut scene, mut s, mut window, id.clear)
     assert s.field.value.is_empty() && scene.focused() == id.field

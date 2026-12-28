@@ -1,13 +1,5 @@
-/// Read-only macOS host adapter mapping AppKit display preferences into
-/// `glass.Prefs`: appearance and accessibility flags, effective sidebar row
-/// size, scroll bar preference, and six independent system colors. All bridge
-/// operations are main-thread snapshots. Nothing writes user preferences or
-/// system settings.
-///
-/// The native implementation is a Blood service (`MacHost`) provided by
-/// `GlassMacLive` and grouped in the public `GlassMac` bundle. Roots keep
-/// wiring it with `provide { glass.GlassMac }`, and helpers ask
-/// `needs { glass.GlassMac }`; no C ABI or `@export` symbols are involved.
+/// Read preferences and manage the process-wide watcher on the main thread.
+/// Provide `glass.GlassMac` at the root. AppKit callbacks are private to the bridge.
 namespace glass
 
 /// `glass.mac_flags` bit layout returned by the native AppKit bridge in `macos_native.blood`.
@@ -32,8 +24,7 @@ pub const FLAG_AVAILABLE: u64 = 0x80000000_00000000u64
 /// Returned by the native bridge when a color cannot be resolved.
 pub const RGB_UNAVAILABLE: u32 = 0xFFFFFFFFu32
 
-/// Direct Blood raw snapshot helpers over the `GlassMac` bundle. These replace
-/// the former extern-service calls without any C entry point.
+/// Returns the snapshot flags, or zero when AppKit is unavailable.
 pub fn mac_flags() -> u64 needs { GlassMac } {
     MacHost.flags()
 }
@@ -84,9 +75,8 @@ priv fn decode_sidebar_size(flags: u64) -> u8 {
     }
 }
 
-/// Map the legacy four arguments into `glass.Prefs` without touching
-/// any global. The six-color fields and `system_colors` stay at their defaults.
-/// Sidebar size and scroll bar preference come from their flag bits.
+/// Map the flags and three colors: accent, focus and selection. The other
+/// three colors stay unset and `system_colors` stays false.
 ///
 /// An unavailable snapshot (off-main-thread or failed AppKit read) returns the
 /// pure `Prefs` defaults. Individual unresolved colors become `.None` so the

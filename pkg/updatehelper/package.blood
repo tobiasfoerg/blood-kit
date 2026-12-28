@@ -6,7 +6,7 @@ Package {
         Dep { name: "updater", allow_ffi: true, caps: [.Fs, .Net, .Clock, .Random] }
     ]
     ffi: Ffi {
-        symbols: ["kit_update_*"]
+        symbols: ["bloods_update_*"]
         macos: Link {
             c_sources: ["process_mac.m", "identity_mac.m", "archive_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
