@@ -22,7 +22,10 @@ independently. A real app must stop on startup failure.
 
 ### Dependencies
 
-Replace `REV` with a reviewed full commit. Add this dependency to the app
+Replace `REV` with the reviewed full commit behind `updater-vX.Y.Z`.
+Until the first independent release, use the shared `v0.1.0` commit.
+Keep the client, helper and macOS dependencies at that same Updater revision.
+Add this dependency to the app
 and to the separate helper executable:
 
 ```blood

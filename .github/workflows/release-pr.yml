@@ -1,0 +1,61 @@
+name: Component release PRs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+concurrency: component-release-prs
+
+jobs:
+  propose:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_name == github.event.repository.default_branch &&
+      vars.BLOODS_COMPONENT_RELEASE_PRS == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stage proposals from reviewed main
+        run: python3 -B releases/bloods.py stage "$RUNNER_TEMP/proposals"
+      - name: Open one PR per component without replacing existing reviews
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for dir in "$RUNNER_TEMP"/proposals/*; do
+            name=${dir##*/}
+            dest="releases/$name"
+            version=$(cat "$dir/$dest/version.txt")
+            [[ "$name" =~ ^[a-z][a-z0-9-]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            prefix="release/$name/"
+            open=$(gh pr list --base main --state open --limit 1000 --json headRefName,isCrossRepository \
+              --jq ".[] | select(.isCrossRepository == false) | .headRefName | select(startswith(\"$prefix\"))")
+            if [[ -n "$open" ]]; then
+              echo "Review the existing $name proposal before requesting another."
+              continue
+            fi
+            git switch --detach "$GITHUB_SHA"
+            mkdir -p "$dest"
+            cp "$dir/$dest/version.txt" "$dir/$dest/CHANGELOG.md" "$dest/"
+            git add -- "$dest/version.txt" "$dest/CHANGELOG.md"
+            for file in "$dir"/{apps,pkg,tests}/*/package.blood; do
+              path=${file#"$dir/"}
+              cp "$file" "$path"
+              git add -- "$path"
+            done
+            title="chore(release): $name-v$version"
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"
+            branch="$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/$branch"
+            gh pr create --base main --head "$branch" --title "$title" \
+              --body "Review $dest/CHANGELOG.md, package versions, shared changes and dependents since the previous tag. Require bloods on this revision. Merging records the version only. Publishing requires separate approval."
+          done
