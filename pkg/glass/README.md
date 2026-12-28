@@ -1,4 +1,4 @@
-# Glass for Blood 0.0.24
+# Glass for Blood 0.0.25
 
 Glass builds macOS settings windows with Blood `ui`. Your app handles messages
 and supplies `glass.Prefs` on each draw. Glass reads system preferences and
@@ -26,7 +26,7 @@ Until the first independent release, use the shared `v0.1.0` commit.
 Root `workspace.blood`:
 
 ```blood
-Workspace { toolchain: "0.0.24", members: ["app"] }
+Workspace { toolchain: "0.0.25", members: ["app"] }
 ```
 
 `app/package.blood`:
@@ -248,7 +248,7 @@ with `glass.` and direct `glass.GlassMac.snapshot(mut out)` calls with
 use `glass.starter` for a pure preview. Handle `Pick.Preview(index)` in
 exhaustive matches. `Picker.apply` returns true only for a committed change.
 
-`highlighted_text` paints a static fragment. Blood 0.0.24 draws an editable
+`highlighted_text` paints a static fragment. Blood 0.0.25 draws an editable
 field's selected range and IME clause with a fixed blue fill
 (`ui/slab/field.blood`). Glass cannot apply `highlight_rgb` to those ranges
 through this version's field style.
