@@ -10,14 +10,26 @@ pub enum Consent { Decline, Check, Download, InstallAndRestart }
 /// Signed envelope, including the 64-byte detached signature.
 priv const FEED_MAXIMUM: u64 = 16384
 
-/// Local pins, never supplied by a feed. Omit dev_origin to disable development.
+/// Trusted app configuration. Dev requires both optional fields and user consent.
 pub struct Trust {
     pub app_id: str
     pub public_key: [u8; 32]
     pub stable_origin: str
+    pub stable_feed_url: str
     pub dev_origin: Option<str> = .None
+    pub dev_feed_url: Option<str> = .None
     pub root: str
     pub maximum: u64
+}
+
+/// Verification inputs for one channel. The offline supervisor needs no feed URL.
+priv struct Pins {
+    app_id: str
+    public_key: [u8; 32]
+    root: str
+    maximum: u64
+    channel: Channel
+    origin: str
 }
 
 @derive(std.Json)
@@ -34,12 +46,14 @@ priv struct Metadata {
     platform: str
     minimum: str
     kind: str
+    rollout_percent: u64
+    required: bool
 }
 
 @derive(Copy, Eq, Show)
 pub enum Error {
     NoConsent, InvalidSignature, InvalidMetadata, WrongApp, WrongChannel,
-    DevNotEnabled, WrongOrigin, InvalidArtifactPath, StaleBuild,
+    DevNotEnabled, WrongOrigin, InvalidFeedPath, InvalidArtifactPath, StaleBuild,
     InvalidArtifactSize, InvalidArtifactHash, Interrupted, InvalidJournal, Conflict,
     Incompatible, InvalidIdentity, InvalidArchive, Unavailable, Changed, UnsafeStorage
 }
@@ -62,17 +76,31 @@ pub fn Update.origin(u: Update) -> str { u.data.origin.clone() }
 pub fn Update.artifact(u: Update) -> str { u.data.artifact.clone() }
 pub fn Update.size(u: Update) -> u64 { u.data.size }
 pub fn Update.sha256(u: Update) -> str { u.data.sha256.clone() }
+pub fn Update.rollout_percent(u: Update) -> u64 { u.data.rollout_percent }
+pub fn Update.required(u: Update) -> bool { u.data.required }
+
+/// Same pinned key and signed envelope. This does not imply current eligibility.
+pub fn Update.same_offer(u: Update, other: Update) -> bool {
+    u.fingerprint == other.fingerprint
+}
 
 priv fn store(t: Trust) -> str {
-    std.path.join(t.root, std.enc.hex_32(std.crypto.sha256(t.app_id)))
+    app_store(t.root, t.app_id)
+}
+
+priv fn app_store(root: str, app_id: str) -> str {
+    std.path.join(root, std.enc.hex_32(std.crypto.sha256(app_id)))
+}
+
+priv fn ensure_trust(t: Trust) fails { Error } {
+    ensure_storage(t.app_id, t.root, t.maximum)?
 }
 
 // Match the bundle identifier accepted by the macOS identity verifier
 // before creating a store or encoding the identifier in preferences.
-priv fn ensure_trust(t: Trust) fails { Error } {
-    let id = t.app_id
+priv fn ensure_storage(id: str, root: str, maximum: u64) fails { Error } {
     if id.is_empty() || id.len() > 255 || id.starts_with(".") || id.ends_with(".") || id.contains("..")
-        || !t.root.starts_with("/") || t.maximum == 0 { fail Error.InvalidMetadata }
+        || !root.starts_with("/") || maximum == 0 { fail Error.InvalidMetadata }
     let bytes: [u8] = id
     for b in bytes {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
@@ -80,22 +108,62 @@ priv fn ensure_trust(t: Trust) fails { Error } {
     }
 }
 
+priv fn validate_pins(p: Pins) fails { Error } {
+    ensure_storage(p.app_id, p.root, p.maximum)?
+    let _ = validate_origin(p.origin) ?? fail Error.WrongOrigin
+}
+
+/// Validate the selected channel before DNS. Never derive the pin from the URL.
+priv fn feed_target(t: Trust, channel: Channel, consent: Consent) -> (Pins, str) fails { Error } {
+    if consent != .Check { fail Error.NoConsent }
+    let (origin, url) = match channel {
+        .Stable => (t.stable_origin.clone(), t.stable_feed_url.clone())
+        .Dev => (t.dev_origin.clone() ?? fail Error.DevNotEnabled, t.dev_feed_url.clone() ?? fail Error.DevNotEnabled)
+    }
+    let pins = Pins { app_id: t.app_id.clone(), public_key: t.public_key, root: t.root.clone(),
+        maximum: t.maximum, channel, origin }
+    validate_pins(pins)?
+    (pins, feed_path(pins.origin, url)?)
+}
+
+priv fn feed_path(origin: str, url: str) -> str fails { Error } {
+    if !url.starts_with("$origin/") { fail Error.WrongOrigin }
+    if url.len() > origin.len() + MAX_PATH_LEN { fail Error.InvalidFeedPath }
+    let path = url[origin.len()..].clone()
+    validate_path(path) ?? fail Error.InvalidFeedPath
+    // Keep the request target literal: no decoding, normalization or query.
+    for segment in path[1..].clone().split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { fail Error.InvalidFeedPath }
+        let bytes: [u8] = segment
+        for b in bytes {
+            let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            if !letter && !(b >= '0' && b <= '9') && b != '-' && b != '_' && b != '.' && b != '~' {
+                fail Error.InvalidFeedPath
+            }
+        }
+    }
+    path
+}
+
 /// The caller checks permission before contacting this exact HTTPS origin.
 pub fn feed_origin(t: Trust, channel: Channel, consent: Consent) -> str fails { Error } {
-    if consent != .Check { fail Error.NoConsent }
-    ensure_trust(t)?
-    let origin = if channel == .Dev { t.dev_origin.clone() ?? fail Error.DevNotEnabled } else { t.stable_origin.clone() }
-    let _ = validate_origin(origin) ?? fail Error.WrongOrigin
-    origin
+    let (pins, _) = feed_target(t, channel, consent)?
+    pins.origin
 }
 
 priv fn authenticate(t: Trust, channel: Channel, raw: [u8], signature: [u8]) -> Update fails { Error } {
-    let origin = feed_origin(t, channel, .Check)?
+    let (pins, _) = feed_target(t, channel, .Check)?
+    authenticate_pinned(pins, raw, signature)?
+}
+
+priv fn authenticate_pinned(t: Pins, raw: [u8], signature: [u8]) -> Update fails { Error } {
+    let channel = t.channel
     if raw.len() > FEED_MAXIMUM - 64 { fail Error.InvalidMetadata }
     if signature.len() != 64 || !(std.crypto.ed25519_verify_bytes(t.public_key, raw, signature) is .Valid) { fail Error.InvalidSignature }
     let text = std.text.from_utf8_slice(raw) ?? fail Error.InvalidMetadata
     let data = std.json.decode<Metadata>(text) ?? fail Error.InvalidMetadata
-    if std.json.encode(data) != text || data.schema != 2 || data.build == 0 || data.build >= 1000000000000000000
+    if std.json.encode(data) != text || data.schema != 3 || data.rollout_percent > 100
+        || data.build == 0 || data.build >= 1000000000000000000
         || data.version.is_empty() || data.version.len() > 64 {
         fail Error.InvalidMetadata
     }
@@ -104,7 +172,7 @@ priv fn authenticate(t: Trust, channel: Channel, raw: [u8], signature: [u8]) -> 
     }
     if data.app != t.app_id { fail Error.WrongApp }
     if data.channel != (if channel == .Dev { "dev" } else { "stable" }) { fail Error.WrongChannel }
-    if data.origin != origin { fail Error.WrongOrigin }
+    if data.origin != t.origin { fail Error.WrongOrigin }
     let path = data.artifact
     let prefix = "/updates/${data.channel}/"
     if !path.starts_with(prefix) || !path.ends_with(".zip") || path.len() > 512
@@ -124,37 +192,25 @@ priv fn authenticate(t: Trust, channel: Channel, raw: [u8], signature: [u8]) -> 
     let _ = std.enc.hex_decode(data.sha256, mut digest) ?? fail Error.InvalidMetadata
     let detached = [0u8; 64]
     for i in 0..64 { detached[i] = signature[i] }
-    Update { data, channel, digest, key: t.public_key, fingerprint: std.crypto.sha256(raw), signature: detached }
-}
-
-/// One increasing build sequence across both channels, including failed builds.
-pub fn check(t: Trust, channel: Channel, consent: Consent, installed_id: str, installed: u64,
-    floor: u64, raw: [u8], signature: [u8]) -> Update needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if consent != .Check { fail Error.NoConsent }
-    if installed_id != t.app_id { fail Error.WrongApp }
-    let u = authenticate(t, channel, raw, signature)?
-    if u.build() <= floor || u.build() <= installed { fail Error.StaleBuild }
-    if load(store(t))? is .Some(old) {
-        if pending_phase(old.phase) { fail Error.Conflict }
-        if u.build() <= old.candidate { fail Error.StaleBuild }
-    }
-    u
+    // Fixed-width key and signature followed by the exact canonical payload.
+    let hash = std.crypto.Sha256.new()
+    hash.update(t.public_key)
+    hash.update(signature)
+    hash.update(raw)
+    Update { data, channel, digest, key: t.public_key, fingerprint: hash.finish(), signature: detached }
 }
 
 /// Recheck local policy before disk access. Never put feed paths in filenames.
-pub fn directory(t: Trust, u: Update) -> str fails { Error } {
-    if t.app_id != u.data.app { fail Error.WrongApp }
-    if t.public_key != u.key { fail Error.InvalidSignature }
-    if feed_origin(t, u.channel, .Check)? != u.data.origin { fail Error.WrongOrigin }
-    if u.size() > t.maximum { fail Error.InvalidArtifactSize }
-    std.path.join(store(t), std.enc.hex_32(u.fingerprint))
+priv fn directory(t: Trust, u: Update) -> str fails { Error } {
+    let (pins, _) = feed_target(t, u.channel, .Check)?
+    pinned_directory(pins, u)?
 }
 
-pub fn download(t: Trust, u: Update, consent: Consent, pull: |u64, u64| -> Option<Vec<u8>>)
-    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if consent != .Download { fail Error.NoConsent }
-    let dir = directory(t, u)?
-    std.sys.Fs.make_dir_all(dir)?
-    stage(dir, u.size(), t.maximum, u.digest, pull)?
-    verify_file(dir, u.size(), t.maximum, u.digest)?
+priv fn pinned_directory(t: Pins, u: Update) -> str fails { Error } {
+    if t.app_id != u.data.app { fail Error.WrongApp }
+    if t.public_key != u.key { fail Error.InvalidSignature }
+    if t.channel != u.channel { fail Error.WrongChannel }
+    if t.origin != u.data.origin { fail Error.WrongOrigin }
+    if u.size() > t.maximum { fail Error.InvalidArtifactSize }
+    std.path.join(app_store(t.root, t.app_id), std.enc.hex_32(u.fingerprint))
 }

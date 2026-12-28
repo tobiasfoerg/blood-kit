@@ -29,48 +29,58 @@ pub fn run_helper(args: [str]) -> u8 needs { Helper, Native, std.sys.Fs, std.sys
     supervise(plan) ?? 4u8
 }
 
-priv fn supervise(plan: Ticket) -> u8 needs { Helper, Native, std.sys.Fs } fails { Error, std.sys.IoError } {
-    if plan.key.len() != 64 || plan.signature.len() != 128 { return 5u8 }
+priv fn ticket_offer(plan: Ticket) -> (Update, str) fails { Error, std.Malformed } {
     let key = [0u8; 32]
     let sig = [0u8; 64]
-    let _ = std.enc.hex_decode(plan.key, mut key) ?? return 5u8
-    let _ = std.enc.hex_decode(plan.signature, mut sig) ?? return 5u8
-    let a = App {
-        bundle: plan.bundle.clone(), installed: plan.previous, team: plan.team.clone()
-        cli: plan.cli.clone(), service_lock: plan.guard.clone(), health_ms: plan.health_ms
-        trust: Trust {
-            root: plan.root.clone(), maximum: plan.maximum, app_id: plan.app.clone()
-            public_key: key, stable_origin: plan.origin.clone()
-            dev_origin: if plan.dev { .Some(plan.origin.clone()) } else { .None }
-        }
+    if plan.key.len() != 64 || plan.signature.len() != 128 { fail std.Malformed { at: 0 } }
+    let _ = std.enc.hex_decode(plan.key, mut key)?
+    let _ = std.enc.hex_decode(plan.signature, mut sig)?
+    let pins = Pins {
+        root: plan.root.clone(), maximum: plan.maximum, app_id: plan.app.clone()
+        public_key: key, origin: plan.origin.clone(), channel: if plan.dev { .Dev } else { .Stable }
     }
-    let u = authenticate(a.trust, if plan.dev { .Dev } else { .Stable }, plan.raw, sig)?
-    let stage_path = candidate(a, u)?
-    let root = store(a.trust)
-    if !identity(a, a.bundle, a.installed) || !matches_offer(a, stage_path, u) { return 6u8 }
-    if Helper.authorize(a.bundle, stage_path, root, a.team, a.cli, a.service_lock) != 1 { return 7u8 }
-    let base = transaction(a, u)?
+    validate_pins(pins)?
+    let u = authenticate_pinned(pins, plan.raw, sig)?
+    let dir = pinned_directory(pins, u)?
+    (u, dir)
+}
+
+priv fn exact(plan: Ticket, path: str, build: u64, hash: [u8; 32]) -> bool needs { Native } {
+    Native.identity(path, plan.app, plan.team, build) == 1 && (image(path) ?? return false) == hash
+}
+
+priv fn supervise(plan: Ticket) -> u8 needs { Helper, Native, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (u, dir) = ticket_offer(plan) catch {
+        std.Malformed { .. } => return 5u8
+        error => fail error
+    }
+    let stage_path = candidate(dir)
+    let root = app_store(plan.root, plan.app)
+    if Native.identity(plan.bundle, plan.app, plan.team, plan.previous) != 1 || !matches_offer(plan.team, stage_path, u) { return 6u8 }
+    if Helper.authorize(plan.bundle, stage_path, root, plan.team, plan.cli, plan.guard) != 1 { return 7u8 }
+    if policy(root, u, plan.checked_at)? is .Some(_) { fail Error.Changed }
+    let base = prepare_transaction(root, site_hash(plan.team, plan.app, plan.bundle), plan.previous, u)?
     let tx = Record { before: parse_digest(plan.before)?, after: parse_digest(plan.after)?, ..base }
-    if image(a.bundle)? != tx.before || image(stage_path)? != tx.after { return 9u8 }
+    if image(plan.bundle)? != tx.before || image(stage_path)? != tx.after { return 9u8 }
     // Fail on an unwritable journal while the original UI can still respond.
     save(root, tx)?
     if Helper.wait() != 1 {
         save(root, Record { phase: .Aborted, ..tx })?
         return 8u8
     }
-    if !exact(a, a.bundle, a.installed, tx.before) { return 9u8 }
-    if !exact(a, stage_path, tx.candidate, tx.after) { return relaunch_previous(a, tx, .Aborted) }
+    if !exact(plan, plan.bundle, plan.previous, tx.before) { return 9u8 }
+    if !exact(plan, stage_path, tx.candidate, tx.after) { return relaunch_previous(plan, tx, .Aborted) }
     let swapped = Helper.exchange(0)
-    if swapped != 1 && exact(a, a.bundle, a.installed, tx.before) {
-        return relaunch_previous(a, tx, .Aborted)
+    if swapped != 1 && exact(plan, plan.bundle, plan.previous, tx.before) {
+        return relaunch_previous(plan, tx, .Aborted)
     }
-    if !exact(a, stage_path, tx.previous, tx.before) { return 11u8 }
+    if !exact(plan, stage_path, tx.previous, tx.before) { return 11u8 }
     let recorded: Option<()> = try save(root, Record { phase: .Replaced, ..tx })
-    if swapped == 1 && recorded.is_some() && exact(a, a.bundle, tx.candidate, tx.after) {
-        let healthy = Helper.launch(a.health_ms)
+    if swapped == 1 && recorded.is_some() && exact(plan, plan.bundle, tx.candidate, tx.after) {
+        let healthy = Helper.launch(plan.health_ms)
         if healthy < 0 { return 12u8 }
         if healthy == 1 {
-            if !exact(a, a.bundle, tx.candidate, tx.after) { return 12u8 }
+            if !exact(plan, plan.bundle, tx.candidate, tx.after) { return 12u8 }
             // A lost receipt leaves Replaced fenced. The replacement alone
             // removes the backup after durable commit and lock transfer.
             save(root, Record { phase: .Healthy, ..tx })?
@@ -80,16 +90,16 @@ priv fn supervise(plan: Ticket) -> u8 needs { Helper, Native, std.sys.Fs } fails
     }
     // A failed exchange must never allow startup to bless a rejected child.
     save(root, Record { phase: .Restoring, ..tx })?
-    if !exact(a, stage_path, tx.previous, tx.before) { return 14u8 }
+    if !exact(plan, stage_path, tx.previous, tx.before) { return 14u8 }
     let restored = Helper.exchange(1)
-    if restored != 1 && !exact(a, a.bundle, tx.previous, tx.before) { return 14u8 }
-    relaunch_previous(a, tx, .RolledBack)
+    if restored != 1 && !exact(plan, plan.bundle, tx.previous, tx.before) { return 14u8 }
+    relaunch_previous(plan, tx, .RolledBack)
 }
 
-priv fn relaunch_previous(a: App, tx: Record, phase: Phase) -> u8 needs { Helper, Native, std.sys.Fs } {
-    if !exact(a, a.bundle, a.installed, tx.before) { return 15u8 }
-    let persisted: Option<()> = try save(store(a.trust), Record { phase, ..tx })
-    if Helper.launch(a.health_ms) != 1 { return 16u8 }
+priv fn relaunch_previous(plan: Ticket, tx: Record, phase: Phase) -> u8 needs { Helper, Native, std.sys.Fs } {
+    if !exact(plan, plan.bundle, plan.previous, tx.before) { return 15u8 }
+    let persisted: Option<()> = try save(app_store(plan.root, plan.app), Record { phase, ..tx })
+    if Helper.launch(plan.health_ms) != 1 { return 16u8 }
     if persisted.is_none() { return 19u8 }
     if Helper.commit() != 1 { return 17u8 }
     0u8

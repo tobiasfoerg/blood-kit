@@ -777,7 +777,7 @@ static bool bloods_verify_helper(const uint8_t *path_bytes, uint64_t path_length
     }
     if (!bloods_validate_macho_file(helper_path, true)) return false;
 
-    NSString *identifier = @"dev.blood-kit.updater";
+    NSString *identifier = @"dev.bloods.updater";
     NSString *text = bloods_requirement_text(identifier, team, false);
     SecRequirementRef requirement = bloods_create_requirement(text);
     if (!requirement) return false;

@@ -1,19 +1,9 @@
 namespace updater
 
-// The variant is for local scheduling checks only. Its signature covers the original offer.
-priv fn sched_variant(u: Update, channel: Channel, origin: str, build: u64) -> Update {
-    Update {
-        data: Metadata {
-            schema: 2, app: u.data.app.clone(),
-            channel: if channel == .Dev { "dev" } else { "stable" },
-            build, version: u.data.version.clone(), origin: origin.clone(),
-            artifact: u.data.artifact.clone(), size: u.data.size,
-            sha256: u.data.sha256.clone(), platform: u.data.platform.clone(),
-            minimum: u.data.minimum.clone(), kind: u.data.kind.clone()
-        },
-        key: u.key, fingerprint: u.fingerprint, digest: u.digest,
-        channel, signature: u.signature
-    }
+priv fn visible(t: Trust, u: Update, now: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = directory(t, u)?
+    if settings(t)?.channel != u.channel() { return false }
+    policy(store(t), u, now)?.is_none()
 }
 
 priv fn sched_write_prefs(t: Trust, raw: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -24,6 +14,17 @@ priv fn sched_write_prefs(t: Trust, raw: str, mode: u32) needs { std.sys.Fs } fa
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
     defer std.sys.Fs.close_quiet(move fd)
     // The test needs an actual loose file even under umask 077.
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.write_all(fd, raw)?
+}
+
+priv fn sched_write_bucket(t: Trust, raw: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = store(t)
+    std.sys.Fs.make_dir_all(root)?
+    let path = std.path.join(root, "bucket")
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
     std.sys.set_file_mode(fd, mode)?
     std.sys.Fs.write_all(fd, raw)?
 }
@@ -125,7 +126,7 @@ test "dev is opt-in with confirmation, checks faster, and focus is separately bo
         let root = std.r#test.TempDir.join(td, "state")?
         let (alpha, _, _) = fixture(root, false)?
         let (beta, raw, sig) = fixture(root, true)?
-        let u = check(beta, .Dev, .Check, beta.app_id, 1, 0, raw, sig)?
+        let u = authenticate(beta, .Dev, raw, sig)?
 
         let no_dev = try {
             let _ = choose_channel(alpha, .Dev, true, 100)?
@@ -138,12 +139,14 @@ test "dev is opt-in with confirmation, checks faster, and focus is separately bo
             false
         } catch { Error.NoConsent => true, error => fail error }
         assert unconfirmed && settings(beta)?.channel == .Stable
-        assert !should_offer(beta, u, 100)?
+        assert !visible(beta, u, 100)?
 
+        std.sys.Fs.make_dir_all(store(beta))?
+        write_private(store(beta), "bucket", "${beta.app_id}:42")?
         let chosen = choose_channel(beta, .Dev, true, 100)?
         assert chosen.channel == .Dev && chosen.started == 100 && chosen.last_check == 0
         assert chosen.automatic == false
-        assert should_offer(beta, u, 100)?
+        assert visible(beta, u, 100)?
         assert !due(beta, .Focus, 100)?
         assert !due(beta, .Scheduled, 100)?
 
@@ -193,57 +196,61 @@ test "skip and defer are durable, channel/build-bound, and newer builds supersed
         let root = std.r#test.TempDir.join(td, "state")?
         let (alpha, raw, sig) = fixture(root, false)?
         let (beta, beta_raw, beta_sig) = fixture(root, true)?
-        let stable2 = check(alpha, .Stable, .Check, alpha.app_id, 1, 0, raw, sig)?
-        let stable3 = sched_variant(stable2, .Stable, "https://alpha.example", 3)
+        for t in [alpha.clone(), beta.clone()] {
+            let _ = launch(t, 100)?
+            write_private(store(t), "bucket", "${t.app_id}:42")?
+        }
+        let stable2 = signed_offer(alpha, .Stable, 2, "1.0", 100, false, [1u8; 32])?
+        let stable3 = signed_offer(alpha, .Stable, 3, "1.0", 100, false, [1u8; 32])?
 
-        assert should_offer(alpha, stable2, 100)?
+        assert visible(alpha, stable2, 100)?
         let skipped = skip(alpha, stable2)?
         let sk = skipped.skipped ?? Skip { channel: .Dev, build: 0 }
         assert sk.channel == .Stable && sk.build == 2 && skipped.deferred is .None
-        assert !should_offer(alpha, stable2, 100)?
-        assert should_offer(alpha, stable3, 100)?
+        assert !visible(alpha, stable2, 100)?
+        assert visible(alpha, stable3, 100)?
 
         let deferred = defer_offer(alpha, stable2, 1000, 60)?
         assert deferred.skipped is .None
         let d = deferred.deferred ?? Defer { channel: .Stable, build: 0, until: 0 }
         assert d.channel == .Stable && d.build == 2 && d.until == 1060
-        assert !should_offer(alpha, stable2, 1059)?
-        assert should_offer(alpha, stable2, 1060)?
-        assert should_offer(alpha, stable3, 1001)?
+        assert !visible(alpha, stable2, 1059)?
+        assert visible(alpha, stable2, 1060)?
+        assert visible(alpha, stable3, 1001)?
         let cleared = defer_offer(alpha, stable3, 2000, 0)?
         assert cleared.deferred is .None
         let saturated = defer_offer(alpha, stable3, 100, std.u64.MAX)?
         assert (saturated.deferred ?? Defer { channel: .Stable, build: 0, until: 0 }).until == std.u64.MAX
-        assert !should_offer(alpha, stable3, std.u64.MAX - 1)?
-        assert should_offer(alpha, stable3, std.u64.MAX)?
+        assert !visible(alpha, stable3, std.u64.MAX - 1)?
+        assert visible(alpha, stable3, std.u64.MAX)?
         let back_to_skip = skip(alpha, stable3)?
         assert back_to_skip.deferred is .None
-        assert !should_offer(alpha, stable3, 100)?
+        assert !visible(alpha, stable3, 100)?
 
         // The signed beta offer is Dev; make a consistent Stable offer for the same app.
-        let dev2 = check(beta, .Dev, .Check, beta.app_id, 1, 0, beta_raw, beta_sig)?
-        let beta_stable2 = sched_variant(dev2, .Stable, "https://stable.example", 2)
-        let beta_stable3 = sched_variant(dev2, .Stable, "https://stable.example", 3)
-        assert should_offer(beta, beta_stable2, 100)?
+        let dev2 = signed_offer(beta, .Dev, 2, "1.0", 100, false, [2u8; 32])?
+        let beta_stable2 = signed_offer(beta, .Stable, 2, "1.0", 100, false, [2u8; 32])?
+        let beta_stable3 = signed_offer(beta, .Stable, 3, "1.0", 100, false, [2u8; 32])?
+        assert visible(beta, beta_stable2, 100)?
         skip(beta, beta_stable2)?
-        assert !should_offer(beta, beta_stable2, 100)?
-        assert should_offer(beta, beta_stable3, 100)?
+        assert !visible(beta, beta_stable2, 100)?
+        assert visible(beta, beta_stable3, 100)?
         let dev_channel = choose_channel(beta, .Dev, true, 200)?
         assert dev_channel.channel == .Dev
         let stale_skip: Option<Settings> = try skip(beta, beta_stable3)
         let stale_later: Option<Settings> = try defer_offer(beta, beta_stable2, 200, 60)
         assert stale_skip.is_none() && stale_later.is_none() && settings(beta)? == dev_channel
         // The Stable/2 skip must not hide Dev/2.
-        assert should_offer(beta, dev2, 200)?
+        assert visible(beta, dev2, 200)?
         defer_offer(beta, dev2, 300, 100)?
-        assert !should_offer(beta, dev2, 399)?
+        assert !visible(beta, dev2, 399)?
         // Dev/2's defer must not hide Stable's other builds; Stable/2 keeps its skip.
         choose_channel(beta, .Stable, true, 400)?
-        assert !should_offer(beta, beta_stable2, 401)?
-        assert should_offer(beta, beta_stable3, 401)?
+        assert !visible(beta, beta_stable2, 401)?
+        assert visible(beta, beta_stable3, 401)?
 
         let wrong = try {
-            let _ = should_offer(beta, stable2, 500)?
+            let _ = visible(beta, stable2, 500)?
             false
         } catch { Error.WrongApp => true, error => fail error }
         assert wrong
@@ -316,5 +323,25 @@ test "preferences are isolated per app and reject malformed, wrong-app and loose
             false
         } catch { Error.WrongApp => true, error => fail error }
         assert wrong
+
+        // Legacy owner-only read-only schedules remain readable and normalize on write.
+        sched_write_prefs(alpha, valid, 256u32)?
+        assert (std.sys.Fs.stat(alpha_path)?.mode & 511) == 256
+        assert settings(alpha)?.automatic
+        let normalized = set_automatic(alpha, false, 900)?
+        assert !normalized.automatic && (std.sys.Fs.stat(alpha_path)?.mode & 511) == 384
+        sched_write_prefs(alpha, valid, 128u32)?
+        let unreadable: Option<Settings> = try settings(alpha)
+        assert unreadable is .None
+        for mode in [256u32, 420u32, 384u32] {
+            sched_write_bucket(alpha, "${alpha.app_id}:9", mode)?
+            let bucket_ok = if mode == 384u32 { true } else { false }
+            if bucket_ok {
+                assert read_bucket(store(alpha), alpha.app_id)? == .Some(9)
+            } else {
+                let rejected: Option<Option<u64>> = try read_bucket(store(alpha), alpha.app_id)
+                assert rejected is .None
+            }
+        }
     }
 }

@@ -22,11 +22,11 @@ independently. A real app must stop on startup failure.
 
 ### Dependencies
 
-Replace `REV` with the reviewed full commit behind `updater-vX.Y.Z`.
-Until the first independent release, use the shared `v0.1.0` commit.
-Keep the client, helper and macOS dependencies at that same Updater revision.
-Add this dependency to the app
-and to the separate helper executable:
+Replace `REV` with the reviewed full commit of an `updater-vX.Y.Z` release
+that supports schema 3. The shared `v0.1.0` predates this API. Until that
+release is available, use a reviewed source snapshot for offline testing.
+Keep the client, helper and macOS dependencies at the same Updater revision.
+Add this dependency to the app and to the separate helper executable:
 
 ```blood
 Dep {
@@ -82,8 +82,8 @@ its descriptors in unrelated children. Only the helper provides
 `updatehelper.InstalledMac` and calls `updater.run_helper(std.os.args())`.
 
 Use a local `updater.App` per product. `trust` pins `app_id`, a dedicated
-32-byte Ed25519 `public_key`, lowercase HTTPS `stable_origin`, optional
-`dev_origin`, `maximum` ZIP bytes and an existing owner-only `0700` directory
+32-byte Ed25519 `public_key`, lowercase HTTPS `stable_origin`, required
+`stable_feed_url`, `maximum` ZIP bytes and an existing owner-only `0700` directory
 `root`. Use absolute, canonical, symlink-free paths on the installation
 volume. `bundle` is the installed `.app` path, `team` the ten-character
 Apple Team ID, `installed` the numeric bundle build. Set `cli` to a basename
@@ -93,10 +93,8 @@ timeout is 60 seconds. Require a writable installation; no privilege escalation.
 
 ### Update flow
 
-`configure`, `poll`, `fetch` and `install` acquire the store lock. Use these
-entry points together. The lower-level scheduling writers require the caller
-to hold the lock. Calling `begin_check` before `poll` would record the attempt
-twice or make a scheduled check return `NotDue`.
+`configure`, `poll`, `fetch` and `install` each acquire the store lock.
+Keep one worker per app. Use `due` only as a hint; `poll` checks again.
 
 1. On every launch call `startup(app, lifecycle)` once the UI, data migrations
    and bundled components are ready. Keep the service fenced until it
@@ -116,8 +114,10 @@ twice or make a scheduled check return `NotDue`.
    A due `poll` records the attempt before verification or network access.
    Manual attempts also reset the interval.
 3. `poll(app, trigger, .Check, now, timeout_ms)` returns `NotDue`, `Current`,
-   `Suppressed` or `Available(offer)`. Display signed `version()`, `build()`,
-   `channel()` and `size()`. Use `configure` with `.SkipBuild(offer)` or
+   `Withheld(reason)` or `Available(offer)`. Reasons are `Skipped`, `Deferred`
+   and `Rollout`. Only `Available` carries an actionable `Update`. Display
+   signed `version()`, `build()`, `channel()`, `size()` and `required()`;
+   `rollout_percent()` describes the published policy. Use `configure` with `.SkipBuild(offer)` or
    `.Later(offer, seconds)` for a single build. Replace the displayed offer
    when a newer one arrives. Discard it on a channel change: Skip and Later
    return `Changed` for an offer from another channel. No automatic download
@@ -141,6 +141,54 @@ twice or make a scheduled check return `NotDue`.
    storage and journal errors. Never retry a failed verification by changing
    TLS policy, accepting a different key or executing an unverified ZIP.
 
+### Gradual release
+
+The first verified poll assigns a uniform random bucket from 0 to 99
+under the store lock, including when the app is current or withheld. Keep one private state root per installation. The app's
+`0600` bucket file survives preference edits, restarts, builds and channel
+changes. No bucket or installation identifier goes into requests. A corrupt
+record fails closed. Only a poll can initialize a missing assignment; deleting
+it loses cohort continuity. Fetch, install and the offline supervisor require
+the acting store's existing assignment and schedule.
+
+An existing owner-readable, owner-only (`0400`) preference file remains
+readable and is rewritten as `0600` by the next locked change. Bucket files
+must be `0600`; group or other access is rejected.
+
+For an ordinary release, offer the update when `bucket < rollout_percent`.
+At 10% buckets 0–9 qualify; at 50% the same ten plus 10–49 qualify.
+**To pause, sign `rollout_percent: 0` AND `required: false`.** `required: true`
+admits every bucket even at zero. It bypasses only the percentage check.
+Skip and Later still apply to that channel/build, including manual checks
+and re-signed offers. Automatic opt-out leaves manual checks available.
+Neither policy authorizes a download, a restart or installation on quit.
+
+Use `old.same_offer(new)` to retain a staged indication only for the same
+authenticated offer, or clear it on every poll. Clear it on errors, withheld
+or current results, and store or channel changes. The comparison, staging
+directory and journal use SHA-256 of the 32-byte pinned public key, 64-byte
+signature and exact JSON concatenated in that order. Equality alone grants
+no permission. Fetch and install each recheck local policy and the signed
+bytes served at that step. A percentage change, even an increase, or a
+`required` change invalidates approval even for the same build and ZIP.
+On `Changed`, poll again, get fresh consent and fetch the new offer.
+Leave directory cleanup to the updater; a pending backup takes precedence.
+
+A pause takes effect when observed. An identical stale, valid response can
+still pass. The build floor does not order same-build policy revisions. There
+is no instant recall, cancellation after the final check or network check by
+the installer. The supervisor verifies the signed policy again using the
+locked local state and the install check's time.
+
+The journal's anti-replay floor also covers policy changes. A same-build
+revision never revives a pending transaction. After a rolled-back build, or
+an aborted installation that never exchanged bundles, the same build with a
+new policy fingerprint is rejected as stale; publish a higher build, then
+poll and obtain fresh consent. A fresh poll and consent suffice only when no
+journal entry forbids that build and the displayed offer is still eligible.
+
+### Service coordination
+
 `lifecycle(Event) -> ServiceState` handles only product-specific work:
 
 - `CanQuit`: refuse pending work, connected clients, unsaved edits or
@@ -157,9 +205,16 @@ twice or make a scheduled check return `NotDue`.
 
 ## Feed and packaging migration
 
+This is a breaking transition. Deliver the first matching client and helper
+through a separately trusted route such as a verified DMG. Schema-2 clients
+cannot bootstrap from schema 3. Resolve outstanding transactions first.
+The new client and helper accept only schema 3. Replace raw `check`,
+`download`, `directory`, `should_offer` and direct preference writers with
+the locked flow above. Replace `Suppressed` with `Withheld(reason)`.
+
 Build `blood build update_helper.main -o target/BloodUpdater`. Include that executable
 at `Contents/Helpers/BloodUpdater` in both versions, signed with identifier
-`dev.blood-kit.updater`. App identity checks, including startup and recovery,
+`dev.bloods.updater`. App identity checks, including startup and recovery,
 require this helper at its canonical path with the same Team ID.
 Sign nested code inside out with the product Team ID,
 Developer ID Application, hardened runtime and secure timestamp. Set
@@ -168,20 +223,44 @@ Developer ID Application, hardened runtime and secure timestamp. Set
 channels. Notarize and staple the complete app before producing the final
 single-root `.app` ZIP. Keep the matching recovery DMG.
 
-Publish immutable ZIP bytes first. Serve `/updates/stable/latest.bin` and,
-only for explicitly enabled Dev, `/updates/dev/latest.bin` on the configured
-origins. Each object is at most 16 KiB: 64 raw Ed25519 signature bytes over
+Supply the complete metadata URL and its independent origin pin in trusted
+app configuration. For example, set these fields in `updater.Trust`:
+
+```blood
+stable_origin: "https://alpha.example"
+stable_feed_url: "https://alpha.example/releases/current"
+```
+
+Dev is off by default. To offer it, also set `dev_origin: .Some("https://beta.example")`
+and `dev_feed_url: .Some("https://beta.example/previews/head")`. Changing
+channels still requires explicit confirmation. Keep pins and URLs out of
+preferences, environment overrides and feed data.
+
+Each URL must start with the exact channel origin followed by `/`. Use a
+path of at most 4096 bytes with nonempty segments made of ASCII letters,
+digits or `-._~`. No `.` or `..` segments, escapes, queries or fragments.
+Bloods rejects missing or invalid targets before DNS. Checks and refreshes
+before download and installation use the configured URL without a default
+or retry at another path. The signed ZIP path is independent of the feed path.
+
+Publish immutable ZIP bytes first. Serve metadata directly at the configured
+URL. Each object is at most 16 KiB: 64 raw Ed25519 signature bytes over
 the remaining exact compact UTF-8 JSON, then that JSON in this field order,
 without BOM or trailing newline. Example test metadata (the payload is
 three fixture bytes, unsuitable for installation):
 
 ```text
-{"schema":2,"app":"org.example.alpha","channel":"stable","build":2,"version":"1.0","origin":"https://alpha.example","artifact":"/updates/stable/app.zip","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","platform":"macos-arm64","minimum":"15.0","kind":"application-zip"}
+{"schema":3,"app":"org.example.alpha","channel":"stable","build":2,"version":"1.0","origin":"https://alpha.example","artifact":"/updates/stable/app.zip","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","platform":"macos-arm64","minimum":"15.0","kind":"application-zip","rollout_percent":100,"required":false}
 ```
+
+Both policy fields are mandatory: integer `rollout_percent` from 0 through
+100 and Boolean `required`. Sign each policy change. Missing, extra,
+duplicate, reordered or noncanonical fields fail verification. See the
+[offline producer vectors](../../tests/updater_consumer/VECTORS.md).
 
 Use the final ZIP's exact length and lowercase SHA-256. Use a single ASCII
 filename under `/updates/<channel>/` on the same origin. Serve directly
-without redirects or content compression. Verify the signed bytes, archive,
+with HTTP 200, without redirects or content compression. Verify the signed bytes, archive,
 embedded identities and pinned key offline before atomically publishing the
 feed last. A Sparkle XML signature or enclosure signature cannot be reused.
 Rotate a key through a separately trusted release.

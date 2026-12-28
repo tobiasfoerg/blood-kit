@@ -23,10 +23,17 @@ priv fn worker(app: updater.App) -> u8 needs { Thread, updater.Native, std.sys.F
         error => fail error
     }
     // Compile the callback paths too. No offer may reach them in this fixture.
-    if status is .Available(offer) {
-        updater.fetch(app, offer, .Download, 120, 1000, |_, _| Thread.main_thread() == 0)?
-        let _ = updater.install(app, offer, .InstallAndRestart, 120, 1000,
-            |_| if Thread.main_thread() == 0 { .Inactive } else { .Busy })?
+    match status {
+        .NotDue | .Current => {}
+        .Withheld(reason) => match reason {
+            .Skipped | .Deferred | .Rollout => {}
+        }
+        .Available(offer) => {
+            let _ = (offer.required(), offer.rollout_percent(), offer.same_offer(offer))
+            updater.fetch(app, offer, .Download, 120, 1000, |_, _| Thread.main_thread() == 0)?
+            let _ = updater.install(app, offer, .InstallAndRestart, 120, 1000,
+                |_| if Thread.main_thread() == 0 { .Inactive } else { .Busy })?
+        }
     }
     6u8
 }
@@ -36,7 +43,8 @@ pub fn main() -> u8 {
         let root = std.os.args().get(0) ?? return 1u8
         let bundle = std.path.join(root, "Unsigned.app")
         let trust = updater.Trust { app_id: "org.example.synthetic", public_key: [0u8; 32],
-            stable_origin: "https://synthetic.invalid", maximum: 4096, root }
+            stable_origin: "https://synthetic.invalid", stable_feed_url: "https://synthetic.invalid/releases/current",
+            maximum: 4096, root }
         let app = updater.App { trust, bundle, team: "ABCDEFGHIJ", installed: 1 }
         scope(max_concurrency = 3u64) {
             let reports = std.sync.Channel.new<u8>(2)

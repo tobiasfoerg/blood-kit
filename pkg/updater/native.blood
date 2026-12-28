@@ -39,31 +39,23 @@ priv fn acquire(t: Trust) -> i32 needs { Native } fails { Error } {
     fd
 }
 
-priv fn identity(a: App, path: str, build: u64) -> bool needs { Native } {
-    Native.identity(path, a.trust.app_id, a.team, build) == 1
-}
-
 priv fn image(path: str) -> [u8; 32] needs { Native } fails { Error } {
     let bytes = [0u8; 20]
     if Native.image(path, mut bytes) != 1 { fail Error.InvalidIdentity }
     std.crypto.sha256(bytes)
 }
 
-priv fn exact(a: App, path: str, build: u64, hash: [u8; 32]) -> bool needs { Native } {
-    identity(a, path, build) && (image(path) ?? return false) == hash
-}
-
 priv fn valid_app(a: App) -> bool needs { Native } {
     a.installed > 0 && a.health_ms >= 1000 && a.health_ms <= 300000 && a.expansion_limit > 0
-        && identity(a, a.bundle, a.installed) && Native.current(a.bundle) == 1
+        && Native.identity(a.bundle, a.trust.app_id, a.team, a.installed) == 1 && Native.current(a.bundle) == 1
 }
 
-priv fn candidate(a: App, u: Update) -> str fails { Error } {
-    std.path.join(directory(a.trust, u)?, "unpacked/Candidate.app")
+priv fn candidate(dir: str) -> str {
+    std.path.join(dir, "unpacked/Candidate.app")
 }
 
-priv fn matches_offer(a: App, path: str, u: Update) -> bool needs { Native } {
-    identity(a, path, u.build()) && Native.version(path, u.data.version) == 1
+priv fn matches_offer(team: str, path: str, u: Update) -> bool needs { Native } {
+    Native.identity(path, u.data.app, team, u.build()) == 1 && Native.version(path, u.data.version) == 1
 }
 
 priv fn unpack(a: App, u: Update) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -78,5 +70,5 @@ priv fn unpack(a: App, u: Update) needs { Native, std.sys.Fs } fails { Error, st
         fail Error.InvalidArchive
     }
     verify_fd(fd, u.size(), u.digest)?
-    if !matches_offer(a, candidate(a, u)?, u) { fail Error.InvalidIdentity }
+    if !matches_offer(a.team, candidate(dir), u) { fail Error.InvalidIdentity }
 }

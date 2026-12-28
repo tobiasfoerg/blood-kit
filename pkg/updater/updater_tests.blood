@@ -156,38 +156,504 @@ test "a later user stop or pause never invokes a service restart" {
     assert finish_service(.FinishPause, |event| if event == .InspectPause { .PausedForUpdate } else { .UserStopped })
 }
 
-// Detached test signatures from two disposable keys. No private keys or live hosts.
+// Public synthetic seeds. Never use these for a real product.
 priv fn fixture(root: str, beta: bool) -> (Trust, str, [u8; 64]) fails { std.Malformed } {
     let name = if beta { "beta" } else { "alpha" }
-    let key = [0u8; 32]
-    let sig = [0u8; 64]
-    let _ = std.enc.hex_decode(if beta {
-        "3831f9e9d27ca85495f153867dea3cc5be0c0dc012662b76faf281bd20354a55"
-    } else {
-        "9e0787adaf6baaaf18cae67094ef177e3520e34761fdcc5d1ae91a365168d8db"
-    }, mut key)?
-    let _ = std.enc.hex_decode(if beta {
-        "74fe6ab7c2460c0cbe7144ffaa384146cc0fc1d840d3bc034610baad5c04bb16b9317f9be0cb63f531723b914606ef86a7856c13acc364b9650a9cff3cfd190f"
-    } else {
-        "21a3ead30cf17da92b821a1b7d13e2274a580f4c8da14898b64217f498437171bb61775a984a4251f3e52a102f14064b8660de9ee791273131f39ad1f2a0120a"
-    }, mut sig)?
+    let seed = if beta { [2u8; 32] } else { [1u8; 32] }
+    let key = std.crypto.ed25519_public(seed)
     let origin = "https://${name}.example"
     let t = Trust {
         app_id: "org.example.$name", public_key: key, root: root.clone(), maximum: 3
         stable_origin: if beta { "https://stable.example" } else { origin.clone() }
+        stable_feed_url: if beta { "https://stable.example/releases/current" } else { "https://alpha.example/releases/current" }
         dev_origin: if beta { .Some(origin.clone()) } else { .None }
+        dev_feed_url: if beta { .Some("https://beta.example/previews/head") } else { .None }
     }
     let raw = std.json.encode(Metadata {
-        schema: 2, app: t.app_id.clone(), channel: if beta { "dev" } else { "stable" }
+        schema: 3, app: t.app_id.clone(), channel: if beta { "dev" } else { "stable" }
         build: 2, version: "1.0", origin, artifact: if beta { "/updates/dev/app.zip" } else { "/updates/stable/app.zip" }, size: 3
         sha256: std.enc.hex_32(std.crypto.sha256(if beta { "xyz" } else { "abc" }))
         platform: "macos-arm64", minimum: "15.0", kind: "application-zip"
+        rollout_percent: 100, required: false
     })
+    if raw.len() > 4096 { fail std.Malformed { at: 0 } }
+    let sig = std.crypto.ed25519_sign_bytes(seed, raw)
     (t, raw, sig)
+}
+
+priv fn fixture_stage(t: Trust, u: Update, pull: |u64, u64| -> Option<Vec<u8>>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = directory(t, u)?
+    std.sys.Fs.make_dir_all(dir)?
+    stage(dir, u.size(), t.maximum, u.digest, pull)?
+    verify_file(dir, u.size(), t.maximum, u.digest)?
+}
+
+priv fn metadata_request(t: Trust, channel: Channel) -> str fails { Error, TransportError } {
+    let (pins, path) = feed_target(t, channel, .Check)?
+    let (host, _) = validate_origin(pins.origin)?
+    make_request(host, path)
+}
+
+test "feed URLs select literal app and channel targets independently of the signed ZIP" {
+    let (t, raw, sig) = fixture("/state", false)?
+    for domain in ["alpha.example.test", "beta.example.test"] {
+        let app = Trust { stable_origin: "https://$domain",
+            stable_feed_url: "https://$domain/updates/stable/latest", ..t.clone() }
+        assert metadata_request(app, .Stable)?.starts_with("GET /updates/stable/latest HTTP/1.1\r\nHost: $domain\r\n")
+    }
+    assert metadata_request(t, .Stable)?.starts_with("GET /releases/current HTTP/1.1\r\nHost: alpha.example\r\n")
+    let offer = authenticate(t, .Stable, raw, sig)?
+    assert offer.origin() == "https://alpha.example" && offer.artifact() == "/updates/stable/app.zip"
+    let other = Trust { stable_origin: "https://other.example",
+        stable_feed_url: "https://other.example/releases/current", ..t }
+    assert (try authenticate(other, .Stable, raw, sig)) is .Err(.WrongOrigin)
+    assert (try directory(other, offer)) is .Err(.WrongOrigin)
+
+    let (beta, dev_raw, dev_sig) = fixture("/state", true)?
+    assert metadata_request(beta, .Dev)?.starts_with("GET /previews/head HTTP/1.1\r\nHost: beta.example\r\n")
+    assert metadata_request(beta, .Stable)?.starts_with("GET /releases/current HTTP/1.1\r\nHost: stable.example\r\n")
+    let custom = Trust { dev_feed_url: .Some("https://beta.example/v2/Release_1.0-~.bin"), ..beta.clone() }
+    assert metadata_request(custom, .Dev)?.starts_with("GET /v2/Release_1.0-~.bin HTTP/1.1\r\nHost: beta.example\r\n")
+    let dev = authenticate(custom, .Dev, dev_raw, dev_sig)?
+    assert dev.artifact() == "/updates/dev/app.zip"
+    let wrong = Trust { dev_origin: .Some("https://other.example"),
+        dev_feed_url: .Some("https://other.example/previews/head"), ..beta }
+    assert (try authenticate(wrong, .Dev, dev_raw, dev_sig)) is .Err(.WrongOrigin)
+    assert (try directory(wrong, dev)) is .Err(.WrongOrigin)
+}
+
+test "feed URLs require both Dev pins and explicit consent" {
+    let (t, _, _) = fixture("/state", true)?
+    let no_url = Trust { dev_feed_url: .None, ..t.clone() }
+    let no_origin = Trust { dev_origin: .None, ..t.clone() }
+    assert (try feed_origin(no_url, .Dev, .Check)) is .Err(.DevNotEnabled)
+    assert (try feed_origin(no_origin, .Dev, .Check)) is .Err(.DevNotEnabled)
+    assert (try feed_origin(t, .Dev, .Decline)) is .Err(.NoConsent)
+    let crossed = Trust { dev_feed_url: .Some(t.stable_feed_url.clone()), ..t.clone() }
+    assert (try feed_origin(crossed, .Dev, .Check)) is .Err(.WrongOrigin)
+    assert feed_origin(crossed, .Stable, .Check)? == "https://stable.example"
+    let invalid = Trust { stable_feed_url: "https://beta.example/previews/head", ..t }
+    assert (try feed_origin(invalid, .Stable, .Check)) is .Err(.WrongOrigin)
+}
+
+test "feed URLs reject empty or ambiguous configuration on either channel before DNS" {
+    let (t, _, _) = fixture("/state", false)?
+    for url in [
+        "", "/feed", "http://alpha.example/feed", "https://alpha.example", "https://alpha.example/",
+        "https://other.example/feed", "https://alpha.example.evil.test/feed", "https://alpha.example@evil.test/feed",
+        "https://alpha.example:443/feed", "https://alpha.example?x=/feed", "https://alpha.example//feed",
+        "https://alpha.example/a//b", "https://alpha.example/a/", "https://alpha.example/a/./b",
+        "https://alpha.example/a/..", "https://alpha.example/%2e%2e/feed", "https://alpha.example/a%2fb",
+        "https://alpha.example/feed?x=1", "https://alpha.example/feed#part", "https://alpha.example/a\\b",
+        "https://alpha.example/a b", "https://alpha.example/a\r\nb", "https://alpha.example/café"
+    ] {
+        let invalid = Trust { stable_feed_url: url.clone(), ..t.clone() }
+        let dev = Trust { dev_origin: .Some(t.stable_origin.clone()), dev_feed_url: .Some(url.clone()), ..t.clone() }
+        assert (try feed_origin(invalid, .Stable, .Check)) is .Err(_)
+        assert (try feed_origin(dev, .Dev, .Check)) is .Err(_)
+    }
+    let url = "https://alpha.example/"
+    for _ in 1..4096 { url.push("a") }
+    let limit = Trust { stable_feed_url: url.clone(), ..t.clone() }
+    let (_, path) = feed_target(limit, .Stable, .Check)?
+    assert path.len() == 4096
+    url.push("a")
+    let oversized = Trust { stable_feed_url: url, ..t }
+    assert (try feed_origin(oversized, .Stable, .Check)) is .Err(.InvalidFeedPath)
+}
+
+test "offline supervisor verifies the same signed offers without feed configuration" {
+    for dev in [false, true] {
+        let (t, raw, sig) = fixture("/state", dev)?
+        let channel = if dev { Channel.Dev } else { Channel.Stable }
+        let offer = authenticate(t, channel, raw, sig)?
+        let plan = Ticket {
+            bundle: "/Example.app", app: t.app_id.clone(), team: "ABCDEFGHIJ", cli: "", guard: "",
+            root: t.root.clone(), previous: 1, checked_at: 100, health_ms: 60000, maximum: t.maximum,
+            key: std.enc.hex_32(t.public_key), origin: offer.origin(), dev, raw, signature: std.enc.hex_str(sig),
+            before: std.enc.hex_32(std.crypto.sha256("before")), after: std.enc.hex_32(std.crypto.sha256("after"))
+        }
+        let (verified, dir) = ticket_offer(plan)?
+        assert verified.fingerprint == offer.fingerprint && dir == directory(t, offer)?
+        let wrong_origin = try {
+            let _ = ticket_offer(Ticket { origin: "https://other.example", ..plan.clone() })?
+            false
+        } catch { Error.WrongOrigin => true, error => fail error }
+        let wrong_channel = try {
+            let _ = ticket_offer(Ticket { dev: !dev, ..plan.clone() })?
+            false
+        } catch { Error.WrongChannel => true, error => fail error }
+        let changed = try {
+            let _ = ticket_offer(Ticket { raw: "${plan.raw} ", ..plan })?
+            false
+        } catch { Error.InvalidSignature => true, error => fail error }
+        assert wrong_origin && wrong_channel && changed
+    }
 }
 
 priv fn abc(offset: u64, _limit: u64) -> Option<Vec<u8>> {
     if offset == 0 { .Some(b"ab") } else if offset == 2 { .Some(b"c") } else { .Some([]) }
+}
+
+priv fn raw_metadata(t: Trust, channel: Channel, schema: u64, build: u64, version: str,
+    percent: u64, required: bool) -> str {
+    let dev = channel == .Dev
+    let origin = if dev { t.dev_origin.clone() ?? "" } else { t.stable_origin.clone() }
+    let payload = if t.app_id == "org.example.beta" { "xyz" } else { "abc" }
+    std.json.encode(Metadata {
+        schema, app: t.app_id.clone(), channel: if dev { "dev" } else { "stable" }
+        build, version: version.clone(), origin
+        artifact: if dev { "/updates/dev/app.zip" } else { "/updates/stable/app.zip" }, size: 3
+        sha256: std.enc.hex_32(std.crypto.sha256(payload))
+        platform: "macos-arm64", minimum: "15.0", kind: "application-zip"
+        rollout_percent: percent, required
+    })
+}
+
+priv fn signed_offer(t: Trust, channel: Channel, build: u64, version: str, percent: u64,
+    required: bool, seed: [u8; 32]) -> Update fails { Error } {
+    let raw = raw_metadata(t, channel, 3, build, version, percent, required)
+    let sig = std.crypto.ed25519_sign_bytes(seed, raw)
+    authenticate(t, channel, raw, sig)?
+}
+
+priv fn signed_text(seed: [u8; 32], text: str) -> [u8; 64] {
+    let raw: [u8] = text
+    std.crypto.ed25519_sign_bytes(seed, raw)
+}
+
+test "schema 3 signed policy rejects old, missing, extra, reordered and invalid fields" {
+    let (t, raw, sig) = fixture("/state", false)?
+    let seed = [1u8; 32]
+    let u = authenticate(t, .Stable, raw, sig)?
+    assert u.rollout_percent() == 100 && !u.required()
+    assert signed_offer(t, .Stable, 2, "1.0", 0, false, seed)?.rollout_percent() == 0
+    assert signed_offer(t, .Stable, 2, "1.0", 100, true, seed)?.required()
+
+    let base = "{\"schema\":3,\"app\":\"org.example.alpha\",\"channel\":\"stable\",\"build\":2,\"version\":\"1.0\",\"origin\":\"https://alpha.example\",\"artifact\":\"/updates/stable/app.zip\",\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"platform\":\"macos-arm64\",\"minimum\":\"15.0\",\"kind\":\"application-zip\""
+    let good = "$base,\"rollout_percent\":100,\"required\":false}"
+    let good_raw: [u8] = good
+    assert authenticate(t, .Stable, good_raw, signed_text(seed, good))?.rollout_percent() == 100
+    for bad in [
+        "$base,\"required\":false}", "$base,\"rollout_percent\":100}",
+        "$base,\"required\":false,\"rollout_percent\":100}",
+        "$base,\"rollout_percent\":100,\"required\":false,\"extra\":1}",
+        "$base,\"rollout_percent\":100,\"required\":false,\"required\":false}",
+        "$base,\"rollout_percent\":100.0,\"required\":false}",
+        "$base,\"rollout_percent\":-1,\"required\":false}",
+        "$base,\"rollout_percent\":\"100\",\"required\":false}",
+        "$base,\"rollout_percent\":101,\"required\":false}",
+        "$base,\"rollout_percent\":100,\"required\":1}",
+        "$base,\"rollout_percent\":100,\"required\":\"false\"}",
+        "$base, \"rollout_percent\":100, \"required\":false}",
+        "$good ", " $good", "$good\n", "{\"schema\":4,\"app\":\"org.example.alpha\",\"channel\":\"stable\",\"build\":2,\"version\":\"1.0\",\"origin\":\"https://alpha.example\",\"artifact\":\"/updates/stable/app.zip\",\"size\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"platform\":\"macos-arm64\",\"minimum\":\"15.0\",\"kind\":\"application-zip\",\"rollout_percent\":100,\"required\":false}"
+    ] {
+        let bad_raw: [u8] = bad
+        assert (try authenticate(t, .Stable, bad_raw, signed_text(seed, bad))) is .Err(.InvalidMetadata)
+    }
+    // Signature is over the exact bytes, including malformed bytes.
+    let tampered = "$base,\"rollout_percent\":99,\"required\":false}"
+    let bad_raw: [u8] = tampered
+    assert (try authenticate(t, .Stable, bad_raw, sig)) is .Err(.InvalidSignature)
+    for (schema, build, version, percent) in [
+        (2u64, 2u64, "1.0", 100u64), (4u64, 2u64, "1.0", 100u64),
+        (3u64, 0u64, "1.0", 100u64), (3u64, 2u64, "", 100u64),
+        (3u64, 2u64, "1.0", 101u64)
+    ] {
+        let encoded = raw_metadata(t, .Stable, schema, build, version, percent, false)
+        let signature = std.crypto.ed25519_sign_bytes(seed, encoded)
+        assert (try authenticate(t, .Stable, encoded, signature)) is .Err(.InvalidMetadata)
+    }
+    let old = raw_metadata(t, .Stable, 2, 2, "1.0", 100, false)
+    assert (std.crypto.ed25519_verify_bytes(t.public_key, old,
+        std.crypto.ed25519_sign_bytes(seed, old)) is .Valid)
+    let long = std.text.with_capacity(65)
+    for _ in 0..65 { long.push("a") }
+    let encoded = raw_metadata(t, .Stable, 3, 2, long, 100, false)
+    let signature = std.crypto.ed25519_sign_bytes(seed, encoded)
+    assert (try authenticate(t, .Stable, encoded, signature)) is .Err(.InvalidMetadata)
+}
+
+test "rollout threshold covers every bucket, percentage and required value" {
+    for b in 0..100u64 {
+        for p in 0..101u64 {
+            for required in [false, true] {
+                assert eligible(b, p, required) == (required || b < p)
+            }
+        }
+    }
+    for b in 0..100u64 {
+        assert !eligible(b, 0, false) && eligible(b, 100, false) && eligible(b, 0, true)
+    }
+    // Uniform rejection sampling: each bucket has exactly two representatives.
+    for bucket in 0..100u64 {
+        assert pick_bucket([bucket.to_u8()]) == .Some(bucket)
+        assert pick_bucket([(bucket + 100).to_u8()]) == .Some(bucket)
+    }
+    for b in 200..256u64 {
+        let rejected: [u8] = [b.to_u8()]
+        assert pick_bucket(rejected) is .None
+    }
+    let bytes = [250u8; 32]
+    assert pick_bucket(bytes) is .None
+    let late: [u8] = [250, 250, 199, 0]
+    assert pick_bucket(late) == .Some(99)
+}
+
+test "same offer compares pinned key, signature and exact policy bytes" {
+    let (t, raw, sig) = fixture("/state", false)?
+    let seed = [1u8; 32]
+    let u = authenticate(t, .Stable, raw, sig)?
+    let p10 = signed_offer(t, .Stable, 2, "1.0", 10, false, seed)?
+    let p50 = signed_offer(t, .Stable, 2, "1.0", 50, false, seed)?
+    let p0 = signed_offer(t, .Stable, 2, "1.0", 0, false, seed)?
+    let req = signed_offer(t, .Stable, 2, "1.0", 0, true, seed)?
+    let p10req = signed_offer(t, .Stable, 2, "1.0", 10, true, seed)?
+    let again = signed_offer(t, .Stable, 2, "1.0", 10, false, seed)?
+    let higher = signed_offer(t, .Stable, 3, "1.0", 10, false, seed)?
+    let newer = signed_offer(t, .Stable, 2, "1.0.1", 10, false, seed)?
+    assert p10.same_offer(again) && again.same_offer(p10)
+    assert p10.sha256() == p50.sha256() && p10.size() == p50.size()
+    for other in [p50.clone(), p0.clone(), req.clone(), p10req.clone(), higher.clone(), newer.clone(), u.clone()] {
+        assert !p10.same_offer(other) && !other.same_offer(p10)
+    }
+    assert !p0.same_offer(req) && !p0.same_offer(p10req) && !req.same_offer(p10req)
+    let (beta, beta_raw, beta_sig) = fixture("/state", true)?
+    let dev = authenticate(beta, .Dev, beta_raw, beta_sig)?
+    let stable = signed_offer(beta, .Stable, 2, "1.0", 100, false, [2u8; 32])?
+    assert !dev.same_offer(stable) && !stable.same_offer(dev)
+    assert !dev.same_offer(p10) && !p10.same_offer(dev)
+    let foreign_key = Trust { public_key: std.crypto.ed25519_public([3u8; 32]), ..t.clone() }
+    let other_key = signed_offer(foreign_key, .Stable, 2, "1.0", 10, false, [3u8; 32])?
+    assert !other_key.same_offer(p10) && !p10.same_offer(other_key)
+    let hash = std.crypto.Sha256.new()
+    hash.update(t.public_key)
+    hash.update(sig)
+    hash.update(raw)
+    assert u.fingerprint == hash.finish()
+    assert p10.fingerprint != p50.fingerprint
+}
+
+test "policy honors skip, defer, channel and required without granting consent" {
+    provide { Mac, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloods-policy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
+        let (t, _, _) = fixture(base, false)?
+        let seed = [1u8; 32]
+        let _ = configure(t, .Launch, 100)?
+        write_private(store(t), "bucket", "${t.app_id}:50")?
+        let root = store(t)
+        let p10 = signed_offer(t, .Stable, 2, "1.0", 10, false, seed)?
+        let p50 = signed_offer(t, .Stable, 2, "1.0", 50, false, seed)?
+        let p0 = signed_offer(t, .Stable, 2, "1.0", 0, false, seed)?
+        let req = signed_offer(t, .Stable, 2, "1.0", 0, true, seed)?
+        let p100 = signed_offer(t, .Stable, 2, "1.0", 100, false, seed)?
+        assert policy(root, p10, 100)? == .Some(.Rollout)
+        assert policy(root, p50, 100)? == .Some(.Rollout)
+        let p51 = signed_offer(t, .Stable, 2, "1.0", 51, false, seed)?
+        assert policy(root, p51, 100)? is .None
+        assert policy(root, p0, 100)? == .Some(.Rollout)
+        assert policy(root, req, 100)? is .None
+        assert policy(root, p100, 100)? is .None
+        let skipped = configure(t, .SkipBuild(req.clone()), 200)?
+        assert skipped.skipped is .Some(_)
+        assert policy(root, req, 200)? == .Some(.Skipped)
+        assert policy(root, p10, 200)? == .Some(.Skipped)
+        let next = signed_offer(t, .Stable, 3, "1.0", 0, true, seed)?
+        assert policy(root, next, 200)? is .None
+        let later = configure(t, .Later(req.clone(), 60), 1000)?
+        assert later.skipped is .None
+        assert policy(root, req, 1059)? == .Some(.Deferred)
+        assert policy(root, req, 1060)? is .None
+        let fresh = signed_offer(t, .Stable, 3, "1.0", 100, false, seed)?
+        assert policy(root, fresh, 1000)? is .None
+        assert policy(root, p10, 1000)? == .Some(.Deferred)
+        // Corrupt or unreadable private state fails closed even for required.
+        std.sys.Fs.write(std.path.join(root, "bucket"), b"bad")?
+        let invalid: Option<Option<Withheld>> = try policy(root, req, 1000)
+        assert invalid is .None
+    }
+}
+
+test "bucket is sticky across restart, preferences, channels, errors and locks" {
+    provide { Mac, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloods-bucket")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
+        let (t, _, _) = fixture(base, true)?
+        let root = store(t)
+        let _ = configure(t, .Launch, 100)?
+        assign_bucket(root, t.app_id)?
+        let first = read_bucket(root, t.app_id)? ?? 999
+        assert first < 100
+        let bucket_path = std.path.join(root, "bucket")
+        assert (std.sys.Fs.stat(bucket_path)?.mode & 511) == 384
+        let original = std.sys.Fs.read_text(bucket_path)?
+        assert original == "${t.app_id}:$first"
+        for i in 0..24u64 {
+            let now = 100 + i
+            let _ = configure(t, .Launch, now)?
+            let _ = configure(t, .Automatic(i % 2 == 0), now)?
+            if i % 3 == 0 { let _ = configure(t, .ChannelChoice(.Dev, true), now)? }
+            if i % 3 == 1 { let _ = configure(t, .ChannelChoice(.Stable, true), now)? }
+            assign_bucket(root, t.app_id)?
+            assert read_bucket(root, t.app_id)? == .Some(first)
+            assert std.sys.Fs.read_text(bucket_path)? == original
+        }
+        // Another app and another root have independent state.
+        let td2 = std.r#test.TempDir.with_prefix("bloods-bucket-other")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let path2 = std.r#test.TempDir.path(td2)
+        let base2 = if path2.starts_with("/var/") { "/private$path2" } else { path2.clone() }
+        let (other, _, _) = fixture(base2, false)?
+        let _ = configure(other, .Launch, 100)?
+        assign_bucket(store(other), other.app_id)?
+        assert read_bucket(store(other), other.app_id)? is .Some(_)
+        // Existing lock excludes preference and bucket mutation.
+        let fd = acquire(t)?
+        let held: Option<Settings> = try configure(t, .Automatic(false), 5000)
+        assert held is .None
+        let held_app = App { trust: t.clone(), bundle: "/unavailable/App.app", team: "ABCDEFGHIJ", installed: 1 }
+        let polled: Option<Status> = try poll(held_app, .Manual, .Check, 5000, 1000)
+        assert polled is .None
+        Native.close(fd)
+        assert read_bucket(root, t.app_id)? == .Some(first)
+        // A bucket must remain 0600 and belong to this app.
+        sched_write_bucket(t, original, 256u32)?
+        let readonly: Option<Option<u64>> = try read_bucket(root, t.app_id)
+        assert readonly is .None
+        write_private(root, "bucket", "${other.app_id}:5")?
+        let wrong: Option<Option<u64>> = try read_bucket(root, t.app_id)
+        assert wrong is .None
+    }
+}
+
+test "acting store rejects ineligible or missing policy before network or staging" {
+    provide { Mac, std.sys.Host } {
+        let tda = std.r#test.TempDir.with_prefix("bloods-store-a")?
+        defer std.r#test.TempDir.close_quiet(move tda)
+        let tdb = std.r#test.TempDir.with_prefix("bloods-store-b")?
+        defer std.r#test.TempDir.close_quiet(move tdb)
+        let pa = std.r#test.TempDir.path(tda)
+        let pb = std.r#test.TempDir.path(tdb)
+        let ba = if pa.starts_with("/var/") { "/private$pa" } else { pa.clone() }
+        let bb = if pb.starts_with("/var/") { "/private$pb" } else { pb.clone() }
+        let (a, _, _) = fixture(ba, false)?
+        let (b, _, _) = fixture(bb, false)?
+        let _ = configure(a, .Launch, 100)?
+        let _ = configure(b, .Launch, 100)?
+        write_private(store(a), "bucket", "${a.app_id}:0")?
+        write_private(store(b), "bucket", "${a.app_id}:50")?
+        let offer = signed_offer(a, .Stable, 2, "1.0", 10, false, [1u8; 32])?
+        let required = signed_offer(a, .Stable, 2, "1.0", 0, true, [1u8; 32])?
+        assert policy(store(a), offer, 200)? is .None
+        assert policy(store(b), offer, 200)? == .Some(.Rollout)
+        let app_a = App { trust: a.clone(), bundle: "/unavailable/App.app", team: "ABCDEFGHIJ", installed: 1 }
+        let app_b = App { trust: b.clone(), bundle: "/unavailable/App.app", team: "ABCDEFGHIJ", installed: 1 }
+        let refused: Option<()> = try fetch(app_b, offer.clone(), .Download, 200, 1000, |_, _| { assert false; true })
+        assert refused is .None
+        let installed = try {
+            let _ = install(app_b, offer.clone(), .InstallAndRestart, 200, 1000,
+                |_| { assert false; .Busy })?
+            false
+        } catch { Error.Changed => true, error => fail error }
+        assert installed
+        assert !std.sys.Fs.exists(directory(b, offer)?)?
+        // Required bypasses only rollout, never signed app identity before network.
+        let identity = try {
+            let _ = fetch(app_b, required.clone(), .Download, 200, 1000, |_, _| { assert false; true })?
+            false
+        } catch { Error.InvalidIdentity => true, error => fail error }
+        assert identity
+        assert !std.sys.Fs.exists(directory(b, required)?)?
+        // Missing or unreadable bucket cannot be bypassed by an old eligible offer.
+        std.sys.Fs.remove(std.path.join(store(b), "bucket"))?
+        let missing_fetch = try {
+            let _ = fetch(app_b, offer.clone(), .Download, 200, 1000, |_, _| true)?
+            false
+        } catch { Error.Changed => true, error => fail error }
+        let missing_install = try {
+            let _ = install(app_b, offer.clone(), .InstallAndRestart, 200, 1000, |_| .Busy)?
+            false
+        } catch { Error.Changed => true, error => fail error }
+        assert missing_fetch && missing_install
+        sched_write_bucket(b, "bad", 384u32)?
+        let corrupt = try {
+            let _ = fetch(app_b, offer.clone(), .Download, 200, 1000, |_, _| true)?
+            false
+        } catch { Error.InvalidJournal => true, error => fail error }
+        assert corrupt
+        sched_write_bucket(b, "${b.app_id}:0", 384u32)?
+        let _ = configure(b, .SkipBuild(required.clone()), 200)?
+        let skipped = try {
+            let _ = fetch(app_b, required.clone(), .Download, 200, 1000, |_, _| { assert false; true })?
+            false
+        } catch { Error.Changed => true, error => fail error }
+        assert skipped
+        let lock = acquire(a)?
+        let held_fetch = try {
+            let _ = fetch(app_a, offer.clone(), .Download, 200, 1000, |_, _| { assert false; true })?
+            false
+        } catch { Error.UnsafeStorage => true, error => fail error }
+        let held_install = try {
+            let _ = install(app_a, offer, .InstallAndRestart, 200, 1000, |_| { assert false; .Busy })?
+            false
+        } catch { Error.UnsafeStorage => true, error => fail error }
+        assert held_fetch && held_install
+        Native.close(lock)
+    }
+}
+
+test "policy-only revision after abort or rollback needs a higher build" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("bloods-revision")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "state")?
+        let (t, _, _) = fixture(root, false)?
+        let seed = [1u8; 32]
+        let a = App { trust: t, bundle: "/Example.app", team: "ABCDEFGHIJ", installed: 1 }
+        let p10 = signed_offer(a.trust, .Stable, 2, "1.0", 10, false, seed)?
+        let p50 = signed_offer(a.trust, .Stable, 2, "1.0", 50, false, seed)?
+        let required = signed_offer(a.trust, .Stable, 2, "1.0", 0, true, seed)?
+        let higher = signed_offer(a.trust, .Stable, 3, "1.0", 50, false, seed)?
+        assert p10.sha256() == p50.sha256() && p10.sha256() == required.sha256()
+        let tx = transaction(a, p10)?
+        std.sys.Fs.make_dir_all(store(a.trust))?
+        let journal = std.path.join(store(a.trust), "transaction")
+        for phase in [Phase.Aborted, Phase.RolledBack] {
+            std.sys.Fs.remove(journal) ?? ()
+            save(store(a.trust), tx)?
+            save(store(a.trust), Record { phase, ..tx })?
+            for changed in [p50.clone(), required.clone()] {
+                let stale = try {
+                    let _ = transaction(a, changed)?
+                    false
+                } catch { Error.StaleBuild => true, error => fail error }
+                assert stale
+            }
+            // Identical original policy remains allowed only for a never-exchanged abort.
+            if phase == Phase.Aborted {
+                assert transaction(a, p10)?.candidate == 2
+            }
+            let next = transaction(a, higher)?
+            assert next.candidate == 3 && next.offer == higher.fingerprint
+            save(store(a.trust), Record { phase: .Prepared, ..next })?
+            save(store(a.trust), Record { phase: .Replaced, ..next })?
+            save(store(a.trust), Record { phase: .Healthy, ..next })?
+        }
+        // Any pending phase rejects a policy revision, even at a higher build.
+        std.sys.Fs.remove(journal) ?? ()
+        let pending = Record { previous: 3, candidate: 4, phase: .Prepared, offer: higher.fingerprint,
+            site: std.crypto.sha256("site"), before: [0u8; 32], after: [0u8; 32] }
+        save(store(a.trust), pending)?
+        save(store(a.trust), Record { phase: .Replaced, ..pending })?
+        let blocked: Option<Record> = try transaction(a, signed_offer(a.trust, .Stable, 5, "1.0", 100, false, seed)?)
+        assert blocked is .None
+    }
 }
 
 test "two app keys, channels and transactions stay separate even under one root" {
@@ -197,22 +663,22 @@ test "two app keys, channels and transactions stay separate even under one root"
         let root = std.r#test.TempDir.join(td, "state")?
         let (a, raw, sig) = fixture(root, false)?
         let (b, other, signature) = fixture(root, true)?
-        let first = check(a, .Stable, .Check, a.app_id, 1, 0, raw, sig)?
-        let second = check(b, .Dev, .Check, b.app_id, 1, 0, other, signature)?
+        let first = authenticate(a, .Stable, raw, sig)?
+        let second = authenticate(b, .Dev, other, signature)?
         assert first.version() == "1.0" && first.artifact() == "/updates/stable/app.zip"
         assert second.channel() == .Dev && second.origin() == "https://beta.example"
         assert first.app_id() != second.app_id() && first.sha256() != second.sha256()
         assert (try authenticate(b, .Dev, raw, sig)) is .Err(.InvalidSignature)
         assert (try authenticate(a, .Stable, other, signature)) is .Err(.InvalidSignature)
         let misconfigured = Trust { app_id: b.app_id.clone(), public_key: a.public_key, root: root.clone(),
-            stable_origin: a.stable_origin.clone(), maximum: 3 }
+            stable_origin: a.stable_origin.clone(), stable_feed_url: a.stable_feed_url.clone(), maximum: 3 }
         assert (try authenticate(misconfigured, .Stable, raw, sig)) is .Err(.WrongApp)
         assert (try authenticate(a, .Dev, raw, sig)) is .Err(.DevNotEnabled)
         assert (try authenticate(b, .Stable, other, signature)) is .Err(.WrongChannel)
         assert (try directory(b, first)) is .Err(.WrongApp)
         assert (try feed_origin(a, .Stable, .Decline)) is .Err(.NoConsent)
-        download(a, first, .Download, abc)?
-        download(b, second, .Download, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })?
+        fixture_stage(a, first, abc)?
+        fixture_stage(b, second, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })?
         assert directory(a, first)? != directory(b, second)?
         let tx = Record { previous: 1, candidate: 2, phase: .Prepared, offer: first.fingerprint,
             site: std.crypto.sha256("A"), before: std.crypto.sha256("old"), after: std.crypto.sha256("new") }
@@ -230,7 +696,7 @@ test "two app keys, channels and transactions stay separate even under one root"
         save(store(a), Record { phase: .RolledBack, ..tx })?
         assert load(store(b))?.get()?.phase == .Healthy
         let replay = try {
-            let _ = check(a, .Stable, .Check, a.app_id, 1, 0, raw, sig)?
+            let _ = transaction(App { trust: a, installed: 1, team: "ABCDEFGHIJ", bundle: "/Example.app" }, first)?
             false
         } catch { Error.StaleBuild => true, error => fail error }
         assert replay
@@ -250,23 +716,20 @@ test "consent, build order, on-disk bytes and host identity must all pass" {
         let td = std.r#test.TempDir.with_prefix("bloods-identity")?
         defer std.r#test.TempDir.close_quiet(move td)
         let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
-        let u = check(t, .Stable, .Check, t.app_id, 1, 1, raw, sig)?
-        let denied: Option<Update> = try check(t, .Stable, .Decline, t.app_id, 1, 0, raw, sig)
-        assert denied is .None
-        let changed: Option<Update> = try check(t, .Stable, .Check, t.app_id, 1, 0, "$raw ", sig)
-        assert changed is .None
-        let refused: Option<()> = try download(t, u, .Check, |_, _| { assert false; .None })
-        assert refused is .None
-        let cancelled: Option<()> = try download(t, u, .Download, |_, _| .None)
+        let u = authenticate(t, .Stable, raw, sig)?
+        assert (try authenticate(t, .Stable, "$raw ", sig)) is .Err(.InvalidSignature)
+        let cancelled: Option<()> = try fixture_stage(t, u, |_, _| .None)
         assert cancelled is .None
-        let oversized: Option<()> = try download(t, u, .Download, |_, _| .Some(b"abcd"))
+        let oversized: Option<()> = try fixture_stage(t, u, |_, _| .Some(b"abcd"))
         assert oversized is .None
-        let mismatch: Option<()> = try download(t, u, .Download, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })
+        let mismatch: Option<()> = try fixture_stage(t, u, |offset, _| if offset == 0 { .Some(b"xyz") } else { .Some([]) })
         assert mismatch is .None
-        download(t, u, .Download, abc)?
-        let stale: Option<Update> = try check(t, .Stable, .Check, t.app_id, 2, 1, raw, sig)
-        let quarantined: Option<Update> = try check(t, .Stable, .Check, t.app_id, 1, 2, raw, sig)
-        assert stale is .None && quarantined is .None
+        fixture_stage(t, u, abc)?
+        for installed in [2u64, 3u64] {
+            let old = App { trust: t.clone(), installed, team: "ABCDEFGHIJ", bundle: "/Example.app" }
+            let stale: Option<Record> = try transaction(old, u)
+            assert stale is .None
+        }
         assert load(store(t))? is .None
         std.sys.Fs.write(std.path.join(directory(t, u)?, "payload.part"), b"bad")?
         let tampered = try {
@@ -283,9 +746,9 @@ test "unsigned application cannot hand off, stale or corrupt journals fail close
         defer std.r#test.TempDir.close_quiet(move td)
         let (t, raw, sig) = fixture(std.r#test.TempDir.join(td, "state")?, false)?
         let a = App { trust: t, bundle: std.r#test.TempDir.join(td, "Synthetic.app")?, team: "ABCDEFGHIJ", installed: 1 }
-        let u = check(a.trust, .Stable, .Check, a.trust.app_id, 1, 0, raw, sig)?
-        download(a.trust, u, .Download, abc)?
-        let refused: Option<Outcome> = try handoff(a, u, -1, |_| { assert false; .Busy })
+        let u = authenticate(a.trust, .Stable, raw, sig)?
+        fixture_stage(a.trust, u, abc)?
+        let refused: Option<Outcome> = try handoff(a, u, -1, 100, |_| { assert false; .Busy })
         assert refused is .None
         let root = store(a.trust)
         let tx = transaction(a, u)?
@@ -297,5 +760,38 @@ test "unsigned application cannot hand off, stale or corrupt journals fail close
         std.sys.Fs.write(std.path.join(root, "transaction"), b"broken")?
         let broken: Option<Option<Record>> = try load(root)
         assert broken is .None
+    }
+}
+
+test "extensionless feed URLs stay bound to the same host across rollout preferences" {
+    provide { Mac, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloods-feed-urls")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let base = if path.starts_with("/var/") { "/private$path" } else { path.clone() }
+        for host in ["alpha.example.test", "beta.example.test"] {
+            let app = Trust {
+                app_id: "org.example.alpha", public_key: std.crypto.ed25519_public([1u8; 32]),
+                root: base.clone(), maximum: 3, stable_origin: "https://$host",
+                stable_feed_url: "https://$host/updates/stable/latest"
+            }
+            assert metadata_request(app, .Stable)?.starts_with("GET /updates/stable/latest HTTP/1.1\r\nHost: $host\r\n")
+            let old_raw = raw_metadata(app.clone(), .Stable, 3, 2, "1.0", 10, false)
+            let old_sig = std.crypto.ed25519_sign_bytes([1u8; 32], old_raw)
+            let offer = signed_offer(app.clone(), .Stable, 2, "1.0", 10, false, [1u8; 32])?
+            assert offer.origin() == "https://$host"
+            let _ = configure(app.clone(), .Launch, 100)?
+            assign_bucket(store(app), app.app_id)?
+            let _ = configure(app.clone(), .SkipBuild(offer.clone()), 200)?
+            let _ = configure(app.clone(), .Later(offer, 60), 300)?
+            assert metadata_request(app, .Stable)?.starts_with("GET /updates/stable/latest HTTP/1.1\r\nHost: $host\r\n")
+            let other = if host == "alpha.example.test" { "beta.example.test" } else { "alpha.example.test" }
+            let mismatch = Trust { stable_feed_url: "https://$other/updates/stable/latest", ..app.clone() }
+            assert (try feed_target(mismatch, .Stable, .Check)) is .Err(.WrongOrigin)
+            let conflict = Trust { stable_origin: "https://$other",
+                stable_feed_url: "https://$other/updates/stable/latest", ..app }
+            assert metadata_request(conflict, .Stable)?.starts_with("GET /updates/stable/latest HTTP/1.1\r\nHost: $other\r\n")
+            assert (try authenticate(conflict, .Stable, old_raw, old_sig)) is .Err(.WrongOrigin)
+        }
     }
 }

@@ -48,7 +48,7 @@ priv const K_SEC_CS_STATIC_FLAGS: u32 = 25u32
 priv const K_SEC_CODE_SIGNATURE_RUNTIME: u64 = 0x00010000u64
 priv const K_SEC_CODE_SIGNATURE_ADHOC: u64 = 0x00000002u64
 
-priv const HELPER_IDENTIFIER: str = "dev.blood-kit.updater"
+priv const HELPER_IDENTIFIER: str = "dev.bloods.updater"
 priv const MINIMUM_OS_VERSION: str = "15.0"
 
 @derive(Copy)
