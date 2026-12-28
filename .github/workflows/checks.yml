@@ -4,6 +4,17 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "23 3 * * *"
+
+# A rerun of an old PR must not displace a newer check. A unique group
+# also keeps pending main and nightly runs from replacing one another.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number > 0 && github.run_attempt == '1' &&
+    format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.pull_request.number > 0 && github.run_attempt == '1' }}
+
 permissions:
   contents: read
 jobs:
@@ -12,17 +23,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify release ownership and single-component proposals
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          python3 -B releases/test_bloods.py
-          python3 -B releases/bloods.py check "$BASE"
-          python3 -B releases/bloods.py preview
       - name: Unpack verified Blood for macOS arm64
+        id: toolchain
         env:
           SHA256: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
         run: |
@@ -37,25 +44,12 @@ jobs:
           binary="$(find "$RUNNER_TEMP/blood" -type f -name blood -print -quit)"
           test -x "$binary"
           dirname "$binary" >> "$GITHUB_PATH"
-          echo 'BLOOD_TOOLCHAIN_AUTO=0' >> "$GITHUB_ENV"
-      - name: Check the active Blood version from the root and each member
+      - name: Run sequential Bloods checks
+        id: verify
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 -B ci/checks.py ci
+      - name: Identify failed step
+        if: failure()
         run: |
-          for dir in . pkg/* apps/* tests/*/; do
-            (cd "$dir" && blood --version | grep -F 'blood 0.0.24 ')
-          done
-      - run: blood pkg fetch
-      - run: blood check
-      - run: blood lint
-      - run: blood test
-      - run: blood test pkg/ --engine native --release
-      - run: blood test apps/ tests/ --engine native --release
-      - run: blood build update_helper.main -o "$RUNNER_TEMP/BloodUpdater"
-      - run: blood build settings_mock.main -o "$RUNNER_TEMP/SettingsMock"
-      - run: blood run glass_starter.main -- --smoke
-      - run: blood run glass_showcase.main -- --smoke
-      - run: |
-          state="$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
-          blood run consumer.main -- "$(cd "$state" && pwd -P)"
-      - name: Verify independent Git imports and helper isolation
-        run: sh tests/git-consumers.sh
-      - run: git diff --exit-code -- package.lock
+          echo 'Checkout: ${{ steps.checkout.outcome }}. Toolchain: ${{ steps.toolchain.outcome }}. Verification: ${{ steps.verify.outcome }}. See the failed step log.' >> "$GITHUB_STEP_SUMMARY"

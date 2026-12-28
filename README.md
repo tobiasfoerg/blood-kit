@@ -53,10 +53,12 @@ Use macOS 15+ with Xcode Command Line Tools. The workspace pins Blood
 0.0.24. Run these checks sequentially from the repository root:
 
 ```sh
+python3 -B ci/test_checks.py
 python3 -B releases/test_bloods.py
 python3 -B releases/bloods.py preview
 blood --version
 blood pkg fetch
+blood --frozen pkg lock
 blood check
 blood lint
 blood test
@@ -80,6 +82,41 @@ Glass smoke and offline client, builds the helper without launching it and
 checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
 the same commit from GitHub after publication.
 
+### What CI runs
+
+The required [Bloods checks / bloods](.github/workflows/checks.yml) job
+checks the exact event SHA. Only new PR events for the same workflow and PR
+share a cancellation group. Reruns, pushes to main and nightly checks each
+have a separate group, including while pending. The job has read access
+only. Keep signing keys, service credentials and publication out of it.
+
+- **Every PR** runs the planner and proposal checks, verifies Blood in the
+  root and every member, fetches locked packages and runs frozen workspace
+  checks, including all tests, native release packages, AppKit fixtures,
+  builds, smokes and the three independent Git consumers.
+- **Glass examples and guide:** Settings Mock depends directly on Glass
+  and UI. When a PR only modifies starter or showcase sources or the Glass
+  guide on the [allowlist](ci/checks.py), CI skips the second, optimized
+  run of the Settings Mock tests. They still run in the workspace, and
+  the mock still builds. In a local Blood 0.0.24
+  comparison, the optimized apps and fixtures pass took 18.45 s for all 36
+  tests and 7.40 s for the 19 remaining tests. All 17 differences were
+  `settings_mock` cases. Additions, deletions, renames, mixed changes, other
+  paths or uncertain selection get the full app pass. Missing required
+  history fails verification.
+- **Main, nightly (03:23 UTC) and release candidates** run both complete
+  native suites and an extra `blood --frozen test pkg/glass/ --seeds 0:100
+  --engine native --release` pass. Nightly runs the planner preview and
+  history checks; there is no push or PR diff to validate.
+
+Use the job summary for the SHA, test selection, elapsed seconds and first
+failed suite. Open its log group for diagnostics and slow tests. Check
+workflow edits locally with `actionlint .github/workflows/*.yml`. Compare
+test inventories, timings and failures on the same revision before narrowing
+coverage. Keep failures blocking. Any future quarantine needs a reproducer,
+owner, expiry and recurring report. Never quarantine grants, update safety,
+integrity or release failures. There are no current quarantines.
+
 ## Release Bloods
 
 [Glass UI](releases/glass/CHANGELOG.md) and [Updater](releases/updater/CHANGELOG.md)
@@ -87,5 +124,6 @@ inherit [v0.1.0](CHANGELOG.md) and now advance independently. Follow the
 [component handoff](releases/README.md) for the registry, offline preview,
 opt-in PR automation and checks. Use Conventional Commits and review the
 final squash message. Each proposal changes one component. Require review
-and green `bloods` checks on the latest PR and merged commit. A merge records
-the version only. Every source-only tag and release needs separate approval.
+and green `bloods` checks on the latest PR and merged commit. Run the
+[frozen candidate checks](releases/README.md#verify-the-merged-candidate)
+before requesting separate approval for a source-only tag and release.
