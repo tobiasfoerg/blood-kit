@@ -15,6 +15,13 @@ Keep the breaking helper identity, schema 3 and feed URL changes in an
 Updater-only `feat(updater)!:` change. A breaking squash that also touches
 Glass would request both releases.
 
+Land the CI change separately after these three main updates. Keep
+`BLOOD_KIT_RELEASE_PRS`, `BLOODS_RELEASE_PRS` and `BLOODS_COMPONENT_RELEASE_PRS`
+disabled throughout. Reserve one writer for each proposal. Only the planner
+generates the component version, notes and member version fields. The
+dependency change owner regenerates the root lock and reviews hashes and
+grants. Leave the historical root records frozen.
+
 ## What to pin
 
 Resolve the approved tag to its full commit and pin that SHA for every
@@ -51,9 +58,10 @@ and review. A component change also requests review by its transitive
 dependents. Neither case automatically increments an unaffected version.
 If a shared change needs shipping in a component, include a qualifying change
 to that member. Review the shared changes reported by the planner. The
-macOS `bloods` job always runs the entire sequence. Its Git consumer step
-tests committed `HEAD` only. Test unpublished inputs separately in private
-copies and verify the actual pinned revisions again after publication.
+macOS `bloods` job runs the [full app pass](../README.md#what-ci-runs) for
+shared inputs and proposals. Its Git consumer step tests committed `HEAD`
+only. Test unpublished inputs separately in private copies and verify the
+actual pinned revisions again after publication.
 
 ## Approval gates
 
@@ -72,13 +80,37 @@ copies and verify the actual pinned revisions again after publication.
    for the squash. If checks are missing, stop; a writer may have to approve
    workflow runs. The bot leaves an open review alone. Close a stale PR and
    dispatch again on main to regenerate it. Merging records the version.
-3. Before publication, verify green `bloods` on the exact merged SHA, matching
-   versions and the approved changelog section. Obtain **separate explicit
-   approval** for that component, version and SHA. Tag that commit
+3. Before publication, require green `bloods` and the
+   [full frozen run](#verify-the-merged-candidate) on the exact merged SHA,
+   matching versions and the approved changelog section. Obtain **separate
+   explicit approval** for that component, version and SHA. Tag that commit
    `<id>-vX.Y.Z` and publish its reviewed notes manually, source only.
    No binaries, signatures or automatic installation. Verify the tag target,
    release and fresh public consumer pins. A missing component tag holds
    further proposals for that component. A mismatched tag stops planning.
+
+## Verify the merged candidate
+
+Use a fresh, unprivileged full clone of `https://github.com/tobiasfoerg/bloods.git`
+with current `origin/main` and all tags. Use an arm64 Mac and the same Blood
+0.0.24 archive and SHA-256 as [CI](../.github/workflows/checks.yml). Keep
+the temp directory and any logs outside the clone. Obtain `sha` from the
+reviewed, merged version change and confirm it against the green main run.
+Set `component` to the approved component ID and `version` to `X.Y.Z`.
+
+```sh
+git switch --detach "$sha"
+python3 -B ci/checks.py release "$component" "$version" "$sha"
+```
+
+The verifier requires a full 40-character SHA on the first-parent history of
+`origin/main` and an exact proposal against its first parent. It checks for
+source drift before and after the dependency fetch and at completion. It
+uses a fresh Blood cache, freezes the root lock and runs the complete main
+suite, including the additional seeds. Only the disposable Git consumers
+generate new locks for their imports of the candidate. Keep the successful
+log with the component, version and SHA. Stop on any failure, missing check
+or revision change. This command has no tag or publication step.
 
 ## Add a component
 
