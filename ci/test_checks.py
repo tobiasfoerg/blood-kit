@@ -170,7 +170,7 @@ class Verification(unittest.TestCase):
             patch.object(checks, "git", return_value=GUIDE),
             patch.object(checks, "app_directories", return_value=APPS),
             patch.object(
-                subprocess, "check_output", return_value=b"blood 0.0.24 (test)"
+                subprocess, "check_output", return_value=b"blood 0.0.25 (test)"
             ),
             patch.object(subprocess, "run", command),
         ):

@@ -166,7 +166,7 @@ def verify(event, sha, base, out, candidate=None):
     coverage = "examples" if targets == EXAMPLES else "all apps"
     report(f"| {revision} · {coverage} | — | `{sha}` |")
 
-    with suite("Blood 0.0.24 in root and members"):
+    with suite("Blood 0.0.25 in root and members"):
         members = [
             p
             for root in ("pkg", "apps", "tests")
@@ -176,7 +176,7 @@ def verify(event, sha, base, out, candidate=None):
         for directory in [Path("."), *sorted(members)]:
             active = subprocess.check_output(["blood", "--version"], cwd=directory)
             require(
-                active.startswith(b"blood 0.0.24 "),
+                active.startswith(b"blood 0.0.25 "),
                 f"wrong Blood version in {directory}",
             )
     run("Dependencies", "blood", "pkg", "fetch")

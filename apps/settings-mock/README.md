@@ -1,6 +1,6 @@
 # System Settings mock
 
-From the repository root on Apple silicon with Blood 0.0.24:
+From the repository root on Apple silicon with Blood 0.0.25:
 
 ```sh
 blood pkg fetch
