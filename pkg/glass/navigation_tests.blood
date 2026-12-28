@@ -207,18 +207,17 @@ test "navigation skips disabled rows and never wraps" (seed: u64) {
     assert previous(items, "", base) == .None
 }
 
-test "filtering chooses first enabled match but preserves selected identity" {
+test "filtering returns source indices and skips disabled matches" {
     let items = [
         Item { index: 4, label: "General", enabled: false },
         Item { index: 9, label: "Email", enabled: true },
     ]
+    assert first_enabled(items, "") == .Some(9)
     assert first_enabled(items, "ema") == .Some(9)
     assert first_enabled(items, "missing") == .None
-    let selected: u64 = 4
     let filtered = search(items, "ema")
     assert filtered.len() == 1
     assert filtered[0] == 9
-    assert selected == 4
 }
 
 test "history back forward and branch truncation" (seed: u64) {

@@ -22,51 +22,51 @@
 
 // The SDK currently exposes the system library and .tbd but no archive.h.
 // These are the stable public libarchive C declarations used by this file.
-typedef struct archive kit_archive;
-typedef struct archive_entry kit_archive_entry;
-extern kit_archive *archive_read_new(void);
-extern int archive_read_support_format_zip(kit_archive *);
-extern int archive_read_set_options(kit_archive *, const char *);
-extern int archive_read_open_fd(kit_archive *, int, size_t);
-extern int archive_read_next_header(kit_archive *, kit_archive_entry **);
-extern ssize_t archive_read_data(kit_archive *, void *, size_t);
-extern int archive_read_data_skip(kit_archive *);
-extern int archive_read_close(kit_archive *);
-extern int archive_read_free(kit_archive *);
-extern const char *archive_entry_pathname(kit_archive_entry *);
-extern const char *archive_entry_symlink(kit_archive_entry *);
-extern const char *archive_entry_hardlink(kit_archive_entry *);
-extern mode_t archive_entry_filetype(kit_archive_entry *);
-extern mode_t archive_entry_perm(kit_archive_entry *);
-extern int64_t archive_entry_size(kit_archive_entry *);
-extern int archive_entry_is_encrypted(kit_archive_entry *);
+typedef struct archive bloods_archive;
+typedef struct archive_entry bloods_archive_entry;
+extern bloods_archive *archive_read_new(void);
+extern int archive_read_support_format_zip(bloods_archive *);
+extern int archive_read_set_options(bloods_archive *, const char *);
+extern int archive_read_open_fd(bloods_archive *, int, size_t);
+extern int archive_read_next_header(bloods_archive *, bloods_archive_entry **);
+extern ssize_t archive_read_data(bloods_archive *, void *, size_t);
+extern int archive_read_data_skip(bloods_archive *);
+extern int archive_read_close(bloods_archive *);
+extern int archive_read_free(bloods_archive *);
+extern const char *archive_entry_pathname(bloods_archive_entry *);
+extern const char *archive_entry_symlink(bloods_archive_entry *);
+extern const char *archive_entry_hardlink(bloods_archive_entry *);
+extern mode_t archive_entry_filetype(bloods_archive_entry *);
+extern mode_t archive_entry_perm(bloods_archive_entry *);
+extern int64_t archive_entry_size(bloods_archive_entry *);
+extern int archive_entry_is_encrypted(bloods_archive_entry *);
 
 enum {
-    KIT_ARCHIVE_OK = 0,
-    KIT_ARCHIVE_EOF = 1,
+    BLOODS_ARCHIVE_OK = 0,
+    BLOODS_ARCHIVE_EOF = 1,
 };
 
 enum {
-    KIT_MAX_ENTRIES = 16384u,
-    KIT_MAX_PATH_BYTES = 4096u,
-    KIT_MAX_NAME_BYTES = 255u,
-    KIT_MAX_COMPONENTS = 128u,
-    KIT_MAX_TRIE_NODES = 65536u,
-    KIT_IO_CHUNK = 65536u,
+    BLOODS_MAX_ENTRIES = 16384u,
+    BLOODS_MAX_PATH_BYTES = 4096u,
+    BLOODS_MAX_NAME_BYTES = 255u,
+    BLOODS_MAX_COMPONENTS = 128u,
+    BLOODS_MAX_TRIE_NODES = 65536u,
+    BLOODS_IO_CHUNK = 65536u,
 };
 
 typedef enum {
-    KIT_NODE_IMPLICIT = 0,
-    KIT_NODE_DIR = 1,
-    KIT_NODE_FILE = 2,
-    KIT_NODE_SYMLINK = 3,
-} kit_node_kind;
+    BLOODS_NODE_IMPLICIT = 0,
+    BLOODS_NODE_DIR = 1,
+    BLOODS_NODE_FILE = 2,
+    BLOODS_NODE_SYMLINK = 3,
+} bloods_node_kind;
 
 typedef enum {
-    KIT_TYPE_FILE = KIT_NODE_FILE,
-    KIT_TYPE_DIR = KIT_NODE_DIR,
-    KIT_TYPE_SYMLINK = KIT_NODE_SYMLINK,
-} kit_entry_type;
+    BLOODS_TYPE_FILE = BLOODS_NODE_FILE,
+    BLOODS_TYPE_DIR = BLOODS_NODE_DIR,
+    BLOODS_TYPE_SYMLINK = BLOODS_NODE_SYMLINK,
+} bloods_entry_type;
 
 typedef struct {
     char *key;
@@ -80,37 +80,37 @@ typedef struct {
     uint32_t *children;
     uint32_t child_count;
     uint32_t child_cap;
-} kit_node;
+} bloods_node;
 
 typedef struct {
-    kit_node *nodes;
+    bloods_node *nodes;
     uint32_t node_count;
     uint32_t node_cap;
     uint32_t *slots;
     uint32_t slot_cap;
-} kit_trie;
+} bloods_trie;
 
 typedef struct {
     char *buf;
-    char *comp[KIT_MAX_COMPONENTS + 1];
+    char *comp[BLOODS_MAX_COMPONENTS + 1];
     size_t count;
-} kit_split;
+} bloods_split;
 
 typedef struct {
-    kit_trie app_tree;
-    kit_trie meta_tree;
+    bloods_trie app_tree;
+    bloods_trie meta_tree;
     uint64_t expansion_limit;
     uint64_t entries;
     uint64_t declared_total;
     uint64_t actual_total;
     bool have_root;
-    char root_name[KIT_MAX_NAME_BYTES + 1];
+    char root_name[BLOODS_MAX_NAME_BYTES + 1];
     bool have_app_entry;
     bool app_root_explicit;
     bool meta_root_explicit;
-} kit_scan;
+} bloods_scan;
 
-static char *kit_dup_n(const char *src, size_t len) {
+static char *bloods_dup_n(const char *src, size_t len) {
     if (len == SIZE_MAX) return NULL;
     char *out = malloc(len + 1);
     if (out == NULL) return NULL;
@@ -119,7 +119,7 @@ static char *kit_dup_n(const char *src, size_t len) {
     return out;
 }
 
-static bool kit_valid_utf8(const uint8_t *bytes, size_t len) {
+static bool bloods_valid_utf8(const uint8_t *bytes, size_t len) {
     size_t i = 0;
     while (i < len) {
         uint8_t c = bytes[i++];
@@ -154,20 +154,20 @@ static bool kit_valid_utf8(const uint8_t *bytes, size_t len) {
     return true;
 }
 
-static bool kit_has_control(const uint8_t *bytes, size_t len) {
+static bool bloods_has_control(const uint8_t *bytes, size_t len) {
     for (size_t i = 0; i < len; i++) {
         if (bytes[i] < 0x20 || bytes[i] == 0x7F) return true;
     }
     return false;
 }
 
-static bool kit_prepare_host_path(const uint8_t *path, uint64_t len, char **out) {
-    if (path == NULL || out == NULL || len == 0 || len > KIT_MAX_PATH_BYTES) return false;
+static bool bloods_prepare_host_path(const uint8_t *path, uint64_t len, char **out) {
+    if (path == NULL || out == NULL || len == 0 || len > BLOODS_MAX_PATH_BYTES) return false;
     size_t n = (size_t)len;
     if (path[0] != '/' || n == 1 || path[n - 1] == '/') return false;
     if (memchr(path, 0, n) != NULL) return false;
-    if (kit_has_control(path, n)) return false;
-    if (!kit_valid_utf8(path, n)) return false;
+    if (bloods_has_control(path, n)) return false;
+    if (!bloods_valid_utf8(path, n)) return false;
     size_t slash = 0;
     for (size_t i = 0; i < n; i++) {
         if (path[i] == '/') slash = i;
@@ -178,21 +178,21 @@ static bool kit_prepare_host_path(const uint8_t *path, uint64_t len, char **out)
         (base_len == 2 && path[slash + 1] == '.' && path[slash + 2] == '.')) {
         return false;
     }
-    char *copy = kit_dup_n((const char *)path, n);
+    char *copy = bloods_dup_n((const char *)path, n);
     if (copy == NULL) return false;
     *out = copy;
     return true;
 }
 
-static bool kit_split_parent(const char *dest, char **parent_out, char **base_out) {
+static bool bloods_split_parent(const char *dest, char **parent_out, char **base_out) {
     size_t len = strlen(dest);
     size_t slash = 0;
     for (size_t i = 0; i < len; i++) {
         if (dest[i] == '/') slash = i;
     }
     size_t parent_len = (slash == 0) ? 1 : slash;
-    char *parent = kit_dup_n(dest, parent_len);
-    char *base = kit_dup_n(dest + slash + 1, len - slash - 1);
+    char *parent = bloods_dup_n(dest, parent_len);
+    char *base = bloods_dup_n(dest + slash + 1, len - slash - 1);
     if (parent == NULL || base == NULL) {
         free(parent);
         free(base);
@@ -203,14 +203,14 @@ static bool kit_split_parent(const char *dest, char **parent_out, char **base_ou
     return true;
 }
 
-static bool kit_split_archive(const char *path, bool is_dir, kit_split *out) {
+static bool bloods_split_archive(const char *path, bool is_dir, bloods_split *out) {
     memset(out, 0, sizeof(*out));
     if (path == NULL) return false;
     size_t len = strlen(path);
-    if (len == 0 || len > KIT_MAX_PATH_BYTES) return false;
+    if (len == 0 || len > BLOODS_MAX_PATH_BYTES) return false;
     if (path[0] == '/') return false;
-    if (kit_has_control((const uint8_t *)path, len)) return false;
-    if (!kit_valid_utf8((const uint8_t *)path, len)) return false;
+    if (bloods_has_control((const uint8_t *)path, len)) return false;
+    if (!bloods_valid_utf8((const uint8_t *)path, len)) return false;
     for (size_t i = 0; i < len; i++) {
         if (path[i] == '\\') return false;
     }
@@ -235,7 +235,7 @@ static bool kit_split_archive(const char *path, bool is_dir, kit_split *out) {
                 return false;
             }
             size_t clen = i - start;
-            if (clen > KIT_MAX_NAME_BYTES || count >= KIT_MAX_COMPONENTS) {
+            if (clen > BLOODS_MAX_NAME_BYTES || count >= BLOODS_MAX_COMPONENTS) {
                 free(buf);
                 return false;
             }
@@ -259,19 +259,19 @@ static bool kit_split_archive(const char *path, bool is_dir, kit_split *out) {
     return true;
 }
 
-static void kit_split_free(kit_split *split) {
+static void bloods_split_free(bloods_split *split) {
     free(split->buf);
     split->buf = NULL;
     split->count = 0;
 }
 
-static bool kit_validate_symlink_target(const char *target, size_t parent_depth) {
+static bool bloods_validate_symlink_target(const char *target, size_t parent_depth) {
     if (target == NULL) return false;
     size_t len = strlen(target);
-    if (len == 0 || len > KIT_MAX_PATH_BYTES) return false;
+    if (len == 0 || len > BLOODS_MAX_PATH_BYTES) return false;
     if (target[0] == '/' || target[len - 1] == '/') return false;
-    if (kit_has_control((const uint8_t *)target, len)) return false;
-    if (!kit_valid_utf8((const uint8_t *)target, len)) return false;
+    if (bloods_has_control((const uint8_t *)target, len)) return false;
+    if (!bloods_valid_utf8((const uint8_t *)target, len)) return false;
     for (size_t i = 0; i < len; i++) {
         if (target[i] == '\\') return false;
     }
@@ -281,13 +281,13 @@ static bool kit_validate_symlink_target(const char *target, size_t parent_depth)
     for (size_t i = 0; i <= len; i++) {
         if (i == len || target[i] == '/') {
             size_t clen = i - start;
-            if (clen == 0 || clen > KIT_MAX_NAME_BYTES) return false;
-            if (++comps > KIT_MAX_COMPONENTS) return false;
+            if (clen == 0 || clen > BLOODS_MAX_NAME_BYTES) return false;
+            if (++comps > BLOODS_MAX_COMPONENTS) return false;
             if (clen == 2 && target[start] == '.' && target[start + 1] == '.') {
                 if (depth == 0) return false;
                 depth--;
             } else if (!(clen == 1 && target[start] == '.')) {
-                if (depth >= KIT_MAX_PATH_BYTES) return false;
+                if (depth >= BLOODS_MAX_PATH_BYTES) return false;
                 depth++;
             }
             start = i + 1;
@@ -296,7 +296,7 @@ static bool kit_validate_symlink_target(const char *target, size_t parent_depth)
     return true;
 }
 
-static bool kit_normalize_key(const char *raw, size_t len, char **key_out, size_t *key_len_out) {
+static bool bloods_normalize_key(const char *raw, size_t len, char **key_out, size_t *key_len_out) {
     bool ok = false;
     char *result = NULL;
     size_t result_len = 0;
@@ -327,7 +327,7 @@ static bool kit_normalize_key(const char *raw, size_t len, char **key_out, size_
     return true;
 }
 
-static uint64_t kit_trie_hash(uint32_t parent, const char *key, size_t len) {
+static uint64_t bloods_trie_hash(uint32_t parent, const char *key, size_t len) {
     uint64_t h = 1469598103934665603ULL;
     uint64_t p = parent;
     for (int i = 0; i < 8; i++) {
@@ -342,14 +342,14 @@ static uint64_t kit_trie_hash(uint32_t parent, const char *key, size_t len) {
     return h;
 }
 
-static bool kit_trie_rehash(kit_trie *trie, uint32_t new_cap) {
+static bool bloods_trie_rehash(bloods_trie *trie, uint32_t new_cap) {
     uint32_t *slots = malloc((size_t)new_cap * sizeof(uint32_t));
     if (slots == NULL) return false;
     for (uint32_t i = 0; i < new_cap; i++) slots[i] = UINT32_MAX;
     uint32_t mask = new_cap - 1;
     for (uint32_t i = 1; i < trie->node_count; i++) {
-        const kit_node *node = &trie->nodes[i];
-        uint32_t pos = (uint32_t)(kit_trie_hash(node->parent, node->key, node->key_len) & mask);
+        const bloods_node *node = &trie->nodes[i];
+        uint32_t pos = (uint32_t)(bloods_trie_hash(node->parent, node->key, node->key_len) & mask);
         while (slots[pos] != UINT32_MAX) pos = (pos + 1) & mask;
         slots[pos] = i;
     }
@@ -359,24 +359,24 @@ static bool kit_trie_rehash(kit_trie *trie, uint32_t new_cap) {
     return true;
 }
 
-static bool kit_trie_init_node(kit_trie *trie, uint32_t parent, char **key, size_t key_len,
+static bool bloods_trie_init_node(bloods_trie *trie, uint32_t parent, char **key, size_t key_len,
                                char **raw, size_t raw_len, uint8_t kind, mode_t perm,
                                uint32_t *idx_out) {
-    if (trie->node_count >= KIT_MAX_TRIE_NODES) return false;
+    if (trie->node_count >= BLOODS_MAX_TRIE_NODES) return false;
     if (trie->slot_cap == 0) {
-        if (!kit_trie_rehash(trie, 256)) return false;
+        if (!bloods_trie_rehash(trie, 256)) return false;
     } else if ((size_t)(trie->node_count + 1) * 10 >= (size_t)trie->slot_cap * 7) {
-        if (!kit_trie_rehash(trie, trie->slot_cap * 2)) return false;
+        if (!bloods_trie_rehash(trie, trie->slot_cap * 2)) return false;
     }
     if (trie->node_count == trie->node_cap) {
         uint32_t new_cap = trie->node_cap == 0 ? 64 : trie->node_cap * 2;
-        kit_node *nodes = realloc(trie->nodes, (size_t)new_cap * sizeof(kit_node));
+        bloods_node *nodes = realloc(trie->nodes, (size_t)new_cap * sizeof(bloods_node));
         if (nodes == NULL) return false;
         trie->nodes = nodes;
         trie->node_cap = new_cap;
     }
     if (parent != UINT32_MAX) {
-        kit_node *pnode = &trie->nodes[parent];
+        bloods_node *pnode = &trie->nodes[parent];
         if (pnode->child_count == pnode->child_cap) {
             uint32_t new_cap = pnode->child_cap == 0 ? 4 : pnode->child_cap * 2;
             uint32_t *children = realloc(pnode->children, (size_t)new_cap * sizeof(uint32_t));
@@ -386,7 +386,7 @@ static bool kit_trie_init_node(kit_trie *trie, uint32_t parent, char **key, size
         }
     }
     uint32_t idx = trie->node_count;
-    kit_node *node = &trie->nodes[idx];
+    bloods_node *node = &trie->nodes[idx];
     memset(node, 0, sizeof(*node));
     node->key = *key;
     node->key_len = key_len;
@@ -394,17 +394,17 @@ static bool kit_trie_init_node(kit_trie *trie, uint32_t parent, char **key, size
     node->raw_len = raw_len;
     node->perm = perm;
     node->kind = kind;
-    node->explicit_entry = (kind != KIT_NODE_IMPLICIT) ? 1 : 0;
+    node->explicit_entry = (kind != BLOODS_NODE_IMPLICIT) ? 1 : 0;
     node->parent = parent;
     if (parent != UINT32_MAX) {
-        kit_node *pnode = &trie->nodes[parent];
+        bloods_node *pnode = &trie->nodes[parent];
         pnode->children[pnode->child_count++] = idx;
     }
     trie->node_count++;
     *idx_out = idx;
     if (parent != UINT32_MAX) {
         uint32_t mask = trie->slot_cap - 1;
-        uint32_t pos = (uint32_t)(kit_trie_hash(parent, node->key, node->key_len) & mask);
+        uint32_t pos = (uint32_t)(bloods_trie_hash(parent, node->key, node->key_len) & mask);
         while (trie->slots[pos] != UINT32_MAX) pos = (pos + 1) & mask;
         trie->slots[pos] = idx;
     }
@@ -413,14 +413,14 @@ static bool kit_trie_init_node(kit_trie *trie, uint32_t parent, char **key, size
     return true;
 }
 
-static bool kit_trie_init(kit_trie *trie, const char *root_key, const char *root_raw) {
+static bool bloods_trie_init(bloods_trie *trie, const char *root_key, const char *root_raw) {
     memset(trie, 0, sizeof(*trie));
-    char *key = kit_dup_n(root_key, strlen(root_key));
-    char *raw = kit_dup_n(root_raw, strlen(root_raw));
+    char *key = bloods_dup_n(root_key, strlen(root_key));
+    char *raw = bloods_dup_n(root_raw, strlen(root_raw));
     uint32_t idx = 0;
     if (key == NULL || raw == NULL ||
-        !kit_trie_init_node(trie, UINT32_MAX, &key, strlen(key), &raw, strlen(raw),
-                            KIT_NODE_DIR, 0755, &idx)) {
+        !bloods_trie_init_node(trie, UINT32_MAX, &key, strlen(key), &raw, strlen(raw),
+                            BLOODS_NODE_DIR, 0755, &idx)) {
         free(key);
         free(raw);
         for (uint32_t i = 0; i < trie->node_count; i++) {
@@ -437,7 +437,7 @@ static bool kit_trie_init(kit_trie *trie, const char *root_key, const char *root
     return true;
 }
 
-static void kit_trie_free(kit_trie *trie) {
+static void bloods_trie_free(bloods_trie *trie) {
     for (uint32_t i = 0; i < trie->node_count; i++) {
         free(trie->nodes[i].key);
         free(trie->nodes[i].raw);
@@ -448,15 +448,15 @@ static void kit_trie_free(kit_trie *trie) {
     memset(trie, 0, sizeof(*trie));
 }
 
-static bool kit_trie_lookup(const kit_trie *trie, uint32_t parent, const char *key,
+static bool bloods_trie_lookup(const bloods_trie *trie, uint32_t parent, const char *key,
                             size_t key_len, uint32_t *idx_out) {
     if (trie->slot_cap == 0) return false;
     uint32_t mask = trie->slot_cap - 1;
-    uint32_t pos = (uint32_t)(kit_trie_hash(parent, key, key_len) & mask);
+    uint32_t pos = (uint32_t)(bloods_trie_hash(parent, key, key_len) & mask);
     for (uint32_t probes = 0; probes < trie->slot_cap; probes++) {
         uint32_t idx = trie->slots[pos];
         if (idx == UINT32_MAX) return false;
-        const kit_node *node = &trie->nodes[idx];
+        const bloods_node *node = &trie->nodes[idx];
         if (node->parent == parent && node->key_len == key_len &&
             memcmp(node->key, key, key_len) == 0) {
             *idx_out = idx;
@@ -467,17 +467,17 @@ static bool kit_trie_lookup(const kit_trie *trie, uint32_t parent, const char *k
     return false;
 }
 
-static bool kit_trie_add_node(kit_trie *trie, uint32_t parent, const char *key, size_t key_len,
+static bool bloods_trie_add_node(bloods_trie *trie, uint32_t parent, const char *key, size_t key_len,
                               const char *raw, size_t raw_len, uint8_t kind, mode_t perm,
                               uint32_t *idx_out) {
-    char *key_copy = kit_dup_n(key, key_len);
-    char *raw_copy = kit_dup_n(raw, raw_len);
+    char *key_copy = bloods_dup_n(key, key_len);
+    char *raw_copy = bloods_dup_n(raw, raw_len);
     if (key_copy == NULL || raw_copy == NULL) {
         free(key_copy);
         free(raw_copy);
         return false;
     }
-    if (!kit_trie_init_node(trie, parent, &key_copy, key_len, &raw_copy, raw_len,
+    if (!bloods_trie_init_node(trie, parent, &key_copy, key_len, &raw_copy, raw_len,
                             kind, perm, idx_out)) {
         free(key_copy);
         free(raw_copy);
@@ -486,32 +486,32 @@ static bool kit_trie_add_node(kit_trie *trie, uint32_t parent, const char *key, 
     return true;
 }
 
-static bool kit_trie_add_path(kit_trie *trie, char **comps, size_t count,
-                              kit_entry_type type, mode_t perm) {
+static bool bloods_trie_add_path(bloods_trie *trie, char **comps, size_t count,
+                              bloods_entry_type type, mode_t perm) {
     uint32_t current = 0;
     for (size_t i = 1; i < count; i++) {
         const char *raw = comps[i];
         size_t raw_len = strlen(raw);
         char *key = NULL;
         size_t key_len = 0;
-        if (!kit_normalize_key(raw, raw_len, &key, &key_len)) return false;
+        if (!bloods_normalize_key(raw, raw_len, &key, &key_len)) return false;
         uint32_t next = UINT32_MAX;
-        bool found = kit_trie_lookup(trie, current, key, key_len, &next);
+        bool found = bloods_trie_lookup(trie, current, key, key_len, &next);
         bool last = (i + 1 == count);
         if (found) {
-            kit_node *node = &trie->nodes[next];
+            bloods_node *node = &trie->nodes[next];
             if (!last) {
-                if (node->kind != KIT_NODE_IMPLICIT && node->kind != KIT_NODE_DIR) {
+                if (node->kind != BLOODS_NODE_IMPLICIT && node->kind != BLOODS_NODE_DIR) {
                     free(key);
                     return false;
                 }
             } else {
-                if (node->kind != KIT_NODE_IMPLICIT) {
+                if (node->kind != BLOODS_NODE_IMPLICIT) {
                     free(key);
                     return false;
                 }
-                if (type == KIT_TYPE_DIR) {
-                    node->kind = KIT_NODE_DIR;
+                if (type == BLOODS_TYPE_DIR) {
+                    node->kind = BLOODS_NODE_DIR;
                     node->explicit_entry = 1;
                     node->perm = perm;
                 } else {
@@ -519,16 +519,16 @@ static bool kit_trie_add_path(kit_trie *trie, char **comps, size_t count,
                         free(key);
                         return false;
                     }
-                    node->kind = (type == KIT_TYPE_FILE) ? KIT_NODE_FILE : KIT_NODE_SYMLINK;
+                    node->kind = (type == BLOODS_TYPE_FILE) ? BLOODS_NODE_FILE : BLOODS_NODE_SYMLINK;
                     node->explicit_entry = 1;
                     node->perm = perm;
                 }
             }
             current = next;
         } else {
-            uint8_t kind = (uint8_t)KIT_NODE_IMPLICIT;
+            uint8_t kind = (uint8_t)BLOODS_NODE_IMPLICIT;
             if (last) kind = (uint8_t)type;
-            if (!kit_trie_add_node(trie, current, key, key_len, raw, raw_len,
+            if (!bloods_trie_add_node(trie, current, key, key_len, raw, raw_len,
                                    kind, last ? perm : 0755, &next)) {
                 free(key);
                 return false;
@@ -540,7 +540,7 @@ static bool kit_trie_add_path(kit_trie *trie, char **comps, size_t count,
     return true;
 }
 
-static bool kit_write_all(int fd, const uint8_t *buf, size_t len) {
+static bool bloods_write_all(int fd, const uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = write(fd, buf + done, len - done);
@@ -554,7 +554,7 @@ static bool kit_write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-static bool kit_open_or_make_dir(int parent_fd, const char *name, int *out_fd) {
+static bool bloods_open_or_make_dir(int parent_fd, const char *name, int *out_fd) {
     int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         *out_fd = fd;
@@ -568,7 +568,7 @@ static bool kit_open_or_make_dir(int parent_fd, const char *name, int *out_fd) {
     return true;
 }
 
-static bool kit_open_chain(int root_fd, const char *const *names,
+static bool bloods_open_chain(int root_fd, const char *const *names,
                            size_t name_count, int *out_fd) {
     if (name_count == 0) {
         int dup_fd = dup(root_fd);
@@ -580,7 +580,7 @@ static bool kit_open_chain(int root_fd, const char *const *names,
     for (size_t i = 0; i < name_count; i++) {
         int parent = (i == 0) ? root_fd : current;
         int next = -1;
-        if (!kit_open_or_make_dir(parent, names[i], &next)) {
+        if (!bloods_open_or_make_dir(parent, names[i], &next)) {
             if (current >= 0) close(current);
             return false;
         }
@@ -591,25 +591,25 @@ static bool kit_open_chain(int root_fd, const char *const *names,
     return true;
 }
 
-static void kit_build_output_names(const kit_split *split, const char **names) {
+static void bloods_build_output_names(const bloods_split *split, const char **names) {
     names[0] = "Candidate.app";
     for (size_t i = 1; i < split->count; i++) names[i] = split->comp[i];
 }
 
-static bool kit_make_dirs(int dest_fd, const kit_split *split) {
-    const char *names[KIT_MAX_COMPONENTS + 1];
-    kit_build_output_names(split, names);
+static bool bloods_make_dirs(int dest_fd, const bloods_split *split) {
+    const char *names[BLOODS_MAX_COMPONENTS + 1];
+    bloods_build_output_names(split, names);
     int fd = -1;
-    if (!kit_open_chain(dest_fd, names, split->count, &fd)) return false;
+    if (!bloods_open_chain(dest_fd, names, split->count, &fd)) return false;
     return close(fd) == 0;
 }
 
-static bool kit_write_symlink(int dest_fd, const kit_split *split, const char *target) {
-    const char *names[KIT_MAX_COMPONENTS + 1];
-    kit_build_output_names(split, names);
+static bool bloods_write_symlink(int dest_fd, const bloods_split *split, const char *target) {
+    const char *names[BLOODS_MAX_COMPONENTS + 1];
+    bloods_build_output_names(split, names);
     int parent_fd = -1;
     if (split->count < 2) return false;
-    if (!kit_open_chain(dest_fd, names, split->count - 1, &parent_fd)) return false;
+    if (!bloods_open_chain(dest_fd, names, split->count - 1, &parent_fd)) return false;
     int rc = symlinkat(target, parent_fd, names[split->count - 1]);
     int saved_errno = errno;
     if (close(parent_fd) != 0) rc = -1;
@@ -617,13 +617,13 @@ static bool kit_write_symlink(int dest_fd, const kit_split *split, const char *t
     return rc == 0;
 }
 
-static bool kit_write_file(kit_scan *scan, int dest_fd, kit_archive *archive,
-                           const kit_split *split, uint64_t declared, mode_t perm) {
-    const char *names[KIT_MAX_COMPONENTS + 1];
-    kit_build_output_names(split, names);
+static bool bloods_write_file(bloods_scan *scan, int dest_fd, bloods_archive *archive,
+                           const bloods_split *split, uint64_t declared, mode_t perm) {
+    const char *names[BLOODS_MAX_COMPONENTS + 1];
+    bloods_build_output_names(split, names);
     if (split->count < 2) return false;
     int parent_fd = -1;
-    if (!kit_open_chain(dest_fd, names, split->count - 1, &parent_fd)) return false;
+    if (!bloods_open_chain(dest_fd, names, split->count - 1, &parent_fd)) return false;
     const char *final_name = names[split->count - 1];
     int fd = openat(parent_fd, final_name,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -636,7 +636,7 @@ static bool kit_write_file(kit_scan *scan, int dest_fd, kit_archive *archive,
 
     bool ok = true;
     uint64_t written = 0;
-    uint8_t buf[KIT_IO_CHUNK];
+    uint8_t buf[BLOODS_IO_CHUNK];
     while (ok) {
         uint64_t remaining = scan->expansion_limit - scan->actual_total;
         size_t want = sizeof(buf);
@@ -652,7 +652,7 @@ static bool kit_write_file(kit_scan *scan, int dest_fd, kit_archive *archive,
             ok = false;
             break;
         }
-        if (!kit_write_all(fd, buf, (size_t)n)) {
+        if (!bloods_write_all(fd, buf, (size_t)n)) {
             ok = false;
             break;
         }
@@ -666,16 +666,16 @@ static bool kit_write_file(kit_scan *scan, int dest_fd, kit_archive *archive,
     return ok;
 }
 
-static bool kit_apply_dir_perms(int parent_fd, const kit_trie *trie, uint32_t idx) {
-    const kit_node *node = &trie->nodes[idx];
+static bool bloods_apply_dir_perms(int parent_fd, const bloods_trie *trie, uint32_t idx) {
+    const bloods_node *node = &trie->nodes[idx];
     int dir_fd = openat(parent_fd, node->raw, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir_fd < 0) return false;
     bool ok = true;
     for (uint32_t i = 0; i < node->child_count && ok; i++) {
         uint32_t child_idx = node->children[i];
-        const kit_node *child = &trie->nodes[child_idx];
-        if (child->kind == KIT_NODE_IMPLICIT || child->kind == KIT_NODE_DIR) {
-            ok = kit_apply_dir_perms(dir_fd, trie, child_idx);
+        const bloods_node *child = &trie->nodes[child_idx];
+        if (child->kind == BLOODS_NODE_IMPLICIT || child->kind == BLOODS_NODE_DIR) {
+            ok = bloods_apply_dir_perms(dir_fd, trie, child_idx);
         }
     }
     if (ok && fchmod(dir_fd, node->perm) != 0) ok = false;
@@ -684,7 +684,7 @@ static bool kit_apply_dir_perms(int parent_fd, const kit_trie *trie, uint32_t id
     return ok;
 }
 
-static void kit_remove_tree(int parent_fd, const char *name) {
+static void bloods_remove_tree(int parent_fd, const char *name) {
     struct stat st;
     if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return;
     if (S_ISDIR(st.st_mode)) {
@@ -702,7 +702,7 @@ static void kit_remove_tree(int parent_fd, const char *name) {
                         strcmp(entry->d_name, "..") == 0) {
                         continue;
                     }
-                    kit_remove_tree(dirfd(dir), entry->d_name);
+                    bloods_remove_tree(dirfd(dir), entry->d_name);
                 }
                 closedir(dir);
             } else {
@@ -715,24 +715,24 @@ static void kit_remove_tree(int parent_fd, const char *name) {
     }
 }
 
-static bool kit_scan_init(kit_scan *scan, uint64_t expansion_limit) {
+static bool bloods_scan_init(bloods_scan *scan, uint64_t expansion_limit) {
     memset(scan, 0, sizeof(*scan));
     scan->expansion_limit = expansion_limit;
-    if (!kit_trie_init(&scan->app_tree, "candidate.app", "Candidate.app")) return false;
-    if (!kit_trie_init(&scan->meta_tree, "__macosx", "__MACOSX")) {
-        kit_trie_free(&scan->app_tree);
+    if (!bloods_trie_init(&scan->app_tree, "candidate.app", "Candidate.app")) return false;
+    if (!bloods_trie_init(&scan->meta_tree, "__macosx", "__MACOSX")) {
+        bloods_trie_free(&scan->app_tree);
         return false;
     }
     return true;
 }
 
-static void kit_scan_free(kit_scan *scan) {
-    kit_trie_free(&scan->app_tree);
-    kit_trie_free(&scan->meta_tree);
+static void bloods_scan_free(bloods_scan *scan) {
+    bloods_trie_free(&scan->app_tree);
+    bloods_trie_free(&scan->meta_tree);
     memset(scan, 0, sizeof(*scan));
 }
 
-static bool kit_process_entry(kit_scan *scan, kit_archive *archive, kit_archive_entry *entry,
+static bool bloods_process_entry(bloods_scan *scan, bloods_archive *archive, bloods_archive_entry *entry,
                               bool extract, int dest_fd) {
     const char *path = archive_entry_pathname(entry);
     if (path == NULL) return false;
@@ -768,50 +768,50 @@ static bool kit_process_entry(kit_scan *scan, kit_archive *archive, kit_archive_
         return false;
     }
 
-    kit_entry_type type = is_dir ? KIT_TYPE_DIR : (is_reg ? KIT_TYPE_FILE : KIT_TYPE_SYMLINK);
+    bloods_entry_type type = is_dir ? BLOODS_TYPE_DIR : (is_reg ? BLOODS_TYPE_FILE : BLOODS_TYPE_SYMLINK);
     mode_t perm = raw_perm & 0777;
     if (perm == 0) perm = is_dir ? 0755 : (is_lnk ? 0777 : 0644);
 
-    kit_split split;
-    if (!kit_split_archive(path, is_dir, &split)) return false;
+    bloods_split split;
+    if (!bloods_split_archive(path, is_dir, &split)) return false;
 
     int64_t size = archive_entry_size(entry);
     if (size < 0) {
-        kit_split_free(&split);
+        bloods_split_free(&split);
         return false;
     }
 
     bool meta = (strcmp(split.comp[0], "__MACOSX") == 0);
     if (meta) {
         if (is_lnk) {
-            kit_split_free(&split);
+            bloods_split_free(&split);
             return false;
         }
     } else {
         if (!scan->have_root) {
             size_t root_len = strlen(split.comp[0]);
-            if (root_len <= 4 || root_len > KIT_MAX_NAME_BYTES ||
+            if (root_len <= 4 || root_len > BLOODS_MAX_NAME_BYTES ||
                 strcmp(split.comp[0] + root_len - 4, ".app") != 0) {
-                kit_split_free(&split);
+                bloods_split_free(&split);
                 return false;
             }
             memcpy(scan->root_name, split.comp[0], root_len);
             scan->root_name[root_len] = '\0';
             scan->have_root = true;
         } else if (strcmp(split.comp[0], scan->root_name) != 0) {
-            kit_split_free(&split);
+            bloods_split_free(&split);
             return false;
         }
     }
 
     if (is_lnk) {
         if (split.count < 2) {
-            kit_split_free(&split);
+            bloods_split_free(&split);
             return false;
         }
         size_t parent_depth = split.count - 2;
-        if (!kit_validate_symlink_target(target, parent_depth)) {
-            kit_split_free(&split);
+        if (!bloods_validate_symlink_target(target, parent_depth)) {
+            bloods_split_free(&split);
             return false;
         }
     }
@@ -819,21 +819,21 @@ static bool kit_process_entry(kit_scan *scan, kit_archive *archive, kit_archive_
     uint64_t declared = 0;
     if (is_dir) {
         if (size != 0) {
-            kit_split_free(&split);
+            bloods_split_free(&split);
             return false;
         }
     } else if (is_reg) {
         declared = (uint64_t)size;
     } else {
         size_t target_len = strlen(target);
-        if (target_len == 0 || target_len > KIT_MAX_PATH_BYTES) {
-            kit_split_free(&split);
+        if (target_len == 0 || target_len > BLOODS_MAX_PATH_BYTES) {
+            bloods_split_free(&split);
             return false;
         }
         declared = (uint64_t)target_len;
     }
     if (declared > scan->expansion_limit - scan->declared_total) {
-        kit_split_free(&split);
+        bloods_split_free(&split);
         return false;
     }
     scan->declared_total += declared;
@@ -841,28 +841,28 @@ static bool kit_process_entry(kit_scan *scan, kit_archive *archive, kit_archive_
     if (meta) {
         if (split.count == 1) {
             if (!is_dir || scan->meta_root_explicit) {
-                kit_split_free(&split);
+                bloods_split_free(&split);
                 return false;
             }
             scan->meta_root_explicit = true;
-        } else if (!kit_trie_add_path(&scan->meta_tree, split.comp, split.count, type, perm)) {
-            kit_split_free(&split);
+        } else if (!bloods_trie_add_path(&scan->meta_tree, split.comp, split.count, type, perm)) {
+            bloods_split_free(&split);
             return false;
         }
     } else {
         scan->have_app_entry = true;
         if (split.count == 1) {
             if (!is_dir || scan->app_root_explicit) {
-                kit_split_free(&split);
+                bloods_split_free(&split);
                 return false;
             }
             scan->app_root_explicit = true;
-            kit_node *root = &scan->app_tree.nodes[0];
-            root->kind = KIT_NODE_DIR;
+            bloods_node *root = &scan->app_tree.nodes[0];
+            root->kind = BLOODS_NODE_DIR;
             root->explicit_entry = 1;
             root->perm = perm;
-        } else if (!kit_trie_add_path(&scan->app_tree, split.comp, split.count, type, perm)) {
-            kit_split_free(&split);
+        } else if (!bloods_trie_add_path(&scan->app_tree, split.comp, split.count, type, perm)) {
+            bloods_split_free(&split);
             return false;
         }
     }
@@ -870,82 +870,82 @@ static bool kit_process_entry(kit_scan *scan, kit_archive *archive, kit_archive_
     bool ok = true;
     if (extract) {
         if (meta) {
-            ok = (archive_read_data_skip(archive) == KIT_ARCHIVE_OK);
+            ok = (archive_read_data_skip(archive) == BLOODS_ARCHIVE_OK);
         } else if (is_dir) {
-            ok = kit_make_dirs(dest_fd, &split);
-            if (ok) ok = (archive_read_data_skip(archive) == KIT_ARCHIVE_OK);
+            ok = bloods_make_dirs(dest_fd, &split);
+            if (ok) ok = (archive_read_data_skip(archive) == BLOODS_ARCHIVE_OK);
         } else if (is_lnk) {
-            ok = kit_write_symlink(dest_fd, &split, target);
-            if (ok) ok = (archive_read_data_skip(archive) == KIT_ARCHIVE_OK);
+            ok = bloods_write_symlink(dest_fd, &split, target);
+            if (ok) ok = (archive_read_data_skip(archive) == BLOODS_ARCHIVE_OK);
         } else {
-            ok = kit_write_file(scan, dest_fd, archive, &split, declared, perm);
+            ok = bloods_write_file(scan, dest_fd, archive, &split, declared, perm);
         }
     }
-    kit_split_free(&split);
+    bloods_split_free(&split);
     return ok;
 }
 
-static bool kit_scan_archive(kit_scan *scan, kit_archive *archive, bool extract, int dest_fd) {
-    kit_archive_entry *entry = NULL;
+static bool bloods_scan_archive(bloods_scan *scan, bloods_archive *archive, bool extract, int dest_fd) {
+    bloods_archive_entry *entry = NULL;
     for (;;) {
         int rc = archive_read_next_header(archive, &entry);
-        if (rc == KIT_ARCHIVE_EOF) break;
-        if (rc != KIT_ARCHIVE_OK) return false;
-        if (++scan->entries > KIT_MAX_ENTRIES) return false;
-        if (!kit_process_entry(scan, archive, entry, extract, dest_fd)) return false;
+        if (rc == BLOODS_ARCHIVE_EOF) break;
+        if (rc != BLOODS_ARCHIVE_OK) return false;
+        if (++scan->entries > BLOODS_MAX_ENTRIES) return false;
+        if (!bloods_process_entry(scan, archive, entry, extract, dest_fd)) return false;
     }
     return scan->have_root && scan->have_app_entry;
 }
 
-static kit_archive *kit_open_zip(int zip_fd) {
+static bloods_archive *bloods_open_zip(int zip_fd) {
     if (lseek(zip_fd, 0, SEEK_SET) < 0) return NULL;
-    kit_archive *archive = archive_read_new();
+    bloods_archive *archive = archive_read_new();
     if (archive == NULL) return NULL;
-    if (archive_read_support_format_zip(archive) != KIT_ARCHIVE_OK ||
-        archive_read_set_options(archive, "zip:!mac-ext") != KIT_ARCHIVE_OK ||
-        archive_read_open_fd(archive, zip_fd, KIT_IO_CHUNK) != KIT_ARCHIVE_OK) {
+    if (archive_read_support_format_zip(archive) != BLOODS_ARCHIVE_OK ||
+        archive_read_set_options(archive, "zip:!mac-ext") != BLOODS_ARCHIVE_OK ||
+        archive_read_open_fd(archive, zip_fd, BLOODS_IO_CHUNK) != BLOODS_ARCHIVE_OK) {
         (void)archive_read_free(archive);
         return NULL;
     }
     return archive;
 }
 
-static bool kit_close_zip(kit_archive *archive, bool require_ok) {
+static bool bloods_close_zip(bloods_archive *archive, bool require_ok) {
     int close_rc = archive_read_close(archive);
     int free_rc = archive_read_free(archive);
-    return !require_ok || (close_rc == KIT_ARCHIVE_OK && free_rc == KIT_ARCHIVE_OK);
+    return !require_ok || (close_rc == BLOODS_ARCHIVE_OK && free_rc == BLOODS_ARCHIVE_OK);
 }
 
-static bool kit_validate_zip(int zip_fd, uint64_t expansion_limit) {
-    kit_scan scan;
-    if (!kit_scan_init(&scan, expansion_limit)) return false;
-    kit_archive *archive = kit_open_zip(zip_fd);
+static bool bloods_validate_zip(int zip_fd, uint64_t expansion_limit) {
+    bloods_scan scan;
+    if (!bloods_scan_init(&scan, expansion_limit)) return false;
+    bloods_archive *archive = bloods_open_zip(zip_fd);
     if (archive == NULL) {
-        kit_scan_free(&scan);
+        bloods_scan_free(&scan);
         return false;
     }
-    bool ok = kit_scan_archive(&scan, archive, false, -1);
-    if (!kit_close_zip(archive, ok)) ok = false;
-    kit_scan_free(&scan);
+    bool ok = bloods_scan_archive(&scan, archive, false, -1);
+    if (!bloods_close_zip(archive, ok)) ok = false;
+    bloods_scan_free(&scan);
     return ok;
 }
 
-static bool kit_extract_zip(int zip_fd, int dest_fd, uint64_t expansion_limit) {
-    kit_scan scan;
-    if (!kit_scan_init(&scan, expansion_limit)) return false;
-    kit_archive *archive = kit_open_zip(zip_fd);
+static bool bloods_extract_zip(int zip_fd, int dest_fd, uint64_t expansion_limit) {
+    bloods_scan scan;
+    if (!bloods_scan_init(&scan, expansion_limit)) return false;
+    bloods_archive *archive = bloods_open_zip(zip_fd);
     if (archive == NULL) {
-        kit_scan_free(&scan);
+        bloods_scan_free(&scan);
         return false;
     }
-    bool ok = kit_scan_archive(&scan, archive, true, dest_fd);
-    if (!kit_close_zip(archive, ok)) ok = false;
-    if (ok && !kit_apply_dir_perms(dest_fd, &scan.app_tree, 0)) ok = false;
-    kit_scan_free(&scan);
+    bool ok = bloods_scan_archive(&scan, archive, true, dest_fd);
+    if (!bloods_close_zip(archive, ok)) ok = false;
+    if (ok && !bloods_apply_dir_perms(dest_fd, &scan.app_tree, 0)) ok = false;
+    bloods_scan_free(&scan);
     return ok;
 }
 
-static bool kit_stat_same(const struct stat *left, const struct stat *right) {
+static bool bloods_stat_same(const struct stat *left, const struct stat *right) {
     return left->st_dev == right->st_dev &&
            left->st_ino == right->st_ino &&
            left->st_size == right->st_size &&
@@ -955,7 +955,7 @@ static bool kit_stat_same(const struct stat *left, const struct stat *right) {
            left->st_ctimespec.tv_nsec == right->st_ctimespec.tv_nsec;
 }
 
-static bool kit_extract_impl(int input_fd,
+static bool bloods_extract_impl(int input_fd,
                              const uint8_t *dest_path, uint64_t dest_len,
                              uint64_t expansion_limit) {
     bool ok = false;
@@ -968,8 +968,8 @@ static bool kit_extract_impl(int input_fd,
     bool dest_created = false;
 
     if (expansion_limit == 0) return false;
-    if (!kit_prepare_host_path(dest_path, dest_len, &dest)) goto done;
-    if (!kit_split_parent(dest, &parent_path, &dest_name)) goto done;
+    if (!bloods_prepare_host_path(dest_path, dest_len, &dest)) goto done;
+    if (!bloods_split_parent(dest, &parent_path, &dest_name)) goto done;
 
     parent_fd = open(parent_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
     if (parent_fd < 0) goto done;
@@ -986,10 +986,10 @@ static bool kit_extract_impl(int input_fd,
         goto done;
     }
 
-    if (!kit_validate_zip(zip_fd, expansion_limit)) goto done;
+    if (!bloods_validate_zip(zip_fd, expansion_limit)) goto done;
     struct stat after_validate;
     if (fstat(zip_fd, &after_validate) != 0 ||
-        !kit_stat_same(&zip_stat, &after_validate)) {
+        !bloods_stat_same(&zip_stat, &after_validate)) {
         goto done;
     }
 
@@ -1000,12 +1000,12 @@ static bool kit_extract_impl(int input_fd,
     if (dest_fd < 0) goto done;
     if (fchmod(dest_fd, 0700) != 0) goto done;
 
-    if (!kit_extract_zip(zip_fd, dest_fd, expansion_limit)) goto done;
+    if (!bloods_extract_zip(zip_fd, dest_fd, expansion_limit)) goto done;
     if (fsync(dest_fd) != 0) goto done;
     if (fsync(parent_fd) != 0) goto done;
     struct stat after_extract;
     if (fstat(zip_fd, &after_extract) != 0 ||
-        !kit_stat_same(&zip_stat, &after_extract)) {
+        !bloods_stat_same(&zip_stat, &after_extract)) {
         goto done;
     }
     ok = true;
@@ -1016,7 +1016,7 @@ done:
             close(dest_fd);
             dest_fd = -1;
         }
-        if (parent_fd >= 0 && dest_name != NULL) kit_remove_tree(parent_fd, dest_name);
+        if (parent_fd >= 0 && dest_name != NULL) bloods_remove_tree(parent_fd, dest_name);
     }
     if (dest_fd >= 0) close(dest_fd);
     if (zip_fd >= 0) close(zip_fd);
@@ -1027,24 +1027,24 @@ done:
     return ok;
 }
 
-int32_t kit_update_extract_fd(int32_t input_fd, const uint8_t *dest, uint64_t dest_len,
+int32_t bloods_update_extract_fd(int32_t input_fd, const uint8_t *dest, uint64_t dest_len,
                               uint64_t expansion_limit) {
     @autoreleasepool {
-        return kit_extract_impl(input_fd, dest, dest_len, expansion_limit) ? 1 : 0;
+        return bloods_extract_impl(input_fd, dest, dest_len, expansion_limit) ? 1 : 0;
     }
 }
 
-int32_t kit_update_extract(const uint8_t *zip, uint64_t zip_len,
+int32_t bloods_update_extract(const uint8_t *zip, uint64_t zip_len,
                            const uint8_t *dest, uint64_t dest_len,
                            uint64_t expansion_limit) {
     int32_t result = 0;
     @autoreleasepool {
         char *path = NULL;
-        if (!kit_prepare_host_path(zip, zip_len, &path)) return 0;
+        if (!bloods_prepare_host_path(zip, zip_len, &path)) return 0;
         int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         free(path);
         if (fd < 0) return 0;
-        result = kit_update_extract_fd(fd, dest, dest_len, expansion_limit);
+        result = bloods_update_extract_fd(fd, dest, dest_len, expansion_limit);
         close(fd);
     }
     return result;

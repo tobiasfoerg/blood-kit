@@ -265,7 +265,6 @@ priv fn navigation_view<Msg: std.Clone>(
         border_w: 2.0
         color: .Some(color(ink(p)))
     })
-    // Blood 0.0.19 rejects the two nested closure captures here (call_aliases).
     let outer = v.open_col(key, ui.Box { w: .Fill, h: .Fill, gap: if breaks.is_empty() { 8.0 } else { 1.0 } })
     defer v.end(move outer)
     let search_row = v.open_stack("search-row", ui.Box {

@@ -97,8 +97,8 @@ priv fn refresh(a: App, u: Update, now: u64, timeout_ms: u64)
     if latest(a, u.channel, timeout_ms)?.fingerprint != u.fingerprint { fail Error.Changed }
 }
 
-/// Called only under the store lock, after refresh. A pending exchange
-/// owns its backup even when the next offer has a different fingerprint.
+/// `fetch` must hold the store lock and refresh the offer before cleanup.
+/// A pending exchange owns its backup even if the offer fingerprint changes.
 priv fn clear_downloads(root: str) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     if load(root)? is .Some(tx) && pending_phase(tx.phase) { fail Error.Conflict }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?

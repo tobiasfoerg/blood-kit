@@ -303,16 +303,6 @@ priv fn run_get_at_simple(
     }
 }
 
-priv fn t_exists(path: str) -> bool needs { std.sys.Fs } {
-    let res: Result<bool, std.sys.IoError> = try {
-        Result.Ok(std.sys.Fs.exists(path)?)
-    } catch { err => Result.Err(err) }
-    match res {
-        .Ok(v) => v,
-        .Err(_) => false,
-    }
-}
-
 priv fn http_response(body: str) -> str {
     "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
 }
@@ -511,7 +501,7 @@ test "validation rejects non-approved origins, paths, limits, timeouts and exist
         } catch { err => Result.Err(err) }
         assert huge_timeout is .Err(.InvalidTimeout)
 
-        let td = std.r#test.TempDir.with_prefix("kit-transport")?
+        let td = std.r#test.TempDir.with_prefix("bloods-transport")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dest: str = std.r#test.TempDir.join(td, "out.bin")?
         std.sys.Fs.write(dest, b"keep")?
@@ -529,7 +519,7 @@ test "validation rejects non-approved origins, paths, limits, timeouts and exist
             Result.Ok(())
         } catch { err => Result.Err(err) }
         assert bad_timeout_file is .Err(.InvalidTimeout)
-        assert !t_exists(would_create)
+        assert !std.sys.Fs.exists(would_create)?
     }
 }
 
@@ -747,7 +737,7 @@ test "to_file streams to a private file, reports progress, and removes partial f
     } {
         std.sys.TlsRoots.Test.set_der([root_der()])
         std.sys.DnsTable.set("example.test", ["127.0.0.1"])
-        let td = std.r#test.TempDir.with_prefix("kit-transport-file")?
+        let td = std.r#test.TempDir.with_prefix("bloods-transport-file")?
         defer std.r#test.TempDir.close_quiet(move td)
 
         let dest: str = std.r#test.TempDir.join(td, "artifact.bin")?
@@ -795,7 +785,7 @@ test "to_file streams to a private file, reports progress, and removes partial f
         }
         assert cancel_msg == "" || cancel_msg == "server write failed"
         assert cancel_res is .Err(.Cancelled)
-        assert !t_exists(dest_cancel)
+        assert !std.sys.Fs.exists(dest_cancel)?
 
         let dest_big: str = std.r#test.TempDir.join(td, "too-large.bin")?
         let (listener3, port3) = listen_loopback()?
@@ -814,7 +804,7 @@ test "to_file streams to a private file, reports progress, and removes partial f
         }
         assert big_msg == "" || big_msg == "server write failed"
         assert big_res is .Err(.TooLarge)
-        assert !t_exists(dest_big)
+        assert !std.sys.Fs.exists(dest_big)?
 
         let chunked: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
         let dest_chunks: str = std.r#test.TempDir.join(td, "chunks.bin")?

@@ -188,10 +188,6 @@ test "guest attribute dictionary resolves CoreFoundation callbacks and numeric p
         let value = Darwin.cf_dictionary_get_value(attributes, key)
         assert value != 0u64
         assert Darwin.cf_get_type_id(value) != 0u64
-        match guest_attributes(0i32) {
-            .Some(other) => cf_release_safe(other),
-            .None => {},
-        }
     }
 }
 
@@ -207,6 +203,7 @@ test "running image check matches this signed executable against its own disk im
             return
         }
         assert running_matches(Darwin.getpid(), self_path)
+        assert !running_matches(0i32, self_path)
         assert !running_matches(1i32, self_path)
         assert !running_matches(Darwin.getpid(), "$self_path/missing")
     }

@@ -2,30 +2,30 @@ namespace updatehelper
 
 // Keep the helper's original implementations isolated from the desktop.
 priv shareable extern service Client {
-    priv fn lock(path: [u8]) -> i32 = "kit_update_lock"
-    priv fn close(fd: i32) = "kit_update_close"
-    priv fn identity(path: [u8], id: [u8], team: [u8], build: u64) -> i32 = "kit_update_identity"
-    priv fn current(path: [u8]) -> i32 = "kit_update_current"
-    priv fn version(path: [u8], version: [u8]) -> i32 = "kit_update_version"
-    priv fn extract(fd: i32, dest: [u8], maximum: u64) -> i32 = "kit_update_extract_fd"
-    priv fn cleanup(root: [u8], hash: [u8]) -> i32 = "kit_update_cleanup"
-    priv fn reset(dir: [u8]) -> i32 = "kit_update_reset"
-    priv fn handoff(path: [u8], team: [u8], lock: i32, ticket: [u8]) -> i32 = "kit_update_handoff"
-    priv fn ack(path: [u8], team: [u8]) -> i32 = "kit_update_ack"
-    priv fn image(path: [u8], mut out: [u8]) -> i32 = "kit_update_image"
-    priv fn resolve(app: [u8], team: [u8], host: [u8], mut pair: [i32]) -> i32 = "kit_update_resolve"
-    priv fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 = "kit_update_read"
-    priv fn reap(fd: i32, pid: i32) = "kit_update_reap"
+    priv fn lock(path: [u8]) -> i32 = "bloods_update_lock"
+    priv fn close(fd: i32) = "bloods_update_close"
+    priv fn identity(path: [u8], id: [u8], team: [u8], build: u64) -> i32 = "bloods_update_identity"
+    priv fn current(path: [u8]) -> i32 = "bloods_update_current"
+    priv fn version(path: [u8], version: [u8]) -> i32 = "bloods_update_version"
+    priv fn extract(fd: i32, dest: [u8], maximum: u64) -> i32 = "bloods_update_extract_fd"
+    priv fn cleanup(root: [u8], hash: [u8]) -> i32 = "bloods_update_cleanup"
+    priv fn reset(dir: [u8]) -> i32 = "bloods_update_reset"
+    priv fn handoff(path: [u8], team: [u8], lock: i32, ticket: [u8]) -> i32 = "bloods_update_handoff"
+    priv fn ack(path: [u8], team: [u8]) -> i32 = "bloods_update_ack"
+    priv fn image(path: [u8], mut out: [u8]) -> i32 = "bloods_update_image"
+    priv fn resolve(app: [u8], team: [u8], host: [u8], mut pair: [i32]) -> i32 = "bloods_update_resolve"
+    priv fn read(fd: i32, mut bytes: [u8], ms: i32) -> i32 = "bloods_update_read"
+    priv fn reap(fd: i32, pid: i32) = "bloods_update_reap"
 }
 
 priv extern service Supervisor {
-    priv fn receive(mut bytes: [u8]) -> u64 = "kit_update_receive"
-    priv fn answer(data: [u8]) -> i32 = "kit_update_answer"
-    priv fn authorize(app: [u8], stage: [u8], root: [u8], team: [u8], cli: [u8], guard: [u8]) -> i32 = "kit_update_authorize"
-    priv fn wait() -> i32 = "kit_update_wait"
-    priv fn exchange(restore: i32) -> i32 = "kit_update_exchange"
-    priv fn launch(timeout_ms: u64) -> i32 = "kit_update_launch"
-    priv fn commit() -> i32 = "kit_update_commit"
+    priv fn receive(mut bytes: [u8]) -> u64 = "bloods_update_receive"
+    priv fn answer(data: [u8]) -> i32 = "bloods_update_answer"
+    priv fn authorize(app: [u8], stage: [u8], root: [u8], team: [u8], cli: [u8], guard: [u8]) -> i32 = "bloods_update_authorize"
+    priv fn wait() -> i32 = "bloods_update_wait"
+    priv fn exchange(restore: i32) -> i32 = "bloods_update_exchange"
+    priv fn launch(timeout_ms: u64) -> i32 = "bloods_update_launch"
+    priv fn commit() -> i32 = "bloods_update_commit"
 }
 
 priv layer Installed: updater.Native needs { Client } {

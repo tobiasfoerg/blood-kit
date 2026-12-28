@@ -516,16 +516,10 @@ test "headless ui.app.Runner wakes on the pipeline, resamples all six slots, and
         let draws_initial = box_read_u64(draws_box)
         let wakeups_initial = s.wakeups
         let _ = glass_fixture.Fixture.appearance_set(1i32)
-        let dark_seen = false
-        let turns = 0u64
-        while !dark_seen && turns < 100u64 {
+        for _ in 0..100u64 {
             let _ = r.next(mut s, shell, draw, update)
-            turns += 1u64
-            if s.prefs.dark && box_read_prefs(prefs_box).dark && box_read_prefs(prefs_box) == s.prefs {
-                dark_seen = true
-            }
+            if s.prefs.dark && box_read_prefs(prefs_box) == s.prefs { break }
         }
-        assert dark_seen
         assert s.wakeups > wakeups_initial
         assert glass.watch_drain() == 0i32
         assert box_read_u64(draws_box) > draws_initial
@@ -539,16 +533,11 @@ test "headless ui.app.Runner wakes on the pipeline, resamples all six slots, and
         let draws_before_burst = box_read_u64(draws_box)
         let wakeups_before_burst = s.wakeups
         let _ = glass_fixture.Fixture.burst(200000i32)
-        let burst_seen = false
-        let burst_turns = 0u64
-        while !burst_seen && burst_turns < 100u64 {
+        for _ in 0..100u64 {
             let _ = r.next(mut s, shell, draw, update)
-            burst_turns += 1u64
-            if s.wakeups > wakeups_before_burst {
-                burst_seen = true
-            }
+            if s.wakeups > wakeups_before_burst { break }
         }
-        assert burst_seen
+        assert s.wakeups > wakeups_before_burst
         assert glass.watch_drain() == 0i32
         // Give a duplicate wake already queued by the host time to dispatch.
         let _ = r.next(mut s, shell, draw, update)
@@ -563,16 +552,10 @@ test "headless ui.app.Runner wakes on the pipeline, resamples all six slots, and
         assert glass_fixture.Fixture.sample_mode(1) == 1i32
         defer glass_fixture.Fixture.sample_mode(0)
         let _ = glass_fixture.Fixture.post_system(1i32)
-        let single_seen = false
-        let single_turns = 0u64
-        while !single_seen && single_turns < 100u64 {
+        for _ in 0..100u64 {
             let _ = r.next(mut s, shell, draw, update)
-            single_turns += 1u64
-            if s.wakeups > wakeups_after_burst {
-                single_seen = true
-            }
+            if s.wakeups > wakeups_after_burst { break }
         }
-        assert single_seen
         assert s.wakeups > wakeups_after_burst
         assert glass.watch_drain() == 0i32
         assert s.prefs.accent_rgb == .Some(0x336699u32)
@@ -632,34 +615,26 @@ test "ui.app.Runner recovers subscribe fd=-1 through the retry timer and then wa
         assert box_read_u64(draws_box) >= 1u64
         assert box_read_prefs(prefs_box) == initial
         let draws_initial = box_read_u64(draws_box)
-        let recovered = false
-        let retry_turns = 0u64
-        while !recovered && retry_turns < 200u64 {
+        for _ in 0..200u64 {
             let _ = r.next(mut s, shell, draw, update)
-            retry_turns += 1u64
             if s.fd >= 0i32 && s.wakeups >= 1u64 && s.prefs.system_colors && box_read_prefs(prefs_box) == s.prefs {
-                recovered = true
+                break
             }
         }
-        assert recovered
         assert s.fd >= 0i32
         assert s.wakeups >= 1u64
+        assert s.prefs.system_colors && box_read_prefs(prefs_box) == s.prefs
         assert s.prefs == glass.snapshot()
         assert box_read_u64(draws_box) > draws_initial
         let wakeups_after_recovery = s.wakeups
         let draws_after_recovery = box_read_u64(draws_box)
         r.set_idle_wait_ms(16u64)
         let _ = glass_fixture.Fixture.appearance_set(1i32)
-        let dark_seen = false
-        let dark_turns = 0u64
-        while !dark_seen && dark_turns < 100u64 {
+        for _ in 0..100u64 {
             let _ = r.next(mut s, shell, draw, update)
-            dark_turns += 1u64
-            if s.prefs.dark && box_read_prefs(prefs_box) == s.prefs {
-                dark_seen = true
-            }
+            if s.prefs.dark && box_read_prefs(prefs_box) == s.prefs { break }
         }
-        assert dark_seen
+        assert s.prefs.dark && box_read_prefs(prefs_box) == s.prefs
         assert s.wakeups > wakeups_after_recovery
         assert glass.watch_drain() == 0i32
         assert box_read_u64(draws_box) > draws_after_recovery

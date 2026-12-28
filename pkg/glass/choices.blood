@@ -200,7 +200,7 @@ pub fn picker<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, label: str, options:
 }
 
 /// Standalone tint track for previews. Keep the same action ID and key
-/// increments as the kit slider while following the window's accent color.
+/// increments as the `ui.kit` slider while following the window's accent color.
 pub fn tint_slider<Msg>(mut v: ui.View<Msg>, key: str, p: Prefs, value: Intensity, width: f32, change: |Intensity| -> Msg) {
     let percent = tint_value(value)
     let amount = percent.to_f32()

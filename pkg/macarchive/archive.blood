@@ -96,10 +96,6 @@ const CF_UTF8: u32 = 0x0800_0100
 const CF_NORMALIZATION_FORM_D: i64 = 0
 const NO_INDEX: u32 = 0xffff_ffffu32
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
 /// Extracts `fd` (a regular ZIP file positioned anywhere) into the fresh
 /// directory `dest`, exposing its single `<name>.app` as `<dest>/Candidate.app`.
 /// Returns 1 on complete verified extraction, 0 on any validation, limit or
@@ -110,9 +106,7 @@ pub fn extract(fd: i32, dest: str, maximum: u64) -> i32 needs { Native } {
     if extract_impl(fd, dest, maximum) { 1 } else { 0 }
 }
 
-// ---------------------------------------------------------------------------
 // Byte/path validation
-// ---------------------------------------------------------------------------
 
 priv fn valid_utf8(bytes: [u8]) -> bool {
     let i: u64 = 0
@@ -256,9 +250,7 @@ priv fn validate_symlink_target(target: str, parent_depth: u64) -> bool {
     true
 }
 
-// ---------------------------------------------------------------------------
 // CoreFoundation NFD + en_US_POSIX lowercase normalization
-// ---------------------------------------------------------------------------
 
 priv fn cf_release_opt(value: Option<std.ffi.Ptr<u8>>) needs { Native } {
     if value is .Some(ptr) { Native.cf_release(ptr) }
@@ -313,9 +305,7 @@ priv fn normalize_key(raw: str) -> Option<str> needs { Native } {
     .Some(key)
 }
 
-// ---------------------------------------------------------------------------
 // Duplicate-detecting trie (case/Unicode-folded keys, raw output names)
-// ---------------------------------------------------------------------------
 
 @derive(Copy, Eq)
 priv enum NodeKind {
@@ -495,10 +485,6 @@ priv fn trie_add_path(mut trie: Trie, comps: Vec<str>,
     true
 }
 
-// ---------------------------------------------------------------------------
-// Small CStr/Libarchive wrappers
-// ---------------------------------------------------------------------------
-
 priv fn open_host_dir(path: str) -> i32 needs { Native } {
     provide { std.mem.Arena } {
         let c: std.ffi.CStr = std.ffi.CStr.from_str(path) ?? return -1
@@ -613,9 +599,7 @@ priv fn close_fd(fd: i32) needs { Native } {
     if fd >= 0i32 { let _ = Native.close(fd) }
 }
 
-// ---------------------------------------------------------------------------
 // Extraction primitives
-// ---------------------------------------------------------------------------
 
 priv fn open_output_chain(dest_fd: i32, comps: Vec<str>, count: u64) -> i32 needs { Native } {
     if count == 0u64 { return -1 }
@@ -737,9 +721,7 @@ priv fn apply_dir_perms(parent_fd: i32, trie: Trie, idx: u32) -> bool needs { Na
     ok
 }
 
-// ---------------------------------------------------------------------------
 // Cleanup tree removal (never follows symlinks)
-// ---------------------------------------------------------------------------
 
 priv fn remove_entry_bytes(parent_fd: i32, name_bytes: [u8]) needs { Native } {
     provide { std.mem.Arena } {
@@ -824,9 +806,7 @@ priv fn remove_tree_named(parent_fd: i32, name: str) needs { Native } {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Archive scan and extraction
-// ---------------------------------------------------------------------------
 
 priv fn scan_init(limit: u64) -> Scan {
     Scan {
@@ -1031,9 +1011,7 @@ priv fn extract_zip(zip_fd: i32, dest_fd: i32, limit: u64) -> bool needs { Nativ
     ok
 }
 
-// ---------------------------------------------------------------------------
 // Extraction driver with private staging, input-stability checks and cleanup
-// ---------------------------------------------------------------------------
 
 priv fn extract_impl(input_fd: i32, dest: str, limit: u64) -> bool needs { Native } {
     if limit == 0u64 { return false }

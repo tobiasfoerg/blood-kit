@@ -11,12 +11,12 @@ case "${1:-local}" in
     export BLOOD_PKG_ALLOW_LOCAL=1
     ;;
   public)
-    url=https://github.com/tobiasfoerg/blood-kit.git
+    url=https://github.com/tobiasfoerg/bloods.git
     unset BLOOD_PKG_ALLOW_LOCAL
     ;;
   *) exit 2 ;;
 esac
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/kit-consumers.XXXXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bloods-consumers.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 echo "Testing $url at $rev"
 
@@ -24,19 +24,41 @@ echo "Testing $url at $rev"
 git archive "$rev" apps/glass-starter tests/updater_consumer apps/update-helper >"$tmp/examples.tar"
 tar -xf "$tmp/examples.tar" -C "$tmp"
 
-# Compile the manifest blocks readers copy. Stop if a guide loses its block.
+# Both guides supply a Workspace. Only Glass also supplies the Package;
+# the updater examples keep the grants from their committed manifests.
 manifest() {
   awk -v kind="$2" -v url="$url" -v rev="$rev" '
     $1 == kind && $2 == "{" { active = 1 }
     active && $0 == "```" { found = 1; exit }
     active {
       sub(/"REV"/, "\"" rev "\"")
-      if (match($0, /https:\/\/github\.com\/tobiasfoerg\/blood-kit\.git/))
+      if (match($0, /https:\/\/github\.com\/tobiasfoerg\/bloods\.git/))
         $0 = substr($0, 1, RSTART-1) url substr($0, RSTART+RLENGTH)
       print
     }
     END { if (!found) exit 1 }
   ' "$root/pkg/$1/README.md"
+}
+
+# Match the imported revision, even when the working tree has been renamed.
+check_helper_symbols() {
+  if [ "$1" != update-helper ]; then
+    if grep -Eq ' _(kit|bloods)_update_' symbols; then
+      echo "Unexpected helper symbols in $1" >&2
+      exit 1
+    fi
+    return
+  fi
+  case "$rev" in
+    c9331ad7359e2c4af66751f96af93b0c48e57059|a2f8071a95277f6ac1980466dde940b630911c05)
+      grep -q ' _kit_update_authorize$' symbols
+      if grep -q ' _bloods_update_' symbols; then exit 1; fi
+      ;;
+    *)
+      grep -q ' _bloods_update_authorize$' symbols
+      if grep -q ' _kit_update_' symbols; then exit 1; fi
+      ;;
+  esac
 }
 
 # Keep separate roots: the helper must never supply missing authority or
@@ -71,6 +93,7 @@ for app in glass-starter updater_consumer update-helper; do
     blood check
     blood build "$entry" -o "$PWD/program"
     nm -gU program >symbols
+    check_helper_symbols "$app"
     case "$app" in
       glass-starter)
         grep -q ' _glass_watcher_observe_imp$' symbols
@@ -84,14 +107,8 @@ for app in glass-starter updater_consumer update-helper; do
         ./program "$(pwd -P)/state"
         ;;
       update-helper)
-        grep -q ' _kit_update_authorize$' symbols
         if grep -q ' _glass_' symbols; then exit 1; fi
-        exit 0
         ;;
     esac
-    if grep -q ' _kit_update_' symbols; then
-      echo "Unexpected helper symbols in $app" >&2
-      exit 1
-    fi
   )
 done

@@ -2,10 +2,6 @@
 /// into an owned disposable TempDir (0700) and uses generated ZIP bytes.
 namespace macarchive
 
-// ---------------------------------------------------------------------------
-// Pure validation and normalization tests
-// ---------------------------------------------------------------------------
-
 test "host path and archive component validation match the reference rules" {
     assert prepare_host_path("/tmp/ok") is .Some(path)
         && path.parent == "/tmp" && path.name == "ok"
@@ -83,9 +79,7 @@ test "normalization folds NFD decomposition and POSIX lowercase for duplicate ke
     }
 }
 
-// ---------------------------------------------------------------------------
 // Synthetic ZIP builder (stored method, Unix external mode bits)
-// ---------------------------------------------------------------------------
 
 priv struct TestEntry {
     name: str
@@ -211,10 +205,6 @@ priv fn test_zip_run(root: str, zip_name: str, dest_name: str,
     std.sys.Fs.write(zip_path, bytes)?
     test_run_extract(zip_path, dest, maximum)?
 }
-
-// ---------------------------------------------------------------------------
-// Extraction behavior and safety tests
-// ---------------------------------------------------------------------------
 
 test "valid archive extracts Candidate.app with modes, directories, links and ignored metadata" {
     provide { Native, std.sys.SystemFs, std.sys.SystemEnv } {
@@ -431,30 +421,18 @@ test "expansion limits bound declared files, symlink targets and metadata; zero 
         ]
         assert test_zip_run(root, "exact-low.zip", "l-low", exact, 9u64)? == 0
         assert !std.sys.Fs.exists(std.path.join(root, "l-low"))?
-        let exact_ok: Vec<TestEntry> = [
-            test_dir("Candidate.app/"),
-            test_regular("Candidate.app/ten", "0123456789"),
-        ]
-        assert test_zip_run(root, "exact.zip", "l-ok", exact_ok, 10u64)? == 1
+        assert test_zip_run(root, "exact.zip", "l-ok", exact, 10u64)? == 1
         assert std.sys.Fs.read_text(std.path.join(root, "l-ok/Candidate.app/ten"))? == "0123456789"
 
-        let zero: Vec<TestEntry> = [
-            test_dir("Candidate.app/"),
-            test_regular("Candidate.app/ten", "0123456789"),
-        ]
-        assert test_zip_run(root, "zero.zip", "l-zero", zero, 0u64)? == 0
+        assert test_zip_run(root, "zero.zip", "l-zero", exact, 0u64)? == 0
         assert !std.sys.Fs.exists(std.path.join(root, "l-zero"))?
 
-        let link_small: Vec<TestEntry> = [
+        let link: Vec<TestEntry> = [
             test_dir("Candidate.app/"),
             test_link("Candidate.app/link", "abc"),
         ]
-        assert test_zip_run(root, "linksmall.zip", "l-linksmall", link_small, 2u64)? == 0
-        let link_exact: Vec<TestEntry> = [
-            test_dir("Candidate.app/"),
-            test_link("Candidate.app/link", "abc"),
-        ]
-        assert test_zip_run(root, "linkexact.zip", "l-linkexact", link_exact, 3u64)? == 1
+        assert test_zip_run(root, "linksmall.zip", "l-linksmall", link, 2u64)? == 0
+        assert test_zip_run(root, "linkexact.zip", "l-linkexact", link, 3u64)? == 1
         assert std.sys.Fs.read_link(std.path.join(root, "l-linkexact/Candidate.app/link"))? == "abc"
 
         let meta_counted: Vec<TestEntry> = [
@@ -464,13 +442,7 @@ test "expansion limits bound declared files, symlink targets and metadata; zero 
             test_regular("Candidate.app/a", "z"),
         ]
         assert test_zip_run(root, "metacount.zip", "l-meta-low", meta_counted, 4u64)? == 0
-        let meta_counted_ok: Vec<TestEntry> = [
-            test_dir("Candidate.app/"),
-            test_dir("__MACOSX/"),
-            test_regular("__MACOSX/meta", "1234"),
-            test_regular("Candidate.app/a", "z"),
-        ]
-        assert test_zip_run(root, "metacount2.zip", "l-meta-ok", meta_counted_ok, 5u64)? == 1
+        assert test_zip_run(root, "metacount2.zip", "l-meta-ok", meta_counted, 5u64)? == 1
         assert !std.sys.Fs.exists(std.path.join(root, "l-meta-ok/__MACOSX"))?
     }
 }
@@ -509,7 +481,6 @@ test "destination, input fd and malformed archive failures return zero without p
         assert extract(raw, std.path.join(root, ".."), 1_000_000u64) == 0
         assert extract(raw, std.path.join(root, "bad\nname"), 1_000_000u64) == 0
         assert extract(-1i32, std.path.join(root, "negative"), 1_000_000u64) == 0
-        assert extract(raw, std.path.join(root, "no-limit"), 0u64) == 0
 
         let empty = std.path.join(root, "empty.zip")
         std.sys.Fs.write(empty, [])?

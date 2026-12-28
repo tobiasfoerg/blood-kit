@@ -1,15 +1,4 @@
-/// macOS-only Blood Glass package: controls, system preferences and the
-/// read-only AppKit host integration in one `glass` namespace.
-///
-/// `macos_native.blood` binds AppKit/Foundation selectors directly in Blood
-/// with no C/Objective-C source and no exported service C ABI: `MacHost` is a
-/// Blood service, `GlassMacLive` provides it, and the public `GlassMac` bundle
-/// keeps `needs/provide { glass.GlassMac }` wiring. The bridge only reads the
-/// current appearance, accessibility display options, and six independent
-/// system colors under one captured effective appearance, and posts one-byte
-/// wakeups through a private self-pipe when AppKit notifications fire. Nothing
-/// in this package writes user defaults, changes system settings, opens a
-/// window by itself, or stores preferences globally.
+/// Glass controls and read-only AppKit integration for macOS.
 Package {
     name: "glass"
     src: "."

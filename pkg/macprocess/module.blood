@@ -4,8 +4,8 @@ namespace macprocess
 /// identity, private-tree cleanup and one-shot health socket operations.
 ///
 /// No helper-only state, privileged installation paths or shell commands live
-/// here. Every pointer return is a non-negative `u64` handle with `0` as NULL;
-/// callers own returned descriptors and release them on every exit path.
+/// here. Raw `u64` handles use zero for NULL; typed pointers and C strings
+/// use `Option` when nullable. Callers must close owned descriptors on every exit.
 pub shareable extern service Darwin {
     // libc / libSystem
     priv fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"

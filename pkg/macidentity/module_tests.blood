@@ -480,8 +480,10 @@ test "public identity and helper entry points fail closed for synthetic unsafe l
         let linked_helper = std.r#test.TempDir.join(td, "LinkedHelper")?
         std.sys.Fs.symlink(helper, linked_helper)?
         assert helper_identity(linked_helper, team) == 0i32
-        let nolink = std.path.join(app, "Contents/MacOS/Sample")
-        write_text(nolink, "not a mach-o")?
-        assert identity(app, bundle, team, 42u64) == 0i32
+        // The unsigned helper stops identity() before it reaches the app executable.
+        let executable = std.path.join(app, "Contents/MacOS/Sample")
+        write_text(executable, "not a mach-o")?
+        make_executable(executable)?
+        assert !validate_macho_file(executable, true)
     }
 }

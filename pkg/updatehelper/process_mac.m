@@ -18,9 +18,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern int32_t kit_update_identity(const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+extern int32_t bloods_update_identity(const uint8_t *, uint64_t, const uint8_t *, uint64_t,
                                    const uint8_t *, uint64_t, uint64_t);
-extern int32_t kit_update_helper_identity(const uint8_t *, uint64_t, const uint8_t *, uint64_t);
+extern int32_t bloods_update_helper_identity(const uint8_t *, uint64_t, const uint8_t *, uint64_t);
 
 #define BYTES(s) (const uint8_t *)(s).UTF8String, (uint64_t)[(s) lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
 static NSString *string(const uint8_t *p, uint64_t n) {
@@ -67,7 +67,7 @@ static int lockPath(NSString *path, BOOL directory, BOOL personal) {
 }
 
 // Require the app to choose an existing private parent. Never chmod existing paths.
-int32_t kit_update_lock(const uint8_t *p, uint64_t n) {
+int32_t bloods_update_lock(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
         NSString *path = string(p,n);
         if (!absolute(path)) return -1;
@@ -83,7 +83,7 @@ int32_t kit_update_lock(const uint8_t *p, uint64_t n) {
     }
 }
 
-void kit_update_close(int32_t fd) { if (fd >= 0) close(fd); }
+void bloods_update_close(int32_t fd) { if (fd >= 0) close(fd); }
 
 static int exchange(NSString *a, NSString *b, int left, int right) {
     if (!absolute(a) || !absolute(b) || !same(left,a) || !same(right,b)) return 0;
@@ -195,14 +195,14 @@ static BOOL runningMatches(pid_t pid, NSString *binary) {
     return ok && [live[key] isEqual:file[key]];
 }
 
-int32_t kit_update_current(const uint8_t *p, uint64_t n) {
+int32_t bloods_update_current(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
         NSString *app = string(p,n);
         return absolute(app) && runningMatches(getpid(),executable(app));
     }
 }
 
-int32_t kit_update_image(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t count) {
+int32_t bloods_update_image(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t count) {
     @autoreleasepool {
         NSString *app = string(p,n);
         if (!absolute(app) || !out || count != 20) return 0;
@@ -220,7 +220,7 @@ int32_t kit_update_image(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t co
     }
 }
 
-int32_t kit_update_version(const uint8_t *p, uint64_t n, const uint8_t *v, uint64_t vn) {
+int32_t bloods_update_version(const uint8_t *p, uint64_t n, const uint8_t *v, uint64_t vn) {
     @autoreleasepool {
         NSString *app = string(p,n), *version = string(v,vn);
         if (!absolute(app) || !version) return 0;
@@ -233,7 +233,7 @@ int32_t kit_update_version(const uint8_t *p, uint64_t n, const uint8_t *v, uint6
 
 // Remove only a known offer directory. Refuse symlinks, arbitrary descendants,
 // paths outside the private store, and non-canonical names.
-int32_t kit_update_cleanup(const uint8_t *p, uint64_t n, const uint8_t *hash, uint64_t hn) {
+int32_t bloods_update_cleanup(const uint8_t *p, uint64_t n, const uint8_t *hash, uint64_t hn) {
     @autoreleasepool {
         NSString *root = string(p,n), *leaf = string(hash,hn);
         if (!absolute(root) || hn != 64 || !leaf ||
@@ -248,7 +248,7 @@ int32_t kit_update_cleanup(const uint8_t *p, uint64_t n, const uint8_t *hash, ui
 }
 
 // Retry a rejected or interrupted handoff from the authenticated ZIP only.
-int32_t kit_update_reset(const uint8_t *p, uint64_t n) {
+int32_t bloods_update_reset(const uint8_t *p, uint64_t n) {
     @autoreleasepool {
         NSString *dir = string(p,n);
         if (!absolute(dir) || dir.lastPathComponent.length != 64) return 0;
@@ -267,13 +267,13 @@ static void reapLater(pid_t child) {
 }
 
 // The signed old UI retains its lock until the helper confirms it inherited it.
-int32_t kit_update_handoff(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn,
+int32_t bloods_update_handoff(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn,
                            int32_t lock, const uint8_t *ticket, uint64_t length) {
     @autoreleasepool {
         NSString *app = string(p,n);
         if (!absolute(app) || !runningMatches(getpid(),executable(app)) || !ticket || !length || length > 65536) return 0;
         NSString *tool = helper(app);
-        if (kit_update_helper_identity(BYTES(tool),team,tn) != 1) return 0;
+        if (bloods_update_helper_identity(BYTES(tool),team,tn) != 1) return 0;
         pid_t child = 0;
         int fd = spawnPeer(tool,"--blood-update-supervisor",lock,&child);
         if (fd < 0) return 0;
@@ -287,7 +287,7 @@ int32_t kit_update_handoff(const uint8_t *p, uint64_t n, const uint8_t *team, ui
     }
 }
 
-uint64_t kit_update_receive(uint8_t *bytes, uint64_t limit) {
+uint64_t bloods_update_receive(uint8_t *bytes, uint64_t limit) {
     uint64_t n = 0;
     pid_t peer = 0;
     socklen_t len = sizeof peer;
@@ -321,7 +321,7 @@ static BOOL waitExit(int q, pid_t pid, int seconds) {
         !(ev.flags & EV_ERROR) && (ev.fflags & NOTE_EXIT);
 }
 
-int32_t kit_update_authorize(const uint8_t *p, uint64_t n, const uint8_t *s, uint64_t sn,
+int32_t bloods_update_authorize(const uint8_t *p, uint64_t n, const uint8_t *s, uint64_t sn,
                              const uint8_t *r, uint64_t rn, const uint8_t *team, uint64_t tn,
                              const uint8_t *cli, uint64_t cn, const uint8_t *guard, uint64_t gn) {
     @autoreleasepool {
@@ -333,8 +333,8 @@ int32_t kit_update_authorize(const uint8_t *p, uint64_t n, const uint8_t *s, uin
             ![other hasPrefix:[root stringByAppendingString:@"/"]] ||
             !same(StoreLock,root) || flock(StoreLock,LOCK_EX|LOCK_NB) ||
             !runningMatches(parent,executable(installed)) || !runningMatches(getpid(),helper(installed)) ||
-            kit_update_helper_identity(BYTES(helper(installed)),team,tn) != 1 ||
-            kit_update_helper_identity(BYTES(helper(other)),team,tn) != 1) return 0;
+            bloods_update_helper_identity(BYTES(helper(installed)),team,tn) != 1 ||
+            bloods_update_helper_identity(BYTES(helper(other)),team,tn) != 1) return 0;
         previous = lockPath(installed,YES,NO);
         candidate = lockPath(other,YES,NO);
         struct stat a,b;
@@ -359,13 +359,13 @@ int32_t kit_update_authorize(const uint8_t *p, uint64_t n, const uint8_t *s, uin
     }
 }
 
-int32_t kit_update_wait(void) {
+int32_t bloods_update_wait(void) {
     if (parentQueue < 0 || !signalByte(Control,'R') || !expectByte(Control,'G',10000)) return 0;
     close(Control);
     return waitExit(parentQueue,parent,60);
 }
 
-int32_t kit_update_exchange(int32_t restore) {
+int32_t bloods_update_exchange(int32_t restore) {
     @autoreleasepool {
         return exchange(installed,other,restore ? candidate : previous,restore ? previous : candidate);
     }
@@ -383,7 +383,7 @@ static BOOL stopChild(pid_t child) {
     return waitpid(child,NULL,0) == child;
 }
 
-void kit_update_reap(int32_t fd, int32_t child) {
+void bloods_update_reap(int32_t fd, int32_t child) {
     close(fd);
     if (child <= 1) return;
     pid_t state;
@@ -396,13 +396,13 @@ void kit_update_reap(int32_t fd, int32_t child) {
 
 // Blood's synchronous DNS call runs in a short-lived instance of the same
 // signed helper. Only the creating process owns this child and socket.
-int32_t kit_update_resolve(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn,
+int32_t bloods_update_resolve(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn,
                            const uint8_t *host, uint64_t hn, int32_t *pair, uint64_t count) {
     @autoreleasepool {
         NSString *app = string(p,n);
         if (!absolute(app) || count != 2 || !hn || hn > 253 || !host || !pair) return 0;
         NSString *tool = helper(app);
-        if (kit_update_helper_identity(BYTES(tool),team,tn) != 1) return 0;
+        if (bloods_update_helper_identity(BYTES(tool),team,tn) != 1) return 0;
         pid_t child;
         int fd = spawnPeer(tool,"--blood-update-dns",-1,&child);
         if (fd < 0) return 0;
@@ -414,7 +414,7 @@ int32_t kit_update_resolve(const uint8_t *p, uint64_t n, const uint8_t *team, ui
     int yes = 1;
     if (setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof yes) ||
         send(fd,request,sizeof hn+hn,MSG_DONTWAIT) != (ssize_t)(sizeof hn+hn)) {
-        kit_update_reap(fd,child); return 0;
+        bloods_update_reap(fd,child); return 0;
         }
         pair[0] = fd;
         pair[1] = child;
@@ -422,11 +422,11 @@ int32_t kit_update_resolve(const uint8_t *p, uint64_t n, const uint8_t *team, ui
     }
 }
 
-int32_t kit_update_answer(const uint8_t *data, uint64_t n) {
+int32_t bloods_update_answer(const uint8_t *data, uint64_t n) {
     return n && n < 4096 && transfer(Control,(void *)data,n,YES,millis()+1000);
 }
 
-int32_t kit_update_read(int32_t fd, uint8_t *bytes, uint64_t n, int32_t ms) {
+int32_t bloods_update_read(int32_t fd, uint8_t *bytes, uint64_t n, int32_t ms) {
     if (!n || n > 4096 || ms < 0 || ms > 50) return -1;
     struct pollfd p = {fd,POLLIN,0};
     int rc = poll(&p,1,ms);
@@ -436,7 +436,7 @@ int32_t kit_update_read(int32_t fd, uint8_t *bytes, uint64_t n, int32_t ms) {
     return (got < 0 && (errno == EAGAIN || errno == EINTR)) ? -2 : (int32_t)got;
 }
 
-int32_t kit_update_launch(uint64_t timeout_ms) {
+int32_t bloods_update_launch(uint64_t timeout_ms) {
     @autoreleasepool {
         if (!installed || timeout_ms < 1000 || timeout_ms > 300000) return -1;
         NSString *binary = executable(installed);
@@ -463,14 +463,14 @@ static int32_t releasePeer(int store) {
     return sent;
 }
 
-int32_t kit_update_commit(void) { return releasePeer(StoreLock); }
+int32_t bloods_update_commit(void) { return releasePeer(StoreLock); }
 
 static BOOL healthExchange(void) {
     return signalByte(Control,'H') && expectByte(Control,'C',60000) &&
         signalByte(Control,'A') && expectByte(Control,'U',5000);
 }
 
-int32_t kit_update_ack(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn) {
+int32_t bloods_update_ack(const uint8_t *p, uint64_t n, const uint8_t *team, uint64_t tn) {
     @autoreleasepool {
         if (![NSProcessInfo.processInfo.arguments containsObject:@"--blood-update-health"]) return 0;
         // Claim the inherited socket before inspecting it. Even on failure,
@@ -483,7 +483,7 @@ int32_t kit_update_ack(const uint8_t *p, uint64_t n, const uint8_t *team, uint64
         pid_t peer = 0;
         socklen_t len = sizeof peer;
         if (getsockopt(Control,SOL_LOCAL,LOCAL_PEERPID,&peer,&len) || peer != getppid() ||
-            !runningMatches(peer,tool) || kit_update_helper_identity(BYTES(tool),team,tn) != 1) return -1;
+            !runningMatches(peer,tool) || bloods_update_helper_identity(BYTES(tool),team,tn) != 1) return -1;
         if (fcntl(Control,F_SETFD,FD_CLOEXEC)) return -1;
         BOOL ok = healthExchange();
         close(Control);

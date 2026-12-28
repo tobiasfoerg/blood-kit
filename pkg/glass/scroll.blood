@@ -71,9 +71,9 @@ pub fn reveal<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
     moved
 }
 
-/// Reveal `id` and queue it for focus on the next `Scene.step*`. Clears any
-/// previous focused control first so a successful reveal transfers focus
-/// cleanly. Returns true when the focus request was queued.
+/// Return true if the enabled target is visible or could be revealed.
+/// If it already has focus, leave focus alone. Otherwise clear the previous
+/// focus and queue the target for the next `Scene.step*`.
 pub fn reveal_focus_to<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
     if id.is_none() { return false }
     let .Some(right) = w.authority.right(id.bits) else { return false }
