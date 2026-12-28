@@ -1,0 +1,29 @@
+{
+  "baseline": "v0.1.0",
+  "components": {
+    "glass": {
+      "inherits": true,
+      "paths": [
+        "pkg/glass",
+        "apps/glass-starter",
+        "apps/glass-showcase",
+        "apps/settings-mock",
+        "tests/glass_subscription"
+      ],
+      "depends": []
+    },
+    "updater": {
+      "inherits": true,
+      "paths": [
+        "pkg/updater",
+        "pkg/updatehelper",
+        "pkg/macarchive",
+        "pkg/macidentity",
+        "pkg/macprocess",
+        "apps/update-helper",
+        "tests/updater_consumer"
+      ],
+      "depends": []
+    }
+  }
+}

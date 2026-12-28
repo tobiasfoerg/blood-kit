@@ -20,7 +20,8 @@ run `blood run glass_starter.main -- --smoke`. With cached dependencies use
 For a working example, copy the `.blood` sources from
 [glass-starter](../../apps/glass-starter/) into `app/` and use the manifests
 below. In an existing app, keep your own name, entry and workspace members.
-Use the full reviewed commit in place of `REV`.
+Use the reviewed full commit behind `glass-vX.Y.Z` in place of `REV`.
+Until the first independent release, use the shared `v0.1.0` commit.
 
 Root `workspace.blood`:
 

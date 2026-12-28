@@ -13,7 +13,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Verify release ownership and single-component proposals
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -B releases/test_bloods.py
+          python3 -B releases/bloods.py check "$BASE"
+          python3 -B releases/bloods.py preview
       - name: Unpack verified Blood for macOS arm64
         env:
           SHA256: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
