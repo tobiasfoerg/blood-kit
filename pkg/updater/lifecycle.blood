@@ -31,6 +31,7 @@ priv struct Ticket {
     guard: str
     root: str
     previous: u64
+    checked_at: u64
     health_ms: u64
     maximum: u64
     key: str
@@ -42,22 +43,27 @@ priv struct Ticket {
     after: str
 }
 
-priv fn ticket(a: App, u: Update) -> str needs { Native } fails { Error } {
+priv fn ticket(a: App, u: Update, now: u64) -> str needs { Native } fails { Error } {
     std.json.encode(Ticket {
         bundle: a.bundle.clone(), app: a.trust.app_id.clone(), team: a.team.clone()
         cli: a.cli.clone(), guard: a.service_lock.clone(), root: a.trust.root.clone()
-        previous: a.installed, health_ms: a.health_ms, maximum: a.trust.maximum
+        previous: a.installed, checked_at: now, health_ms: a.health_ms, maximum: a.trust.maximum
         key: std.enc.hex_32(a.trust.public_key), origin: u.origin(), dev: u.channel == .Dev
         raw: std.json.encode(u.data), signature: std.enc.hex_str(u.signature)
-        before: std.enc.hex_32(image(a.bundle)?), after: std.enc.hex_32(image(candidate(a, u)?)?)
+        before: std.enc.hex_32(image(a.bundle)?), after: std.enc.hex_32(image(candidate(directory(a.trust, u)?))?)
     })
 }
 
 priv fn transaction(a: App, u: Update) -> Record needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if u.build() <= a.installed { fail Error.StaleBuild }
-    let tx = Record { previous: a.installed, candidate: u.build(), phase: .Prepared, offer: u.fingerprint,
-        site: site(a), before: [0u8; 32], after: [0u8; 32] }
-    if load(store(a.trust))? is .Some(old) {
+    prepare_transaction(store(a.trust), site(a), a.installed, u)?
+}
+
+priv fn prepare_transaction(root: str, location: [u8; 32], installed: u64, u: Update)
+    -> Record needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if u.build() <= installed { fail Error.StaleBuild }
+    let tx = Record { previous: installed, candidate: u.build(), phase: .Prepared, offer: u.fingerprint,
+        site: location, before: [0u8; 32], after: [0u8; 32] }
+    if load(root)? is .Some(old) {
         if pending_phase(old.phase) { fail Error.Conflict }
         if !valid(old, tx) { fail Error.StaleBuild }
     }
@@ -65,13 +71,13 @@ priv fn transaction(a: App, u: Update) -> Record needs { std.sys.Fs } fails { Er
 }
 
 /// Called only after an online final check matched the exact displayed offer.
-priv fn handoff(a: App, u: Update, lock: i32, lifecycle: |Event| -> ServiceState)
+priv fn handoff(a: App, u: Update, lock: i32, now: u64, lifecycle: |Event| -> ServiceState)
     -> Outcome needs { Native, std.sys.Fs } fails { Error, std.sys.IoError } {
     let _ = transaction(a, u)?
     if !valid_app(a) { fail Error.InvalidIdentity }
     if lifecycle(.CanQuit) == .Busy { return .Busy }
     unpack(a, u)?
-    let plan = ticket(a, u)?
+    let plan = ticket(a, u, now)?
     let service = lifecycle(.Quiesce)
     if service == .Busy {
         if !finish_service(.CancelPause, lifecycle) { return .ServicePending }
@@ -87,7 +93,11 @@ priv fn handoff(a: App, u: Update, lock: i32, lifecycle: |Event| -> ServiceState
 }
 
 priv fn site(a: App) -> [u8; 32] {
-    std.crypto.sha256("${a.team}:${a.trust.app_id}:${a.bundle}")
+    site_hash(a.team, a.trust.app_id, a.bundle)
+}
+
+priv fn site_hash(team: str, app_id: str, bundle: str) -> [u8; 32] {
+    std.crypto.sha256("$team:$app_id:$bundle")
 }
 
 /// Decide only from a verified running image and its canonical install site.
