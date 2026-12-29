@@ -35,12 +35,15 @@ alone does not change the workspace's external dependencies.
 
 ## Preview and review
 
-From a clean full checkout with tags, run:
+Use Bash 3.2+, Git, jq 1.7+ and standard shell utilities from the checkout
+root. The planner needs full history and tags and runs before any Blood build.
+For a local preview with a fresh staging directory:
 
 ```sh
-python3 -B releases/test_bloods.py
-python3 -B releases/bloods.py preview
-python3 -B releases/bloods.py stage target/proposals
+bash releases/test_bloods.sh
+bash releases/bloods.sh preview
+mkdir -p target
+bash releases/bloods.sh stage target/proposals
 ```
 
 `stage` and `check BASE_SHA` require a clean checkout. Use the full base
@@ -100,7 +103,7 @@ Set `component` to the approved component ID and `version` to `X.Y.Z`.
 
 ```sh
 git switch --detach "$sha"
-python3 -B ci/checks.py release "$component" "$version" "$sha"
+bash ci/checks.sh release "$component" "$version" "$sha"
 ```
 
 The verifier requires a full 40-character SHA on the first-parent history of

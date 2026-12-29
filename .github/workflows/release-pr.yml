@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Stage proposals from reviewed main
-        run: python3 -B releases/bloods.py stage "$RUNNER_TEMP/proposals"
+        run: bash releases/bloods.sh stage "$RUNNER_TEMP/proposals"
       - name: Open one PR per component without replacing existing reviews
         shell: bash
         env:

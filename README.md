@@ -49,13 +49,13 @@ while porting. The Blood packages have a new API and build system.
 
 ## Check Bloods
 
-Use macOS 15+ with Xcode Command Line Tools. The workspace pins Blood
+Use macOS 15+ with Xcode Command Line Tools, Bash, Git and jq. The workspace pins Blood
 0.0.25. Run these checks sequentially from the repository root:
 
 ```sh
-python3 -B ci/test_checks.py
-python3 -B releases/test_bloods.py
-python3 -B releases/bloods.py preview
+bash ci/test_checks.sh
+bash releases/test_bloods.sh
+bash releases/bloods.sh preview
 blood --version
 blood pkg fetch
 blood --frozen pkg lock
@@ -96,7 +96,7 @@ only. Keep signing keys, service credentials and publication out of it.
   builds, smokes and the three independent Git consumers.
 - **Glass examples and guide:** Settings Mock depends directly on Glass
   and UI. When a PR only modifies starter or showcase sources or the Glass
-  guide on the [allowlist](ci/checks.py), CI skips the second, optimized
+  guide on the [allowlist](ci/checks.sh), CI skips the second, optimized
   run of the Settings Mock tests. They still run in the workspace, and
   the mock still builds. In a local Blood 0.0.24
   comparison, the optimized apps and fixtures pass took 18.45 s for all 36
