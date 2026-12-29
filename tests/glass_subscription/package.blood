@@ -1,6 +1,7 @@
 // Headless, process-local AppKit subscription tests.
 Package {
     name: "glass_subscription"
+    version: "0.2.0"
     src: "."
     deps: [
         Dep { name: "glass", allow_ffi: true }

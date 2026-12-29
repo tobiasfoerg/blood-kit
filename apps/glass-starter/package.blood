@@ -1,5 +1,6 @@
 Package {
     name: "glass-starter"
+    version: "0.2.0"
     entry: "glass_starter.main"
     deps: [
         Dep { name: "glass", allow_ffi: true }
