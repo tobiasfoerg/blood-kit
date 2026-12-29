@@ -1,4 +1,4 @@
-# Updater for Blood 0.0.25
+# Updater for Blood 0.0.26
 
 Experimental updater for macOS 15+ arm64 applications. **Keep Sparkle in
 production.** Blood TLS and cryptography are unaudited. A passing local test
@@ -43,7 +43,7 @@ use the grants in each and name only its own member.
 
 ```blood
 Workspace {
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     members: ["app"]
     grants: [
         Grant { via: ["updater", "macidentity"], allow_ffi: true }
