@@ -1,6 +1,7 @@
 /// Glass controls and read-only AppKit integration for macOS.
 Package {
     name: "glass"
+    version: "0.2.0"
     src: "."
     deps: [
         Dep { name: "motion", source: .Blood }

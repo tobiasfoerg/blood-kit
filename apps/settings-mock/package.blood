@@ -1,5 +1,6 @@
 Package {
     name: "settings-mock"
+    version: "0.2.0"
     entry: "settings_mock.main"
     deps: [
         Dep { name: "glass", allow_ffi: true }
