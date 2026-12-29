@@ -1,7 +1,7 @@
 # Bloods
 
 Glass builds macOS settings windows. Updater is an experimental update client
-with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.25.
+with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.26.
 
 ## Build a Settings window
 
@@ -50,7 +50,7 @@ while porting. The Blood packages have a new API and build system.
 ## Check Bloods
 
 Use macOS 15+ with Xcode Command Line Tools, Bash, Git and jq. The workspace pins Blood
-0.0.25. Run these checks sequentially from the repository root:
+0.0.26. Run these checks sequentially from the repository root:
 
 ```sh
 bash ci/test_checks.sh

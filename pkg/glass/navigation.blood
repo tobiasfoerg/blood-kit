@@ -190,7 +190,7 @@ pub fn Composition.clear_and_focus<Msg>(c: Composition, mut field: ui.TextField,
 /// owns the `TextField` and routes changes through `composition.edit` and
 /// `composition.clear`. Selection messages always carry source
 /// indices. The selected index is never changed just because filtering hides it.
-pub fn navigation<Msg: std.Clone>(
+pub fn navigation<Msg: std.Clone + std.Storable>(
     mut v: ui.View<Msg>,
     key: str,
     p: Prefs,
@@ -208,7 +208,7 @@ pub fn navigation<Msg: std.Clone>(
 
 /// Symbols follow the source order, even while search hides some destinations.
 /// An empty symbol array explicitly requests the plain navigation layout and IDs.
-pub fn settings_navigation<Msg: std.Clone>(
+pub fn settings_navigation<Msg: std.Clone + std.Storable>(
     mut v: ui.View<Msg>, key: str, p: Prefs, items: [Item], symbols: [str],
     selected: u64, query: ui.TextField, composition: Composition,
     query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,
@@ -224,7 +224,7 @@ pub fn settings_navigation<Msg: std.Clone>(
 
 /// Like settings_navigation with a scrolling header and custom decorative
 /// tiles. `breaks` and `icon` use source positions, not filtered indices.
-pub fn grouped_navigation<Msg: std.Clone>(
+pub fn grouped_navigation<Msg: std.Clone + std.Storable>(
     mut v: ui.View<Msg>, key: str, p: Prefs, items: [Item],
     selected: u64, query: ui.TextField, composition: Composition,
     query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,
@@ -238,7 +238,7 @@ pub fn search_clear_id(search_row: ui.Id) -> ui.Id {
     search_row.child("accessories").child("clear").child("action")
 }
 
-priv fn navigation_view<Msg: std.Clone>(
+priv fn navigation_view<Msg: std.Clone + std.Storable>(
     mut v: ui.View<Msg>, key: str, p: Prefs, label: str, items: [Item], settings: bool,
     selected: u64, query: ui.TextField, composition: Composition,
     query_msg: |move ui.FieldChange| -> Msg, move clear_msg: Msg, select_msg: |u64| -> Msg,

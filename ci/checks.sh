@@ -108,7 +108,7 @@ versions() (
     done
     for dir in . apps/*/ pkg/*/ tests/*/; do
         active=$(cd "$dir" && blood --version) || return
-        [[ $active == 'blood 0.0.25 '* ]] || { reject "wrong Blood version in $dir"; return 1; }
+        [[ $active == 'blood 0.0.26 '* ]] || { reject "wrong Blood version in $dir"; return 1; }
     done
 )
 
@@ -129,7 +129,7 @@ verify() {
     fi
     if [[ $event == release ]]; then revision="$component-v$version"; fi
     report "| $revision · $coverage | — | \`$sha\` |"
-    suite 'Blood 0.0.25 in root and members' versions
+    suite 'Blood 0.0.26 in root and members' versions
     suite Dependencies blood pkg fetch
     suite 'Unchanged checkout after fetch' clean
     suite 'Frozen lock' blood --frozen pkg lock

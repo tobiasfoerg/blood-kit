@@ -151,7 +151,7 @@ priv fn logical_tabs(decl: ui.engine.Decl, authority: ui.authority.ControlRegist
         let decorative = false
         while mark_ix < decl.marks.len() && decl.marks[mark_ix].node.to_u64() == i {
             let m = decl.marks[mark_ix]
-            if m.draggable || m.input_handler { candidate = true }
+            if m.draggable || m.input_mask != 0u16 { candidate = true }
             if m.decorative { decorative = true }
             if i >= disabled_until && (m.flags & ui.DISABLED) != 0 {
                 disabled_until = decl.end[i].to_u64()

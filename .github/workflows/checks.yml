@@ -31,13 +31,13 @@ jobs:
       - name: Unpack verified Blood for macOS arm64
         id: toolchain
         env:
-          SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          SHA256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           archive="$RUNNER_TEMP/blood.tar.gz"
           curl --fail --location --proto '=https' --proto-redir '=https' --silent --show-error \
-            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz -o "$archive"
+            https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz -o "$archive"
           printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"

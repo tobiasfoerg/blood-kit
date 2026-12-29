@@ -41,12 +41,12 @@ priv fn uses_material(p: Prefs, layout: SettingsLayout) -> bool {
 
 /// Pass the same preferences and layout to the window and its settings page.
 /// Choose unified chrome before opening; the material width can change live.
-pub fn settings_window(p: Prefs, layout: SettingsLayout, initial: ui.app.Size) -> ui.app.WindowSpec {
+pub fn settings_window(p: Prefs, layout: SettingsLayout, initial: ui.Size) -> ui.app.WindowSpec {
     let width = if uses_material(p, layout) { layout.sidebar } else { 0.0 }
     ui.app.WindowSpec {
         kind: .Standard {
             initial_size: initial
-            min: .Some(ui.app.Size.new(560.0, 360.0))
+            min: .Some(ui.Size.new(560.0, 360.0))
             toolbar: if p.unified { .Unified { sidebar_w: width } } else { .None }
         }
         theme: if p.dark { .Dark } else { .Light }

@@ -26,7 +26,7 @@ grants. Leave the historical root records frozen.
 
 Resolve the approved tag to its full commit and pin that SHA for every
 package in the component. Review package paths, revisions, hashes and grants
-in the consumer lock. Blood 0.0.25 reports `0.1.0` for the original manifests
+in the consumer lock. Blood 0.0.26 reports `0.1.0` for the original manifests
 without an explicit version. Each proposal writes the new version into all
 owned `package.blood` files, `releases/<id>/version.txt` and the component
 changelog. A matching `blood pkg info` version alone cannot identify the
@@ -96,7 +96,7 @@ actual pinned revisions again after publication.
 
 Use a fresh, unprivileged full clone of `https://github.com/tobiasfoerg/bloods.git`
 with current `origin/main` and all tags. Use an arm64 Mac and the same Blood
-0.0.25 archive and SHA-256 as [CI](../.github/workflows/checks.yml). Keep
+0.0.26 archive and SHA-256 as [CI](../.github/workflows/checks.yml). Keep
 the temp directory and any logs outside the clone. Obtain `sha` from the
 reviewed, merged version change and confirm it against the green main run.
 Set `component` to the approved component ID and `version` to `X.Y.Z`.

@@ -222,7 +222,7 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn spec(s: State) -> ui.app.WindowSpec {
-    let window = glass.settings_window(palette(s), layout(s), ui.app.Size.new(740.0, 624.0))
+    let window = glass.settings_window(palette(s), layout(s), ui.Size.new(740.0, 624.0))
     ui.app.WindowSpec { capacity: 1024, ..window }
 }
 

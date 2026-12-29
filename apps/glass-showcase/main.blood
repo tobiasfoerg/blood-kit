@@ -531,7 +531,7 @@ pub fn main() -> u8 {
 }
 
 priv fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let spec = glass.settings_window(s.prefs, glass.SettingsLayout {}, ui.app.Size.new(724.0, 628.0))
+    let spec = glass.settings_window(s.prefs, glass.SettingsLayout {}, ui.Size.new(724.0, 628.0))
     sh.window_with(ui.app.MAIN, "Glass Showcase", spec)
     glass.subscribe(mut sh, s.fd, .PrefsChanged)
 }

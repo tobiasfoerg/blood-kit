@@ -1,4 +1,4 @@
-# Glass for Blood 0.0.25
+# Glass for Blood 0.0.26
 
 Glass builds macOS settings windows with Blood `ui`. Your app handles messages
 and supplies `glass.Prefs` on each draw. Glass reads system preferences and
@@ -20,13 +20,19 @@ run `blood run glass_starter.main -- --smoke`. With cached dependencies use
 For a working example, copy the `.blood` sources from
 [glass-starter](../../apps/glass-starter/) into `app/` and use the manifests
 below. In an existing app, keep your own name, entry and workspace members.
-Use the reviewed full commit behind `glass-vX.Y.Z` in place of `REV`.
-Until the first independent release, use the shared `v0.1.0` commit.
+Use the reviewed full commit of a `glass-vX.Y.Z` release compatible with
+Blood 0.0.26 in place of `REV`. The shared `v0.1.0` predates these changes.
+Until a compatible release is available, use this workspace for offline tests.
+
+On 0.0.26, use `ui.Size` for window dimensions. Generic navigation wrappers
+need `Msg: std.Clone + std.Storable`. If you name `ui.doc.Selection` or
+`ui.tokens.Theme` directly, declare `ui.doc` or `ui.tokens` respectively
+as a direct `.Blood` dependency of your app.
 
 Root `workspace.blood`:
 
 ```blood
-Workspace { toolchain: "0.0.25", members: ["app"] }
+Workspace { toolchain: "0.0.26", members: ["app"] }
 ```
 
 `app/package.blood`:
@@ -81,7 +87,7 @@ forward_msg, nav, body)` with a stable page key and a per-window `History`.
 Set `p.unified` before opening. Pass the same `p` to the page and window:
 
 ```blood
-let spec = glass.settings_window(p, glass.SettingsLayout {}, ui.app.Size.new(724.0, 628.0))
+let spec = glass.settings_window(p, glass.SettingsLayout {}, ui.Size.new(724.0, 628.0))
 sh.window_with(ui.app.MAIN, "Settings", spec)
 ```
 
@@ -248,7 +254,7 @@ with `glass.` and direct `glass.GlassMac.snapshot(mut out)` calls with
 use `glass.starter` for a pure preview. Handle `Pick.Preview(index)` in
 exhaustive matches. `Picker.apply` returns true only for a committed change.
 
-`highlighted_text` paints a static fragment. Blood 0.0.25 draws an editable
+`highlighted_text` paints a static fragment. Blood 0.0.26 draws an editable
 field's selected range and IME clause with a fixed blue fill
 (`ui/slab/field.blood`). Glass cannot apply `highlight_rgb` to those ranges
 through this version's field style.
