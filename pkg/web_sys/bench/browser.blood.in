@@ -1,0 +1,45 @@
+namespace browser
+
+// Each operation consumes its result. Both paths use the same two input
+// variants and compare the complete output before returning a small token.
+priv fn operation(which: i32, second: bool) -> bool needs { web_sys.WebHost } fails { web_sys.HostError } {
+    match which {
+        0 => true,
+        1 => {
+            let url = web_sys.HostURL.new(if second { "https://EXAMPLE.org:443/b" } else { "https://EXAMPLE.org:443/a" })?
+            let origin = url.origin()?
+            let href = url.href()?
+            origin == "https://example.org" && href == (if second { "https://example.org/b" } else { "https://example.org/a" })
+        },
+        2 => {
+            let url = web_sys.HostURL.new("https://example.org/?tag=one")?
+            let params = url.search_params()?
+            let tag = params.get("tag")?
+            params.append("name", if second { "c d" } else { "a b" })?
+            let href = url.href()?
+            tag == .Some("one") && href == (if second { "https://example.org/?tag=one&name=c+d" } else { "https://example.org/?tag=one&name=a+b" })
+        },
+        3 => {
+            let headers = web_sys.HostHeaders.new()?
+            headers.set("X-Example", "  first  ")?
+            headers.append("x-example", if second { "third" } else { "second" })?
+            let value = headers.get("X-EXAMPLE")?
+            value == (if second { .Some("first, third") } else { .Some("first, second") })
+        },
+        4 => {
+            let encoder = web_sys.HostTextEncoder.new()?
+            let bytes = encoder.encode(if second { "b😀" } else { "a😀" })?
+            if second { std.bytes.eq(bytes, b"b\xf0\x9f\x98\x80") }
+            else { std.bytes.eq(bytes, b"a\xf0\x9f\x98\x80") }
+        },
+        _ => false,
+    }
+}
+
+@export("web_bench")
+pub fn bench(which: i32, variant: i32) -> i32 {
+    provide { WebImports, WasmWeb } {
+        if (try operation(which, variant == 1)) is .Ok(true) { return variant + 1 }
+        0
+    }
+}

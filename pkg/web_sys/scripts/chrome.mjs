@@ -29,7 +29,7 @@ function chrome() {
   return binary;
 }
 
-export async function inChrome(entry, files) {
+export async function inChrome(entry, files, paths = {}) {
   const binary = chrome();
   const fixtures = new Map([
     [
@@ -43,7 +43,7 @@ export async function inChrome(entry, files) {
   for (const file of [entry, ...files, "host/index.mjs", "host/generated.mjs"]) {
     fixtures.set(`/${file}`, [
       file.endsWith(".wasm") ? "application/wasm" : "text/javascript",
-      readFileSync(join(root, file)),
+      readFileSync(paths[file] ?? join(root, file)),
     ]);
   }
   const { promise, resolve, reject } = Promise.withResolvers();

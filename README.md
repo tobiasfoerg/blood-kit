@@ -7,6 +7,10 @@ with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.30
 Wasm bindings. See the [API matrix and roadmap](pkg/web_sys/SUPPORT.md) and
 [third-party notices](pkg/web_sys/THIRD_PARTY_NOTICES.md).
 
+For browser performance measurements, compare [Blood Wasm with direct
+JavaScript](pkg/web_sys/bench/README.md) or add [Rust `web-sys` as a third
+implementation](bench/browser-rust/README.md). Both benchmarks are optional.
+
 On Linux or macOS with Blood 0.0.30, Node 24, a Wasm linker and Chrome, run
 `bash ci/portable.sh` from a clean checkout. It tests portable packages in
 an isolated workspace in both native modes, checks binding drift, compares
