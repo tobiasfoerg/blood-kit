@@ -27,9 +27,11 @@ tar -xf "$tmp/examples.tar" -C "$tmp"
 # Both guides supply a Workspace. Only Glass also supplies the Package;
 # the updater examples keep the grants from their committed manifests.
 manifest() {
-  awk -v kind="$2" -v url="$url" -v rev="$rev" '
+  awk -v kind="$2" -v url="$url" -v rev="$rev" -v app="$app" '
     $1 == kind && $2 == "{" { active = 1 }
     active && $0 == "```" { found = 1; exit }
+    # The client now imports tls directly to select its provider.
+    active && app == "updater_consumer" && /via: \["updater", "tls"\]/ { next }
     active {
       sub(/"REV"/, "\"" rev "\"")
       if (match($0, /https:\/\/github\.com\/tobiasfoerg\/bloods\.git/))

@@ -9,11 +9,11 @@ priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
 
 priv fn root_der() -> Vec<u8> { hex(ROOT) }
 
-priv fn make_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+priv fn make_server() -> tls.Server needs { tls.Tls } fails { tls.ServerConfigError, tls.Error } {
     let raw_key: Vec<u8> = hex(KEY)
     let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
     std.crypto.Wipe.wipe_in_place(mut raw_key)
-    tls.TlsServer.from_config(tls.ServerConfig {
+    tls.Tls.open_server(tls.ServerConfig {
         identities: [tls.ServerIdentity { chain: [hex(LEAF)], key, names: ["example.test"] }],
         fallback: .Some(0),
         alpn: ["http/1.1"],
@@ -63,7 +63,7 @@ priv fn srv_read_request(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     deadline: u64,
-) -> (tls.io.Stream, Option<std.bytes.Bytes>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (tls.io.Stream, Option<std.bytes.Bytes>) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     loop (cur: tls.io.Stream = initial) {
         let (next, flow) = cur.read(mut buf)
@@ -89,7 +89,7 @@ priv fn srv_write_all(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     deadline: u64,
-) -> (tls.io.Stream, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (tls.io.Stream, bool) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop (cur: tls.io.Stream = initial, off: u64 = 0u64) {
         if off >= data.len() {
             if !cur.wants_write() { break (cur, true) }
@@ -125,7 +125,7 @@ priv fn server_run(
     expected_path: str,
     stall_ms: u64,
     expect_hs_fail: bool,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> str needs { std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let listener: std.os.Fd = std.os.from_raw(listener_raw)
     let accepted_res: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.Net.accept(listener)?)
@@ -163,19 +163,18 @@ priv fn server_run(
         return "server register failed"
     }
     let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
-    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try {
-        Result.Ok(make_server()?)
-    } catch { err => Result.Err(err) }
-    let srv: tls.TlsServer = match srv_res {
-        .Ok(value) => value,
-        .Err(_) => {
-            t_close_poll(mut poll)
-            std.sys.Net.close(fd) ?? ()
-            return "server config failed"
-        },
+    let configured: Option<tls.Server> = try make_server()
+    let .Some(srv) = configured else {
+        t_close_poll(mut poll)
+        std.sys.Net.close(fd) ?? ()
+        return "server config failed"
     }
-    let handshake: tls.io.Handshake = tls.io.Handshake.server_manual(srv, move fd, [7u8; 32])
-    srv.close()
+    let handshake = tls.io.Handshake.server_manual(srv, move fd, [7u8; 32]) catch { err => {
+        tls.Tls.close_server(move srv)
+        t_close_poll(mut poll)
+        return "server handshake setup failed: $err"
+    } }
+    tls.Tls.close_server(move srv)
     let events: Vec<std.sys.PollEvent> = []
     let opened: Result<tls.io.Stream, str> = loop (hs: tls.io.Handshake = handshake) {
         let advanced: Result<tls.io.Drive, tls.Error> = try {
@@ -278,7 +277,7 @@ priv fn run_get_at_simple(
     maximum: u64,
     timeout_ms: u64,
 ) -> (Result<Vec<u8>, TransportError>, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let (listener, port) = listen_loopback()?
     let raw: i32 = std.os.into_raw(move listener)
@@ -316,6 +315,7 @@ priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
 
 test "loopback HTTPS GET accepts bounded chunked and content-length responses" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -381,7 +381,7 @@ test "loopback HTTPS GET accepts bounded chunked and content-length responses" {
 }
 
 priv fn run_simple(response: str, path: str, maximum: u64, timeout_ms: u64) -> (Result<(), TransportError>, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let (res, msg) = run_get_at_simple(response, 0u64, false, "https://example.test", path, maximum, timeout_ms)?
     let mapped: Result<(), TransportError> = match res {
@@ -397,7 +397,7 @@ priv fn run_get_cancel(
     cancel_after_ms: u64,
     timeout_ms: u64,
 ) -> (Result<(), TransportError>, str, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.os.Libc, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let (listener, port) = listen_loopback()?
     let raw: i32 = std.os.into_raw(move listener)
@@ -431,6 +431,7 @@ priv fn run_get_cancel(
 
 test "validation rejects non-approved origins, paths, limits, timeouts and existing files" {
     provide {
+        tls.Disabled,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -525,6 +526,7 @@ test "validation rejects non-approved origins, paths, limits, timeouts and exist
 
 test "loopback TLS rejects wrong hostname and untrusted peer certificate" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -552,6 +554,7 @@ test "loopback TLS rejects wrong hostname and untrusted peer certificate" {
 
 test "loopback HTTPS rejects bad statuses, framing and encodings and bounds the body" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -637,6 +640,7 @@ test "loopback HTTPS rejects bad statuses, framing and encodings and bounds the 
 
 test "loopback HTTPS timeout, progress cancellation, ambient cancellation and DNS/connect errors" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -725,6 +729,7 @@ test "loopback HTTPS timeout, progress cancellation, ambient cancellation and DN
 
 test "to_file streams to a private file, reports progress, and removes partial files" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -867,6 +872,7 @@ test "dial attempts split the remaining deadline fairly" {
 
 test "loopback HTTPS dial falls back across DNS addresses" {
     provide {
+        std.os.Libc, tls.Unaudited,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Net.Live,
@@ -888,6 +894,7 @@ test "loopback HTTPS dial falls back across DNS addresses" {
 
 test "DNS answer arriving after the deadline fails Timeout" {
     provide {
+        tls.Disabled,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,

@@ -1,4 +1,4 @@
-# Updater for Blood 0.0.26
+# Updater for Blood 0.0.30
 
 Experimental updater for macOS 15+ arm64 applications. **Keep Sparkle in
 production.** Blood TLS and cryptography are unaudited. A passing local test
@@ -37,20 +37,25 @@ Dep {
 }
 ```
 
-Use these grants in the root `workspace.blood`. For a shared workspace,
-include both `"app"` and `"helper"` in `members`. For separate workspaces,
-use the grants in each and name only its own member.
+The client also imports `Dep { name: "tls", source: .Blood, caps: [.Fs] }`
+to select its TLS provider. Use `tls.Disabled` for offline checks. The
+experimental `tls.Unaudited` backend is for testing only.
+
+These are the standalone helper grants. In the client workspace omit the
+`["updater", "tls"]` grant because the app imports `tls` directly. Keep
+the `tls.io` grant. A shared workspace uses the client grants and lists
+both `"app"` and `"helper"` in `members`.
 
 ```blood
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     members: ["app"]
     grants: [
-        Grant { via: ["updater", "macidentity"], allow_ffi: true }
-        Grant { via: ["updater", "macarchive"], allow_ffi: true }
-        Grant { via: ["updater", "macprocess"], allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
-        Grant { via: ["updater", "tls"], caps: [.Fs] }
-        Grant { via: ["updater", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["updater", "macidentity"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macidentity" }, allow_ffi: true }
+        Grant { via: ["updater", "macarchive"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macarchive" }, allow_ffi: true }
+        Grant { via: ["updater", "macprocess"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macprocess" }, allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
+        Grant { via: ["updater", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["updater", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -71,7 +76,8 @@ Dep {
 
 Run `blood pkg lock` at the workspace root. Read environment values
 and build `App` before the fork. Provide `updater.Mac` alongside `std.sys.Host`
-and `std.tasks.PoolTasks` at the root. Use `needs { updater.Native }` in
+and `std.tasks.PoolTasks` at the root with your TLS provider. Include
+`updater.Native` and `tls.Tls` in the effects of
 the worker, as in the
 [offline consumer](../../tests/updater_consumer/main.blood). Keep `std.sys.Env`
 and UI calls out of that worker. Forward progress and decisions over channels.
