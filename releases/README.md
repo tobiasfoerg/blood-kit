@@ -1,5 +1,10 @@
 # Component releases
 
+`router-vX.Y.Z` covers `pkg/router` and starts without an inherited version.
+Changes to `web_sys` require router review and a fresh paired Git test.
+Only direct router changes advance its version. Pin both packages at the
+reviewed router commit and retain both licenses and the Web API notices.
+
 `web_sys-vX.Y.Z` covers the entire `pkg/web_sys` source tree, including
 host files, examples, benchmarks, IDL, licenses and notices. It starts
 without an inherited version. The first feature proposes 0.1.0; the planner

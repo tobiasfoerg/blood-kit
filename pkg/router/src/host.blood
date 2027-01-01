@@ -1,0 +1,147 @@
+namespace router
+
+priv enum HostLabel {
+    Static(str),
+    Param(str),
+    Wildcard(str),
+}
+
+priv struct HostPattern {
+    priv constrained: bool = true,
+    priv scheme: str = "",
+    priv port: Option<u16> = .None,
+    priv labels: Vec<HostLabel> = [],
+}
+
+// Colons at the beginning of a label introduce a capture. IPv6 literals
+// keep their brackets and are normalized by the same parser as requests.
+priv fn parse_host(authority: str) -> HostPattern {
+    if authority.is_empty() { return HostPattern { constrained: false } }
+    let pattern = HostPattern {}
+    let start: u64 = 0
+    if authority.starts_with("//") {
+        start = 2
+    } else if (try authority.find("://")) is .Ok(at) {
+        pattern.scheme = std.text.ascii_lower_str(authority[..at + 1].clone())
+        start = at + 3
+    }
+    let rest = authority[start..]
+    let end = rest.len()
+    if rest.starts_with("[") {
+        let close = rest.find("]") ?? return HostPattern {}
+        end = close + 1
+        if end < rest.len() && rest.byte(end) != ':' { return HostPattern {} }
+    } else {
+        for i in 1..rest.len() {
+            if rest.byte(i) == ':' && rest.byte(i - 1) != '.' {
+                end = i
+                break
+            }
+        }
+    }
+    if end < rest.len() {
+        let text = rest[end + 1..]
+        let digits: [u8] = text
+        for b in digits {
+            if b < '0' || b > '9' { return HostPattern {} }
+        }
+        let port = std.num.parse_u16(text) ?? return HostPattern {}
+        pattern.port = .Some(port)
+    }
+    let host = rest[..end].clone()
+    if host.starts_with("[") {
+        let .Some(url) = web_sys.URL.parse("http://${host}/") else { return HostPattern {} }
+        pattern.labels.push(.Static(url.hostname()))
+        return pattern
+    }
+    if host.ends_with(".") { host = host[..host.len() - 1].clone() }
+    for label in host.split(".") {
+        if label.is_empty() { return HostPattern {} }
+        if label.starts_with(":") && label.len() > 1 {
+            pattern.labels.push(.Param(label[1..].clone()))
+        } else if label.starts_with("*") && pattern.labels.is_empty() {
+            pattern.labels.push(.Wildcard(label[1..].clone()))
+        } else {
+            pattern.labels.push(.Static(std.text.ascii_lower_str(label)))
+        }
+    }
+    pattern
+}
+
+priv fn effective_port(url: web_sys.URL) -> Option<u16> {
+    let explicit = url.port()
+    if !explicit.is_empty() { return .Some(std.num.parse_u16(explicit) ?? return .None) }
+    match url.protocol() {
+        "http:" | "ws:" => .Some(80),
+        "https:" | "wss:" => .Some(443),
+        "ftp:" => .Some(21),
+        _ => .None,
+    }
+}
+
+priv fn host_parts(url: web_sys.URL) -> Vec<str> {
+    let host = std.text.ascii_lower_str(url.hostname())
+    if host.ends_with(".") { host = host[..host.len() - 1].clone() }
+    host.split(".")
+}
+
+priv fn host_matches(pattern: HostPattern, url: web_sys.URL) -> bool {
+    if !pattern.constrained { return true }
+    if pattern.labels.is_empty() { return false }
+    if !pattern.scheme.is_empty() && pattern.scheme != url.protocol() { return false }
+    if pattern.port.is_some() {
+        if pattern.port != effective_port(url) { return false }
+    } else if !url.port().is_empty() { return false }
+    let parts = host_parts(url)
+    if parts.len() < pattern.labels.len() { return false }
+    let offset = parts.len() - pattern.labels.len()
+    if offset > 0 && !(pattern.labels[0] is .Wildcard(_)) { return false }
+    for i in 0..pattern.labels.len() {
+        let part = parts[offset + i]
+        match pattern.labels[i] {
+            .Static(expected) => if part != expected { return false },
+            .Param(_) => if part.is_empty() || part.starts_with("[") { return false },
+            .Wildcard(_) => {
+                for j in 0..=offset { if parts[j].is_empty() { return false } }
+            },
+        }
+    }
+    true
+}
+
+// Called only for the selected route. Align labels from the right so a
+// leading wildcard can coexist with named labels in the suffix.
+priv fn host_capture(pattern: HostPattern, url: web_sys.URL, mut params: Map<str, str>) {
+    if !pattern.constrained { return }
+    let parts = host_parts(url)
+    let offset = parts.len() - pattern.labels.len()
+    for i in 0..pattern.labels.len() {
+        match pattern.labels[i] {
+            .Param(name) => params.insert(name.clone(), parts[offset + i].clone()),
+            .Wildcard(name) => if !name.is_empty() {
+                params.insert(name.clone(), std.text.join(parts.slice(0, offset + 1), "."))
+            },
+            .Static(_) => {},
+        }
+    }
+}
+
+priv fn label_weight(label: HostLabel) -> u8 {
+    match label {
+        .Static(_) => 3,
+        .Param(_) => 2,
+        .Wildcard(_) => 1,
+    }
+}
+
+priv fn host_more_specific(a: HostPattern, b: HostPattern) -> bool {
+    if a.constrained != b.constrained { return a.constrained }
+    if a.scheme.is_empty() != b.scheme.is_empty() { return !a.scheme.is_empty() }
+    for i in 0..std.num.min(a.labels.len(), b.labels.len()) {
+        let left = label_weight(a.labels[i])
+        let right = label_weight(b.labels[i])
+        if left != right { return left > right }
+    }
+    if a.labels.len() != b.labels.len() { return a.labels.len() > b.labels.len() }
+    a.port.is_some() && b.port.is_none()
+}

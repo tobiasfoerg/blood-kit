@@ -1,0 +1,100 @@
+namespace router
+
+priv struct Constraint {
+    priv key: str,
+    priv value: Option<str>,
+}
+
+priv struct Target {
+    priv host: HostPattern,
+    priv paths: Vec<Pattern>,
+    priv search: Vec<Constraint>,
+}
+
+// Expand only at registration. Bound the total work for independent groups;
+// a malformed or oversized pattern must never register a partial fallback.
+priv fn path_variants(path: str) -> Vec<Pattern> {
+    let paths: Vec<Pattern> = []
+    let pending: Vec<str> = [path.clone()]
+    while pending.try_pop() is .Some(item) {
+        let open = item.find("(") ?? item.len()
+        let close = item.find(")") ?? item.len()
+        if close < open { return [] }
+        if open == item.len() {
+            paths.push(pattern_parse(item))
+            continue
+        }
+        if paths.len() + pending.len() >= 63 { return [] }
+        let depth: u64 = 1
+        let bytes: [u8] = item
+        let end = open + 1
+        while end < item.len() {
+            if bytes[end] == '(' { depth += 1 }
+            if bytes[end] == ')' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            end += 1
+        }
+        if end == item.len() || end == open + 1 { return [] }
+        let prefix = item[..open]
+        let group = item[open + 1..end]
+        let suffix = item[end + 1..item.len()]
+        pending.push("${prefix}${suffix}")
+        pending.push("${prefix}${group}${suffix}")
+    }
+    paths
+}
+
+priv fn parse_target(source: str) -> Target {
+    let query = source.find("?") ?? source.len()
+    let base = source[..query]
+    let search: Vec<Constraint> = []
+    if query < source.len() {
+        for field in source[query + 1..].clone().split("&") {
+            if field.is_empty() { continue }
+            // The constructor removes one leading '?'. Here the delimiter
+            // was already consumed; a '?' in a field belongs to its name.
+            let entries = web_sys.URLSearchParams.new("?$field").entries()
+            if entries.is_empty() { continue }
+            let value: Option<str> = if field.contains("=") { .Some(entries[0].1.clone()) } else { .None }
+            search.push(Constraint { key: entries[0].0.clone(), value })
+        }
+    }
+    let start = if base.starts_with("//") { 2u64 } else if base.starts_with("https://") {
+        8u64
+    } else if base.starts_with("http://") { 7u64 } else { 0u64 }
+    let split = if start == 0 { 0u64 } else { base.find_from("/", start) ?? base.len() }
+    let host = parse_host(base[..split].clone())
+    let paths = path_variants(base[split..])
+    Target { host, paths, search }
+}
+
+priv fn match_target(target: Target, url: web_sys.URL, parts: Vec<str>) -> Option<u64> {
+    if !host_matches(target.host, url) { return .None }
+    for constraint in target.search {
+        if !url.params.has(constraint.key, constraint.value) { return .None }
+    }
+    let best: Option<u64> = .None
+    for i in 0..target.paths.len() {
+        if !matches_parts(target.paths[i], parts) { continue }
+        if best is .Some(previous) {
+            if !pattern_more_specific(target.paths[i], target.paths[previous]) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn outranks(a: Target, ai: u64, b: Target, bi: u64) -> bool {
+    if host_more_specific(a.host, b.host) { return true }
+    if host_more_specific(b.host, a.host) { return false }
+    if pattern_more_specific(a.paths[ai], b.paths[bi]) { return true }
+    if pattern_more_specific(b.paths[bi], a.paths[ai]) { return false }
+    if a.search.len() != b.search.len() { return a.search.len() > b.search.len() }
+    let exact_a: u64 = 0
+    let exact_b: u64 = 0
+    for field in a.search { if field.value.is_some() { exact_a += 1 } }
+    for field in b.search { if field.value.is_some() { exact_b += 1 } }
+    exact_a > exact_b
+}

@@ -1,0 +1,368 @@
+namespace router
+
+priv struct AppState {
+    pub prefix: str,
+}
+
+priv fn safe_response(move body: web_sys.BodyInit, move init: web_sys.ResponseInit) -> web_sys.Response {
+    web_sys.Response.new(move body, move init) ?? web_sys.Response.error()
+}
+
+priv fn plain_response(move body: str) -> web_sys.Response {
+    safe_response(.Text(body), web_sys.ResponseInit {})
+}
+
+priv fn make_request(method: str, url: str) -> web_sys.Request fails { web_sys.RequestError } {
+    web_sys.Request.new(url, web_sys.RequestInit { method: .Some(method.clone()) })?
+}
+
+priv fn home_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("home")
+}
+
+priv fn user_handler(move ctx: Context<()>) -> web_sys.Response {
+    let id = ctx.param_or("id", "missing")
+    plain_response("user:$id")
+}
+
+priv fn state_handler(move ctx: Context<AppState>) -> web_sys.Response {
+    let name = ctx.param_or("name", "world")
+    let header = ctx.header("x-test") ?? "none"
+    plain_response("${ctx.state.prefix}:$name:$header")
+}
+
+priv fn query_handler(move ctx: Context<AppState>) -> web_sys.Response {
+    let q = ctx.url.params.get("q") ?? "none"
+    plain_response("q:$q")
+}
+
+priv fn report_handler(move ctx: Context<()>) -> web_sys.Response {
+    let headers = web_sys.Headers.new([("x-report", "yes")]) ?? return web_sys.Response.error()
+    safe_response(.Text("report data"), web_sys.ResponseInit {
+        status: 201,
+        status_text: "Created",
+        headers,
+    })
+}
+
+priv fn explicit_head_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("head handler ran")
+}
+
+priv fn static_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("static")
+}
+
+priv fn param_first_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("first")
+}
+
+priv fn param_second_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("second")
+}
+
+priv fn any_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("any:${ctx.method}")
+}
+
+priv fn purge_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("purged")
+}
+
+priv fn wildcard_get_handler(move ctx: Context<()>) -> web_sys.Response {
+    let path = ctx.param_or("path", "")
+    plain_response("get:$path")
+}
+
+priv fn files_post_handler(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("posted")
+}
+
+test "unmatched routes return the default 404 response" {
+    let router: Router<()> = Router.new()
+    router.get("/users", home_handler)
+    let req = make_request("GET", "https://example.test/missing?x=1")?
+    let res = router.fetch(move req, ())
+    assert res.status == 404
+    assert res.text()? == "Not Found: /missing"
+}
+
+test "GET routes return handler responses and expose percent-decoded params" {
+    let router: Router<()> = Router.new()
+    router.get("/", home_handler)
+    router.get("/users/:id", user_handler)
+
+    let home_req = make_request("GET", "https://example.test/")?
+    let home_res = router.fetch(move home_req, ())
+    assert home_res.status == 200
+    assert home_res.text()? == "home"
+
+    let user_req = make_request("GET", "https://example.test/users/Ada%20L")?
+    let user_res = router.fetch(move user_req, ())
+    assert user_res.text()? == "user:Ada L"
+}
+
+test "request state, headers, and query parameters reach handlers" {
+    let router: Router<AppState> = Router.new()
+    router.get("/hello/:name", state_handler)
+    router.get("/search", query_handler)
+
+    let headers = web_sys.Headers.new([("x-test", "present")])?
+    let req = web_sys.Request.new("https://example.test/hello/Ada", web_sys.RequestInit {
+        headers: .Some(headers),
+    })?
+    let res = router.fetch(move req, AppState { prefix: "hi" })
+    assert res.text()? == "hi:Ada:present"
+
+    let query_req = make_request("GET", "https://example.test/search?q=router&q=two")?
+    let query_res = router.fetch(move query_req, AppState { prefix: "unused" })
+    assert query_res.text()? == "q:router"
+}
+
+test "HEAD runs GET handlers, strips the body, and keeps status and headers" {
+    let router: Router<()> = Router.new()
+    router.get("/report", report_handler)
+
+    let req = make_request("HEAD", "https://example.test/report")?
+    let res = router.fetch(move req, ())
+    assert res.status == 201
+    assert res.status_text == "Created"
+    assert res.headers.get("x-report")? == .Some("yes")
+    assert res.headers.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert res.text()? == ""
+}
+
+test "an explicit HEAD route wins ties with GET" {
+    let router: Router<()> = Router.new()
+    router.get("/report", report_handler)
+    router.head("/report", explicit_head_handler)
+
+    let req = make_request("HEAD", "https://example.test/report")?
+    let res = router.fetch(move req, ())
+    assert res.status == 200
+    assert res.headers.get("x-report")? == .None
+    assert res.text()? == ""
+}
+
+test "a more specific GET fallback beats a less specific HEAD route" {
+    let router: Router<()> = Router.new()
+    router.get("/users/:id", report_handler)
+    router.head("/users/*path", explicit_head_handler)
+
+    let req = make_request("HEAD", "https://example.test/users/42")?
+    let res = router.fetch(move req, ())
+    assert res.status == 201
+    assert res.text()? == ""
+}
+
+test "method mismatch returns 405 with Remix-style Allow ordering" {
+    let router: Router<()> = Router.new()
+    router.get("/res", home_handler)
+    router.put("/res", static_handler)
+    router.route("delete", "/res", static_handler)
+
+    let req = make_request("PATCH", "https://example.test/res")?
+    let res = router.fetch(move req, ())
+    assert res.status == 405
+    assert res.headers.get("allow")? == .Some("GET, HEAD, PUT, DELETE")
+    assert res.text()? == "Method Not Allowed: PATCH"
+}
+
+test "405 responses list only methods registered for a matching path" {
+    let post_only: Router<()> = Router.new()
+    post_only.post("/post", home_handler)
+
+    let get_req = make_request("GET", "https://example.test/post")?
+    let get_res = post_only.fetch(move get_req, ())
+    assert get_res.status == 405
+    assert get_res.headers.get("allow")? == .Some("POST")
+
+    let head_req = make_request("HEAD", "https://example.test/post")?
+    let head_res = post_only.fetch(move head_req, ())
+    assert head_res.status == 405
+    assert head_res.headers.get("allow")? == .Some("POST")
+    assert head_res.text()? == ""
+
+    let head_only: Router<()> = Router.new()
+    head_only.head("/head", explicit_head_handler)
+    let get_head_req = make_request("GET", "https://example.test/head")?
+    let get_head_res = head_only.fetch(move get_head_req, ())
+    assert get_head_res.status == 405
+    assert get_head_res.headers.get("allow")? == .Some("HEAD")
+}
+
+test "ANY routes serve every method and custom methods are allowed" {
+    let router: Router<()> = Router.new()
+    router.any("/any", any_handler)
+    router.route("purge", "/cache", purge_handler)
+
+    let post_req = make_request("POST", "https://example.test/any")?
+    let post_res = router.fetch(move post_req, ())
+    assert post_res.text()? == "any:POST"
+
+    let head_req = make_request("HEAD", "https://example.test/any")?
+    let head_res = router.fetch(move head_req, ())
+    assert head_res.status == 200
+    assert head_res.text()? == ""
+
+    let purge_req = make_request("purge", "https://example.test/cache")?
+    let purge_res = router.fetch(move purge_req, ())
+    assert purge_res.text()? == "purged"
+
+    let wrong_req = make_request("PURGE", "https://example.test/cache")?
+    let wrong_res = router.fetch(move wrong_req, ())
+    assert wrong_res.status == 405
+    assert wrong_res.headers.get("allow")? == .Some("purge")
+}
+
+test "query fields retain a literal leading question mark after the delimiter" {
+    let router: Router<()> = Router.new()
+    router.get("/find??a&?b=1", home_handler)
+    let correct = make_request("GET", "https://example.test/find??a&%3Fb=1")?
+    assert router.fetch(move correct, ()).status == 200
+    let different = make_request("GET", "https://example.test/find?a&b=1")?
+    assert router.fetch(move different, ()).status == 404
+}
+
+test "specificity selects static routes over parameters regardless of registration order" {
+    let router: Router<()> = Router.new()
+    router.get("/users/:id", user_handler)
+    router.get("/users/new", static_handler)
+
+    let new_req = make_request("GET", "https://example.test/users/new")?
+    let new_res = router.fetch(move new_req, ())
+    assert new_res.text()? == "static"
+
+    let other_req = make_request("GET", "https://example.test/users/42")?
+    let other_res = router.fetch(move other_req, ())
+    assert other_res.text()? == "user:42"
+}
+
+test "equal-specificity routes keep registration order" {
+    let router: Router<()> = Router.new()
+    router.get("/users/:id", param_first_handler)
+    router.get("/users/:name", param_second_handler)
+
+    let req = make_request("GET", "https://example.test/users/42")?
+    let res = router.fetch(move req, ())
+    assert res.text()? == "first"
+}
+
+test "405 collects methods across different matching specificities" {
+    let router: Router<()> = Router.new()
+    router.get("/files/*path", wildcard_get_handler)
+    router.post("/files/special", files_post_handler)
+
+    let get_req = make_request("GET", "https://example.test/files/special")?
+    let get_res = router.fetch(move get_req, ())
+    assert get_res.text()? == "get:special"
+
+    let delete_req = make_request("DELETE", "https://example.test/files/special")?
+    let delete_res = router.fetch(move delete_req, ())
+    assert delete_res.status == 405
+    assert delete_res.headers.get("allow")? == .Some("GET, HEAD, POST")
+}
+
+test "router length and emptiness reflect registered routes" {
+    let router: Router<()> = Router.new()
+    assert router.is_empty()
+    assert router.len() == 0
+    router.get("/", home_handler)
+    assert !router.is_empty()
+    assert router.len() == 1
+}
+
+
+priv fn outer_middleware(move ctx: Context<()>, move next: Next<()>) -> web_sys.Response {
+    let response = next.call(move ctx)
+    response.status_text.push("outer")
+    response
+}
+
+priv fn inner_middleware(move ctx: Context<()>, move next: Next<()>) -> web_sys.Response {
+    let response = next.call(move ctx)
+    response.status_text = "inner"
+    response
+}
+
+priv fn block_middleware(move ctx: Context<()>, move next: Next<()>) -> web_sys.Response {
+    safe_response(.Text("blocked"), web_sys.ResponseInit { status: 403, status_text: "Forbidden" })
+}
+
+priv fn rewrite_state_middleware(move ctx: Context<AppState>, move next: Next<AppState>) -> web_sys.Response {
+    ctx.state = AppState { prefix: "rewritten" }
+    next.call(move ctx)
+}
+
+priv fn rewrite_param_middleware(move ctx: Context<AppState>, move next: Next<AppState>) -> web_sys.Response {
+    ctx.params.insert("name", "middleware")
+    next.call(move ctx)
+}
+
+test "middleware wraps handlers in registration order" {
+    let router: Router<()> = Router.new()
+    router.use(outer_middleware)
+    router.use(inner_middleware)
+    router.get("/", home_handler)
+
+    let req = make_request("GET", "https://example.test/")?
+    let res = router.fetch(move req, ())
+    assert res.status == 200
+    assert res.status_text == "innerouter"
+    assert res.text()? == "home"
+
+    let missing = make_request("GET", "https://example.test/missing")?
+    let missing_res = router.fetch(move missing, ())
+    assert missing_res.status == 404
+    assert missing_res.status_text == "innerouter"
+}
+
+test "middleware can short-circuit before the handler or later middleware" {
+    let router: Router<()> = Router.new()
+    router.use(outer_middleware)
+    router.use(block_middleware)
+    router.use(inner_middleware)
+    router.get("/", home_handler)
+
+    let req = make_request("GET", "https://example.test/")?
+    let res = router.fetch(move req, ())
+    assert res.status == 403
+    assert res.status_text == "Forbiddenouter"
+    assert res.text()? == "blocked"
+}
+
+test "middleware can rewrite context state and params before the handler" {
+    let router: Router<AppState> = Router.new()
+    router.use(rewrite_state_middleware)
+    router.use(rewrite_param_middleware)
+    router.get("/hello/:name", state_handler)
+
+    let req = make_request("GET", "https://example.test/hello/original")?
+    let res = router.fetch(move req, AppState { prefix: "initial" })
+    assert res.status == 200
+    assert res.text()? == "rewritten:middleware:none"
+}
+
+test "middleware runs around method-not-allowed responses" {
+    let router: Router<()> = Router.new()
+    router.use(outer_middleware)
+    router.post("/only-post", home_handler)
+
+    let req = make_request("GET", "https://example.test/only-post")?
+    let res = router.fetch(move req, ())
+    assert res.status == 405
+    assert res.status_text == "outer"
+    assert res.headers.get("allow")? == .Some("POST")
+}
+
+test "HEAD suppresses middleware and unmatched bodies after dispatch" {
+    let routes: Router<()> = Router.new()
+    let miss = routes.fetch(make_request("HEAD", "https://example.test/missing")?, ())
+    assert miss.status == 404
+    assert miss.body.is_null()
+    routes.use(block_middleware)
+    let denied = routes.fetch(make_request("HEAD", "https://example.test/missing")?, ())
+    assert denied.status == 403
+    assert denied.status_text == "Forbidden"
+    assert denied.body.is_null()
+}

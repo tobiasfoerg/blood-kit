@@ -1,0 +1,86 @@
+namespace router
+
+priv fn pattern_matches(pattern: Pattern, pathname: str) -> bool {
+    matches_parts(pattern, request_parts(pathname))
+}
+
+priv fn pattern_extract_params(pattern: Pattern, pathname: str) -> Map<str, str> {
+    capture_parts(pattern, request_parts(pathname))
+}
+
+test "patterns match roots, static paths, and trailing slashes exactly" {
+    let root = pattern_parse("/")
+    assert pattern_matches(root, "/")
+    assert !pattern_matches(root, "/users")
+
+    let users = pattern_parse("/users")
+    assert pattern_matches(users, "/users")
+    assert !pattern_matches(users, "/users/")
+    assert !pattern_matches(users, "/user")
+    assert pattern_matches(pattern_parse("users"), "/users")
+}
+
+test "parameter segments capture non-empty path segments" {
+    let pattern = pattern_parse("/users/:id")
+    assert pattern_matches(pattern, "/users/42")
+    assert !pattern_matches(pattern, "/users/")
+    assert !pattern_matches(pattern, "/users/42/posts")
+
+    let params = pattern_extract_params(pattern, "/users/42")
+    assert params.get_cloned_str("id") == .Some("42")
+}
+
+test "static and captured segments are percent-decoded" {
+    let accented = pattern_parse("/café")
+    assert pattern_matches(accented, "/caf%C3%A9")
+    assert pattern_matches(pattern_parse("/caf%C3%A9"), "/café")
+
+    let user = pattern_parse("/users/:name")
+    assert pattern_matches(user, "/users/Ada%20Lovelace")
+    let params = pattern_extract_params(user, "/users/Ada%20Lovelace")
+    assert params.get_cloned_str("name") == .Some("Ada Lovelace")
+
+    let slash = pattern_extract_params(user, "/users/a%2Fb")
+    assert slash.get_cloned_str("name") == .Some("a/b")
+
+    let malformed = pattern_extract_params(user, "/users/%zz")
+    assert malformed.get_cloned_str("name") == .Some("%zz")
+    let once = pattern_extract_params(user, "/users/a+b%252F")
+    assert once.get_cloned_str("name") == .Some("a+b%2F")
+}
+
+test "wildcards capture the remaining path and require their separator" {
+    let pattern = pattern_parse("/files/*path")
+    assert pattern_matches(pattern, "/files/a/b/c")
+    let params = pattern_extract_params(pattern, "/files/a/b/c")
+    assert params.get_cloned_str("path") == .Some("a/b/c")
+
+    let decoded = pattern_extract_params(pattern, "/files/a%20b/c")
+    assert decoded.get_cloned_str("path") == .Some("a b/c")
+
+    assert pattern_matches(pattern, "/files/")
+    let trailing = pattern_extract_params(pattern, "/files/")
+    assert trailing.get_cloned_str("path") == .Some("")
+    assert !pattern_matches(pattern, "/files")
+
+    let unnamed = pattern_parse("/files/*")
+    assert pattern_matches(unnamed, "/files/a/b")
+    assert pattern_extract_params(unnamed, "/files/a/b").is_empty()
+}
+
+test "specificity ranks static over parameter over wildcard left to right" {
+    let static_route = pattern_parse("/users/new")
+    let param_route = pattern_parse("/users/:id")
+    let wildcard_route = pattern_parse("/users/*rest")
+
+    assert pattern_more_specific(static_route, param_route)
+    assert !pattern_more_specific(param_route, static_route)
+    assert pattern_more_specific(param_route, wildcard_route)
+    assert !pattern_more_specific(wildcard_route, param_route)
+    assert !pattern_more_specific(param_route, pattern_parse("/users/:name"))
+
+    let earlier_static = pattern_parse("/a/b/:id")
+    let later_static = pattern_parse("/a/:id/c")
+    assert pattern_more_specific(earlier_static, later_static)
+    assert !pattern_more_specific(later_static, earlier_static)
+}

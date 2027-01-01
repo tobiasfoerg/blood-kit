@@ -11,7 +11,7 @@ fi
 export BLOOD_TOOLCHAIN_AUTO=0
 mkdir "$tmp/pkg"
 cp workspace.blood "$tmp/"
-cp -R pkg/web_sys "$tmp/pkg/"
+cp -R pkg/web_sys pkg/router "$tmp/pkg/"
 (
     cd "$tmp"
     blood pkg lock
@@ -26,3 +26,4 @@ cp -R pkg/web_sys "$tmp/pkg/"
     node tests/browser.mjs
 )
 node pkg/web_sys/tests/consumer.mjs
+bash ci/router-consumer.sh
