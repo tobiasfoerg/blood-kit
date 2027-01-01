@@ -18,6 +18,29 @@ priv layer TestAbortTimer: AbortTimer {
     fn retain_controller(id: u64) { assert id != 0 }
 }
 
+priv fn expire_listener(mut _target: EventTarget<u64>, mut _event: Event, mut id: u64) -> Option<str> {
+    fire_timeout(id)
+    .None
+}
+
+priv fn late_listener(mut _target: EventTarget<u64>, mut _event: Event, mut _id: u64) -> Option<str> {
+    .Some("listener should have been removed")
+}
+
+test "event target skips a later listener when its signal aborts in the same pass" {
+    provide { TestAbortTimer } {
+        let timer = AbortSignal.timeout(0)
+        let id = timer.timer_ids()[0]
+        defer release_timeout(id)
+        let event = Event.new("tick")
+        let target = EventTarget.new<u64>()
+        target.add_event_listener("tick", EventListener.new<u64>(expire_listener))
+        target.add_event_listener("tick", EventListener.new<u64>(late_listener), ListenerOptions { signal: .Some(timer.clone()) })
+        let result = target.dispatch_event(mut event, mut id)?
+        assert timer.timed_out() && result.errors.is_empty()
+    }
+}
+
 test "a zero timeout waits for host delivery and settles timers and subscriptions once" {
     provide { TestAbortTimer } {
         let timer = AbortSignal.timeout(0)

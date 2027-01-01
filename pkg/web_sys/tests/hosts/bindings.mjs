@@ -9,6 +9,8 @@ const cases = [
   "byte transfers and limits",
   "invalid handles",
   "expired handle",
+  ...grants.map((name) => `denied ${name}`),
+  "EventTarget",
 ];
 
 function check(ok, label) {
@@ -89,8 +91,59 @@ function example(module) {
   }
 }
 
+// Compare the listener order, cancellation and separately reported error.
+// The browser reports exceptions during dispatch; Blood returns them at the end.
+function eventTrace() {
+  const target = new EventTarget();
+  const event = new Event("x", { cancelable: true });
+  const raised = new Error("raised");
+  let errors = 0;
+  const report = (e) => {
+    if (e.error === raised) {
+      e.preventDefault();
+      errors++;
+    }
+  };
+  let trace = "";
+  target.addEventListener(
+    "x",
+    () => {
+      trace += "1";
+      try {
+        target.dispatchEvent(event);
+      } catch (error) {
+        if (error.name !== "InvalidStateError") throw error;
+        trace += "2";
+      }
+      if (target.dispatchEvent(new Event("x"))) trace += "5";
+      throw raised;
+    },
+    { once: true },
+  );
+  function stop(e) {
+    trace += "3";
+    e.stopPropagation();
+    e.preventDefault();
+  }
+  target.addEventListener("x", stop);
+  target.addEventListener("x", stop);
+  target.addEventListener("x", (e) => {
+    trace += "4";
+    e.stopImmediatePropagation();
+  });
+  target.addEventListener("x", (e) => stop(e));
+  self.addEventListener("error", report);
+  try {
+    if (!target.dispatchEvent(event) && event.defaultPrevented) trace += "6";
+    if (errors === 1) trace += "7";
+    return Number(trace);
+  } finally {
+    self.removeEventListener("error", report);
+  }
+}
+
 function run({ host, wasm }, which, id = 0) {
-  const label = cases[which] ?? `denied ${grants[which - 6]}`;
+  const label = cases[which];
   try {
     check(host.run(() => wasm.web_test(which, id)) === 1, "unexpected HostError");
   } catch (error) {
@@ -105,6 +158,7 @@ export async function bindings() {
   const first = instance(suite);
   const second = instance(suite);
   for (let which = 0; which < 5; which++) run(first, which);
+  run(first, 10, eventTrace());
   for (const [i, name] of grants.entries()) {
     const allowed = grants.filter((g) => g !== name);
     const { host, wasm, calls } = instance(demo, allowed);
@@ -143,5 +197,5 @@ export async function bindings() {
     check(api.web_url_new(wasm.memory.buffer.byteLength, 1) === -5, "bad address accepted");
     check(api.web_url_new(0, 1048577) === -4, "oversized argument accepted");
   });
-  return { cases: cases.length + grants.length, imports: symbols.length };
+  return { cases: cases.length, imports: symbols.length };
 }

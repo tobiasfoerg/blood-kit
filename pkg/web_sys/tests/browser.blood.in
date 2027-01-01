@@ -60,6 +60,47 @@ priv fn transfers() needs { web_sys.WebHost } {
     assert (try web_sys.HostHeaders.new()) is .Err(.LimitExceeded)
 }
 
+// Each decimal digit records one observable step in the realm's event trace.
+priv fn outer(mut target: web_sys.EventTarget<i32>, mut event: web_sys.Event, mut trace: i32) -> Option<str> {
+    trace = trace * 10 + 1
+    assert (try target.dispatch_event(mut event, mut trace)) is .Err(.AlreadyDispatching)
+    trace = trace * 10 + 2
+    let nested = web_sys.Event.new("x")
+    assert (try target.dispatch_event(mut nested, mut trace)) is .Ok(inner) && inner.accepted
+    trace = trace * 10 + 5
+    .Some("raised")
+}
+
+priv fn stop(mut _target: web_sys.EventTarget<i32>, mut event: web_sys.Event, mut trace: i32) -> Option<str> {
+    trace = trace * 10 + 3
+    event.stop_propagation()
+    event.prevent_default()
+    .None
+}
+
+priv fn immediate(mut _target: web_sys.EventTarget<i32>, mut event: web_sys.Event, mut trace: i32) -> Option<str> {
+    trace = trace * 10 + 4
+    event.stop_immediate_propagation()
+    .None
+}
+
+priv fn events(expected: i32) fails { web_sys.DispatchError } {
+    let target = web_sys.EventTarget.new<i32>()
+    let event = web_sys.Event.new("x", true)
+    let trace: i32 = 0
+    target.add_event_listener("x", web_sys.EventListener.new<i32>(outer), web_sys.ListenerOptions { once: true })
+    let listener = web_sys.EventListener.new<i32>(stop)
+    target.add_event_listener("x", listener)
+    target.add_event_listener("x", listener)
+    target.add_event_listener("x", web_sys.EventListener.new<i32>(immediate))
+    target.add_event_listener("x", web_sys.EventListener.new<i32>(stop))
+    let result = target.dispatch_event(mut event, mut trace)?
+    if !result.accepted && event.default_prevented() { trace = trace * 10 + 6 }
+    if result.errors == ["raised"] { trace = trace * 10 + 7 }
+    assert trace == 123453467
+    assert trace == expected
+}
+
 priv fn run(which: i32, id: i32) needs { web_sys.WebHost } fails { web_sys.HostError } {
     match which {
         0 => urls()?,
@@ -84,6 +125,7 @@ priv fn run(which: i32, id: i32) needs { web_sys.WebHost } fails { web_sys.HostE
         },
         8 => { assert (try web_sys.HostHeaders.new()) is .Err(.Unavailable) },
         9 => { assert (try web_sys.HostTextEncoder.new()) is .Err(.Unavailable) },
+        10 => { assert (try events(id)).is_ok() },
         _ => { assert false },
     }
 }
