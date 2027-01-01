@@ -60,9 +60,10 @@ There is no implicit fallback to portable values.
 
 ## Planned work
 
-The next portable milestones are an explicit Fetch option matrix shared with embeddings
-and pinned Web Platform Test comparisons with documented exclusions.
-Network dispatch policy and invocation lifetimes stay with each embedding.
+The [pinned WPT supplement](../../wpt/README.md) compares URL, query,
+header, request, response and buffered body operations with Node. The
+portable Fetch API constructs values. Each embedding documents its own
+dispatch options, network policy and invocation lifetimes.
 
 1. Expand synchronous URL, query, header and encoding members with pinned IDL
    and native comparisons in Window and Worker contexts.
