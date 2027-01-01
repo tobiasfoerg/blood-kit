@@ -120,7 +120,7 @@ simulate() (
     stub() {
         echo "$*" >> "$out/calls"
         if [[ -n $failure && " $* " == *" $failure "* ]]; then return 37; fi
-        if [[ $* == 'blood --version' ]]; then echo 'blood 0.0.26 (test)'; fi
+        if [[ $* == 'blood --version' ]]; then echo 'blood 0.0.30 (test)'; fi
     }
     failure=${2-}
     bash() { stub bash "$@"; }

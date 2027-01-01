@@ -96,7 +96,7 @@ actual pinned revisions again after publication.
 
 Use a fresh, unprivileged full clone of `https://github.com/tobiasfoerg/bloods.git`
 with current `origin/main` and all tags. Use an arm64 Mac and the same Blood
-0.0.26 archive and SHA-256 as [CI](../.github/workflows/checks.yml). Keep
+0.0.30 archive and SHA-256 as [CI](../.github/workflows/checks.yml). Keep
 the temp directory and any logs outside the clone. Obtain `sha` from the
 reviewed, merged version change and confirm it against the green main run.
 Set `component` to the approved component ID and `version` to `X.Y.Z`.

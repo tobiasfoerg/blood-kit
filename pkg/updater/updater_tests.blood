@@ -134,7 +134,7 @@ test "interrupted exchange, lost commit, failed health and alternate installatio
 }
 
 test "client consent gates precede network, disk, lifecycle and shutdown" {
-    provide { Mac, std.sys.Host } {
+    provide { Mac, std.sys.Host, tls.Disabled } {
         let (t, raw, sig) = fixture("", false)?
         let a = App { trust: Trust { root: "/unavailable", ..t }, installed: 1,
             team: "ABCDEFGHIJ", bundle: "/unavailable/Example.app" }
@@ -479,7 +479,7 @@ test "policy honors skip, defer, channel and required without granting consent" 
 }
 
 test "bucket is sticky across restart, preferences, channels, errors and locks" {
-    provide { Mac, std.sys.Host } {
+    provide { Mac, std.sys.Host, tls.Disabled } {
         let td = std.r#test.TempDir.with_prefix("bloods-bucket")?
         defer std.r#test.TempDir.close_quiet(move td)
         let path = std.r#test.TempDir.path(td)
@@ -533,7 +533,7 @@ test "bucket is sticky across restart, preferences, channels, errors and locks" 
 }
 
 test "acting store rejects ineligible or missing policy before network or staging" {
-    provide { Mac, std.sys.Host } {
+    provide { Mac, std.sys.Host, tls.Disabled } {
         let tda = std.r#test.TempDir.with_prefix("bloods-store-a")?
         defer std.r#test.TempDir.close_quiet(move tda)
         let tdb = std.r#test.TempDir.with_prefix("bloods-store-b")?

@@ -12,6 +12,6 @@ hunks you want. The commit message must follow Conventional Commits, for
 example `fix(glass): restore keyboard focus`.
 
 Run `blood pkg fetch` before staging Blood changes. The hook runs Blood
-0.0.26 check and lint offline against staged source paths. Manifest changes
+0.0.30 check and lint offline against staged source paths. Manifest changes
 trigger workspace checks. Keep running the [full native checks](../README.md#check-bloods)
 separately. Neither package requires Node or pnpm at runtime.

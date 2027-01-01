@@ -1,4 +1,4 @@
-# Glass for Blood 0.0.26
+# Glass for Blood 0.0.30
 
 Glass builds macOS settings windows with Blood `ui`. Your app handles messages
 and supplies `glass.Prefs` on each draw. Glass reads system preferences and
@@ -21,10 +21,10 @@ For a working example, copy the `.blood` sources from
 [glass-starter](../../apps/glass-starter/) into `app/` and use the manifests
 below. In an existing app, keep your own name, entry and workspace members.
 Use the reviewed full commit of a `glass-vX.Y.Z` release compatible with
-Blood 0.0.26 in place of `REV`. The shared `v0.1.0` predates these changes.
+Blood 0.0.30 in place of `REV`. The shared `v0.1.0` predates these changes.
 Until a compatible release is available, use this workspace for offline tests.
 
-On 0.0.26, use `ui.Size` for window dimensions. Generic navigation wrappers
+On 0.0.30, use `ui.Size` for window dimensions. Generic navigation wrappers
 need `Msg: std.Clone + std.Storable`. If you name `ui.doc.Selection` or
 `ui.tokens.Theme` directly, declare `ui.doc` or `ui.tokens` respectively
 as a direct `.Blood` dependency of your app.
@@ -32,7 +32,7 @@ as a direct `.Blood` dependency of your app.
 Root `workspace.blood`:
 
 ```blood
-Workspace { toolchain: "0.0.26", members: ["app"] }
+Workspace { toolchain: "0.0.30", members: ["app"] }
 ```
 
 `app/package.blood`:
@@ -254,7 +254,7 @@ with `glass.` and direct `glass.GlassMac.snapshot(mut out)` calls with
 use `glass.starter` for a pure preview. Handle `Pick.Preview(index)` in
 exhaustive matches. `Picker.apply` returns true only for a committed change.
 
-`highlighted_text` paints a static fragment. Blood 0.0.26 draws an editable
+`highlighted_text` paints a static fragment. Blood 0.0.30 draws an editable
 field's selected range and IME clause with a fixed blue fill
 (`ui/slab/field.blood`). Glass cannot apply `highlight_rgb` to those ranges
 through this version's field style.

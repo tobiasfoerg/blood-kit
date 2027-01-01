@@ -32,13 +32,13 @@ priv const POLL_SLICE_NS: u64 = 50_000_000u64;
 
 /// Fetch a small feed body into memory. The limit includes the signature.
 priv fn feed(origin: str, path: str, maximum: u64, timeout_ms: u64) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots }
     fails { TransportError } {
     feed_port(origin, path, 443u16, maximum, timeout_ms)?
 }
 
 priv fn feed_port(origin: str, path: str, port: u16, maximum: u64, timeout_ms: u64) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots }
     fails { TransportError } {
     if maximum == 0u64 || maximum > MAX_BUFFERED_BODY { fail .InvalidLimit }
     let out: Vec<u8> = []
@@ -62,7 +62,7 @@ priv fn to_file(
     timeout_ms: u64,
     on_progress: |u64, u64| -> bool,
 )
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots, std.sys.Fs }
     fails { TransportError } {
     to_file_port(origin, path, 443u16, destination, maximum, timeout_ms, on_progress)?
 }
@@ -76,7 +76,7 @@ priv fn to_file_port(
     timeout_ms: u64,
     on_progress: |u64, u64| -> bool,
 )
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots, std.sys.Fs }
     fails { TransportError } {
     validate_limits(maximum, timeout_ms)?
     validate_path(path)?
@@ -222,7 +222,7 @@ priv fn tls_open(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
 ) -> tls.io.Stream
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sys.TlsRoots }
     fails { TransportError } {
     // connect_socket already made the socket nonblocking. The handshake
     // takes ownership once its configuration is complete.
@@ -244,7 +244,10 @@ priv fn tls_open(
         roots,
         alpn: ["http/1.1"],
     }
-    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall()) catch { err => {
+        for i in 0..32u64 { seed[i] = 0u8 }
+        fail map_handshake_error(err)
+    } }
     for i in 0..32u64 { seed[i] = 0u8 }
     loop {
         check_state(deadline) catch { err => {
@@ -284,7 +287,7 @@ priv fn dial(
     port: u16,
     deadline: u64,
 ) -> (tls.io.Stream, std.sys.Poller, Vec<std.sys.PollEvent>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots }
     fails { TransportError } {
     check_state(deadline)?
     let addrs = std.sys.Dns.resolve(host) ?? fail .Dns
@@ -663,7 +666,7 @@ priv fn transport_exchange(
     deadline: u64,
     on_chunk: |[u8]| -> Option<TransportError>,
     on_progress: |u64, u64| -> bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { TransportError } {
     let stream: tls.io.Stream = initial_stream
     defer stream.close()
@@ -758,7 +761,7 @@ priv fn get_with_port(
     timeout_ms: u64,
     on_chunk: |[u8]| -> Option<TransportError>,
     on_progress: |u64, u64| -> bool,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls, std.sys.TlsRoots }
     fails { TransportError } {
     validate_limits(maximum, timeout_ms)?
     validate_path(path)?
