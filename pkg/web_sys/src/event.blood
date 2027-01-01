@@ -1,0 +1,149 @@
+namespace web_sys
+
+/// A synthetic, single-target event. Cancellation persists across dispatches.
+pub struct Event {
+    priv name: str,
+    priv cancelable: bool,
+    priv canceled: bool = false,
+    priv stopped: bool = false,
+    priv immediate: bool = false,
+    priv active: bool = false,
+    priv passive: bool = false,
+}
+
+pub fn Event.new(name: str, cancelable: bool = false) -> Event {
+    Event { name: name.clone(), cancelable }
+}
+
+pub fn Event.type_(event: Event) -> view str { event.name }
+pub fn Event.cancelable(event: Event) -> bool { event.cancelable }
+pub fn Event.default_prevented(event: Event) -> bool { event.canceled }
+pub fn Event.dispatching(event: Event) -> bool { event.active }
+
+pub fn Event.prevent_default(mut event: Event) {
+    if event.cancelable && !event.passive { event.canceled = true }
+}
+
+pub fn Event.stop_propagation(mut event: Event) { event.stopped = true }
+
+pub fn Event.stop_immediate_propagation(mut event: Event) {
+    event.stopped = true
+    event.immediate = true
+}
+
+pub struct ListenerOptions {
+    pub capture: bool = false,
+    pub once: bool = false,
+    pub passive: bool = false,
+    pub signal: Option<AbortSignal> = .None,
+}
+
+/// Retain this value to remove or deduplicate the same callback.
+@derive(Copy)
+pub struct EventListener<C> {
+    priv id: u64,
+    priv callback: fn(mut EventTarget<C>, mut Event, mut C) -> Option<str>,
+}
+
+pub fn EventListener.new<C>(callback: fn(mut EventTarget<C>, mut Event, mut C) -> Option<str>) -> EventListener<C> {
+    EventListener { id: std.sync.next_unique_id(), callback }
+}
+
+priv struct Registration<C> {
+    name: str,
+    listener: EventListener<C>,
+    options: ListenerOptions,
+    serial: u64,
+}
+
+pub struct EventTarget<C> {
+    priv listeners: Vec<Registration<C>> = [],
+}
+
+pub fn EventTarget.new<C>() -> EventTarget<C> { EventTarget {} }
+
+pub struct DispatchResult {
+    pub accepted: bool,
+    pub errors: Vec<str>,
+}
+
+@derive(Copy)
+pub enum DispatchError { AlreadyDispatching }
+
+priv fn listening(options: ListenerOptions) -> bool {
+    if options.signal is .Some(signal) { return !signal.aborted() }
+    true
+}
+
+/// Registration identity is (type, listener, capture). The first options win.
+pub fn EventTarget.add_event_listener<C>(
+    mut target: EventTarget<C>, name: str, listener: EventListener<C>, options: ListenerOptions = ListenerOptions {},
+) {
+    target.listeners.retain { item => listening(item.options) }
+    if !listening(options) { return }
+    for item in target.listeners {
+        if item.listener.id == listener.id && item.options.capture == options.capture && item.name == name { return }
+    }
+    target.listeners.push(Registration {
+        name: name.clone(), listener, options: options.clone(), serial: std.sync.next_unique_id(),
+    })
+}
+
+pub fn EventTarget.remove_event_listener<C>(
+    mut target: EventTarget<C>, name: str, listener: EventListener<C>, capture: bool = false,
+) {
+    target.listeners.retain { item =>
+        (item.listener.id != listener.id || item.options.capture != capture || item.name != name) && listening(item.options)
+    }
+}
+
+// Each phase takes its own snapshot. A serial identifies one registration,
+// so deleting and adding the same listener cannot resurrect a pending call.
+priv fn at_target<C>(mut target: EventTarget<C>, mut event: Event, mut context: C, capture: bool, mut errors: Vec<str>) {
+    if event.stopped { return }
+    let end = std.sync.next_unique_id()
+    let i: u64 = 0
+    while i < target.listeners.len() {
+        let index = i
+        i += 1
+        let serial = target.listeners[index].serial
+        if serial >= end { break }
+        if target.listeners[index].options.capture != capture || target.listeners[index].name != event.name { continue }
+        if !listening(target.listeners[index].options) { continue }
+        let callback = target.listeners[index].listener.callback
+        event.passive = target.listeners[index].options.passive
+        if target.listeners[index].options.once { target.listeners.retain { other => other.serial != serial } }
+        if callback(mut target, mut event, mut context) is .Some(error) { errors.push(error.clone()) }
+        event.passive = false
+        if event.immediate { break }
+        // A callback may have removed earlier registrations or dispatched recursively.
+        if i > target.listeners.len() || target.listeners[i - 1].serial != serial {
+            i = std.slice.partition_point(target.listeners.view_of()) { other => other.serial <= serial }
+        }
+    }
+}
+
+/// Report listener failures separately from preventDefault. A failed
+/// listener does not stop the remaining listeners or escape to the caller.
+pub fn EventTarget.dispatch_event<C>(mut target: EventTarget<C>, mut event: Event, mut context: C)
+    -> DispatchResult fails { DispatchError } {
+    if event.active { fail .AlreadyDispatching }
+    event.active = true
+    let errors: Vec<str> = []
+    at_target(mut target, mut event, mut context, true, mut errors)
+    at_target(mut target, mut event, mut context, false, mut errors)
+    event.active = false
+    event.stopped = false
+    event.immediate = false
+    target.listeners.retain { item => listening(item.options) }
+    DispatchResult { accepted: !event.canceled, errors: move errors }
+}
+
+/// Consume the same one-shot notification as take(). The caller owns the
+/// dispatch turn, so no reference to a target is retained by a host timer.
+pub fn AbortSubscription.dispatch_event(subscription: AbortSubscription, mut target: EventTarget<AbortEvent>)
+    -> Option<DispatchResult> {
+    let .Some(notification) = subscription.take() else { return .None }
+    let event = Event.new("abort")
+    try { target.dispatch_event(mut event, mut notification)? }
+}

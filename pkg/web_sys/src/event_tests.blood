@@ -1,0 +1,167 @@
+namespace web_sys
+
+priv fn count_event(mut _target: EventTarget<u64>, mut _event: Event, mut count: u64) -> Option<str> {
+    count += 1
+    .None
+}
+
+test "event target listener identity includes capture but ignores once" {
+    let target = EventTarget.new<u64>()
+    let event = Event.new("tick")
+    let count: u64 = 0
+    let listener = EventListener.new<u64>(count_event)
+    target.add_event_listener("tick", listener)
+    target.add_event_listener("tick", listener, ListenerOptions { once: true })
+    target.add_event_listener("tick", listener, ListenerOptions { capture: true })
+    target.add_event_listener("tick", EventListener.new<u64>(count_event))
+    target.add_event_listener("Tick", listener)
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    assert count == 3
+    target.remove_event_listener("tick", listener, true)
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    assert count == 5
+}
+
+priv struct DispatchLog {
+    calls: str = "",
+    other: Option<EventListener<DispatchLog>> = .None,
+}
+
+priv fn second_event(mut _target: EventTarget<DispatchLog>, mut event: Event, mut log: DispatchLog) -> Option<str> {
+    log.calls.push("b")
+    event.prevent_default()
+    .None
+}
+
+priv fn replace_event(mut target: EventTarget<DispatchLog>, mut _event: Event, mut log: DispatchLog) -> Option<str> {
+    log.calls.push("a")
+    if log.other is .Some(other) {
+        target.remove_event_listener("x", other)
+        target.add_event_listener("x", other)
+    }
+    .None
+}
+
+priv fn nested_event(mut target: EventTarget<DispatchLog>, mut event: Event, mut log: DispatchLog) -> Option<str> {
+    assert event.dispatching()
+    assert event.type_() == "x"
+    assert (try target.dispatch_event(mut event, mut log)) is .Err(.AlreadyDispatching)
+    log.calls.push("before")
+    let nested = Event.new("x")
+    assert (try target.dispatch_event(mut nested, mut log)) is .Ok(_)
+    log.calls.push("after")
+    .Some("listener failure")
+}
+
+test "event target removal during dispatch invalidates the old registration even after re-add" {
+    let target = EventTarget.new<DispatchLog>()
+    let other = EventListener.new<DispatchLog>(second_event)
+    let log = DispatchLog { other: .Some(other) }
+    let event = Event.new("x", true)
+    target.add_event_listener("x", EventListener.new<DispatchLog>(replace_event), ListenerOptions { once: true })
+    target.add_event_listener("x", other)
+    assert target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "a"
+    assert !target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "ab"
+    assert event.default_prevented()
+    target.remove_event_listener("x", other)
+    assert !target.dispatch_event(mut event, mut log)?.accepted
+}
+
+test "event target snapshots each pass and honors capture-time additions for the regular pass" {
+    let target = EventTarget.new<DispatchLog>()
+    let log = DispatchLog { other: .Some(EventListener.new<DispatchLog>(second_event)) }
+    let event = Event.new("x", true)
+    target.add_event_listener("x", EventListener.new<DispatchLog>(replace_event), ListenerOptions { capture: true })
+    assert !target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "ab"
+}
+
+test "event target once is removed before nested dispatch and failures do not cancel" {
+    let target = EventTarget.new<DispatchLog>()
+    let log = DispatchLog {}
+    let event = Event.new("x")
+    target.add_event_listener("x", EventListener.new<DispatchLog>(nested_event), ListenerOptions { once: true })
+    target.add_event_listener("x", EventListener.new<DispatchLog>(second_event))
+    let result = target.dispatch_event(mut event, mut log)?
+    assert result.accepted
+    assert result.errors.len() == 1 && result.errors[0] == "listener failure"
+    assert log.calls == "beforebafterb"
+    assert !event.dispatching() && !event.cancelable()
+}
+
+priv fn stop_event(mut _target: EventTarget<DispatchLog>, mut event: Event, mut log: DispatchLog) -> Option<str> {
+    log.calls.push("s")
+    event.stop_propagation()
+    .None
+}
+
+priv fn stop_now(mut _target: EventTarget<DispatchLog>, mut event: Event, mut log: DispatchLog) -> Option<str> {
+    log.calls.push("i")
+    event.stop_immediate_propagation()
+    .None
+}
+
+test "event target capture precedes regular listeners and stop flags clear after each dispatch" {
+    let target = EventTarget.new<DispatchLog>()
+    let log = DispatchLog {}
+    let event = Event.new("x", true)
+    let other = EventListener.new<DispatchLog>(second_event)
+    target.add_event_listener("x", EventListener.new<DispatchLog>(stop_now), ListenerOptions { once: true })
+    target.add_event_listener("x", other)
+    target.add_event_listener("x", EventListener.new<DispatchLog>(stop_event), ListenerOptions { capture: true, once: true })
+    target.add_event_listener("x", other, ListenerOptions { capture: true, passive: true })
+    assert target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "sb"
+    assert target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "sbbi"
+    assert !target.dispatch_event(mut event, mut log)?.accepted
+    assert log.calls == "sbbibb"
+}
+
+test "event target skips aborted signals, including a linked source, and allows re-registration" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let target = EventTarget.new<u64>()
+    let listener = EventListener.new<u64>(count_event)
+    let event = Event.new("tick")
+    let count: u64 = 0
+    target.add_event_listener("tick", listener, ListenerOptions { signal: .Some(AbortSignal.abort()) })
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    assert count == 0
+    let linked = AbortSignal.any([controller.signal.clone()])
+    target.add_event_listener("tick", listener, ListenerOptions { signal: .Some(move linked) })
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    controller.abort()
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    assert count == 1
+    target.add_event_listener("tick", listener)
+    assert target.dispatch_event(mut event, mut count)?.accepted
+    assert count == 2
+}
+
+priv fn abort_event(mut _target: EventTarget<AbortEvent>, mut event: Event, mut data: AbortEvent) -> Option<str> {
+    assert event.type_() == "abort" && !event.cancelable()
+    assert data.reason == "closed" && !data.timed_out && data.context == 12
+    .Some("observed")
+}
+
+test "event target dispatch consumes an abort subscription once" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let subscription = controller.signal.subscribe(12)?
+    defer subscription.close()
+    let target = EventTarget.new<AbortEvent>()
+    target.add_event_listener("abort", EventListener.new<AbortEvent>(abort_event))
+    assert subscription.dispatch_event(mut target).is_none()
+    controller.abort("closed")
+    let .Some(result) = subscription.dispatch_event(mut target) else { assert false; return }
+    assert result.accepted && result.errors.len() == 1 && result.errors[0] == "observed"
+    assert subscription.take().is_none()
+    assert subscription.dispatch_event(mut target).is_none()
+}

@@ -14,8 +14,36 @@ the tests cover selected examples and algorithms, not full WPT conformance.
 | Streams | — | Local byte readers, locks, tee and transfer descriptions. Live sources need an embedding. No general WritableStream or TransformStream. |
 | Blob, File, FormData | — | Byte slices, file metadata, repeated fields and multipart parsing and writing. No HTML form constructor. |
 | Abort | — | Controllers, dependent signals, listeners and deadlines. Host scheduling and disconnect handling belong to the embedding. |
+| Events | — | [Single-target dispatch](#portable-events), capture and regular listeners, cancellation, abort signals and listener errors. |
 | Cache | — | `cache_put_allowed` validates selected metadata. No storage or lookup. |
-| DOM, events, storage, WebSocket | — | No document tree, general EventTarget, persistent storage or socket implementation. |
+| DOM, storage, WebSocket | — | No document tree, persistent storage or socket implementation. |
+
+## Portable events
+
+`EventTarget<C>` dispatches synchronously with caller-owned state `C`.
+Keep the `EventListener` value to remove or deduplicate it. Wrapping the same
+function again creates a new identity. A duplicate type, listener and capture
+flag keeps the original options. Each pass sees listeners present at its start
+and skips removed or aborted registrations. A `once` listener is removed
+before its callback runs. Nested dispatch requires a different `Event`;
+reusing an active one fails with `AlreadyDispatching`.
+
+Capture listeners run before regular listeners at the same target.
+`stop_propagation()` lets the current pass finish; `stop_immediate_propagation()`
+also stops the current pass. Both flags reset after dispatch. Only a
+cancelable event outside a passive listener honors `prevent_default()`.
+Cancellation persists across dispatches and makes `DispatchResult.accepted`
+false. Returning `.Some(message)` reports a listener failure in `errors` and
+allows dispatch to continue. Blood traps are unrecoverable.
+
+Keep linked signals in their owning scope. An aborted registration becomes
+ineligible immediately and is reclaimed on a later listener edit or dispatch.
+`subscription.dispatch_event(mut target)` takes a pending notification once
+and dispatches a noncancelable `abort` to `EventTarget<AbortEvent>`. Close
+the subscription as usual. See the [examples in the native tests](src/event_tests.blood).
+
+There is no DOM ancestry, bubbling between targets, shadow tree, trusted
+event, browser default action or automatic scheduling of callbacks.
 
 ## Host contract
 
@@ -31,6 +59,11 @@ host exceptions have separate error variants. A missing key returns `.None`.
 There is no implicit fallback to portable values.
 
 ## Planned work
+
+The next portable milestones are writable and transform streams with
+bounded queues, an explicit Fetch option matrix shared with embeddings,
+and pinned Web Platform Test comparisons with documented exclusions.
+Network dispatch policy and invocation lifetimes stay with each embedding.
 
 1. Expand synchronous URL, query, header and encoding members with pinned IDL
    and native comparisons in Window and Worker contexts.
