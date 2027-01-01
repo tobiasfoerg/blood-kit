@@ -1,0 +1,97 @@
+namespace browser
+
+// Each case runs synchronously inside a fresh host invocation. A failed
+// assertion traps; an unexpected HostError also fails the exported case.
+priv fn urls() needs { web_sys.WebHost } fails { web_sys.HostError } {
+    assert (try web_sys.HostURL.new("")) is .Err(.TypeError)
+    assert (try web_sys.HostURL.new("not a URL")) is .Err(.TypeError)
+    let url = web_sys.HostURL.new("https://EXAMPLE.org:443/a?tag=one&empty=")?
+    assert url.origin()? == "https://example.org"
+    let params = url.search_params()?
+    assert params.get("missing")?.is_none()
+    assert params.get("empty")? == .Some("")
+    assert params.get("tag")? == .Some("one")
+    params.append("name", "a b")?
+    assert url.href()? == "https://example.org/a?tag=one&empty=&name=a+b"
+    let second = url.search_params()?
+    second.append("tag", "two")?
+    assert params.get("tag")? == .Some("one")
+    assert url.href()? == "https://example.org/a?tag=one&empty=&name=a+b&tag=two"
+}
+
+priv fn headers() needs { web_sys.WebHost } fails { web_sys.HostError } {
+    let h = web_sys.HostHeaders.new()?
+    assert h.get("missing")?.is_none()
+    h.set("X-Example", "")?
+    assert h.get("x-example")? == .Some("")
+    h.set("X-Example", "  first  ")?
+    h.append("x-example", "second")?
+    assert h.get("X-EXAMPLE")? == .Some("first, second")
+    assert (try h.get("")) is .Err(.TypeError)
+    assert (try h.set("bad name", "x")) is .Err(.TypeError)
+    assert (try h.append("x-example", "line\nbreak")) is .Err(.TypeError)
+    assert (try h.set("x-example", "😀")) is .Err(.TypeError)
+    assert h.get("x-example")? == .Some("first, second")
+}
+
+priv fn encoding() needs { web_sys.WebHost } fails { web_sys.HostError } {
+    let encoder = web_sys.HostTextEncoder.new()?
+    assert encoder.encode("")?.is_empty()
+    assert std.bytes.eq(encoder.encode("a😀")?, b"a\xf0\x9f\x98\x80")
+    assert std.bytes.eq(encoder.encode("\u{feff}A")?, b"\xef\xbb\xbfA")
+}
+
+// Exercise the same ABI as the generated types. Raw IDs and invalid UTF-8
+// cannot be constructed through the public typed interface.
+priv fn transfers() needs { web_sys.WebHost } {
+    let encoder = web_sys.WebHost.text_encoder_new()
+    assert encoder > 0
+    assert web_sys.WebHost.text_encoder_encode(encoder, b"\xff") == -5
+    let id = web_sys.WebHost.text_encoder_encode(encoder, b"\xef\xbb\xbfA")
+    assert web_sys.WebHost.length(id) == 4
+    let short = Vec.zeroed_u8(3)
+    let bytes = Vec.zeroed_u8(4)
+    assert web_sys.WebHost.read(id, mut short) == -5
+    assert web_sys.WebHost.read(id, mut bytes) == 4
+    assert std.bytes.eq(bytes, b"\xef\xbb\xbfA")
+    assert web_sys.WebHost.read(id, mut bytes) == -2
+    assert web_sys.WebHost.length(id) == -2
+    for _ in 1..1024 { assert web_sys.WebHost.headers_new() > 0 }
+    assert (try web_sys.HostHeaders.new()) is .Err(.LimitExceeded)
+}
+
+priv fn run(which: i32, id: i32) needs { web_sys.WebHost } fails { web_sys.HostError } {
+    match which {
+        0 => urls()?,
+        1 => headers()?,
+        2 => encoding()?,
+        3 => transfers(),
+        4 => {
+            let header = web_sys.WebHost.headers_new()
+            assert header > 0
+            assert web_sys.WebHost.url_href(header) == -2
+            assert web_sys.WebHost.headers_get(0, "x") == -2
+            assert web_sys.WebHost.headers_get(-1, "x") == -2
+        },
+        5 => {
+            assert id > 0
+            assert web_sys.WebHost.headers_get(id, "x") == -2
+        },
+        6 => { assert (try web_sys.HostURL.new("https://example.org/")) is .Err(.Unavailable) },
+        7 => {
+            let url = web_sys.HostURL.new("https://example.org/")?
+            assert (try url.search_params()) is .Err(.Unavailable)
+        },
+        8 => { assert (try web_sys.HostHeaders.new()) is .Err(.Unavailable) },
+        9 => { assert (try web_sys.HostTextEncoder.new()) is .Err(.Unavailable) },
+        _ => { assert false },
+    }
+}
+
+@export("web_test")
+pub fn web_test(which: i32, id: i32) -> i32 {
+    provide { WebImports, WasmWeb } {
+        if (try run(which, id)).is_ok() { return 1 }
+        0
+    }
+}

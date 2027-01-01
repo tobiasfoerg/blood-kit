@@ -1,0 +1,80 @@
+namespace web_sys
+
+test "fragment scanning preserves allowed bytes and stops at encoding boundaries" {
+    let url = URL.new("https://example.test/path?keep=one%20two#old")?
+    let plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    url.set_hash("#${plain}%2f%zz#'")
+    assert url.hash() == "#${plain}%2f%zz#'"
+    assert url.href() == "https://example.test/path?keep=one%20two#${plain}%2f%zz#'"
+
+    for boundary in [31u64, 32u64, 63u64, 64u64] {
+        let prefix = plain[0..boundary]
+        url.set_hash("#${prefix}\t\r\n `\u{0}\u{7f}é項%2f%zz#")
+        assert url.hash() == "#${prefix}%20%60%00%7F%C3%A9%E9%A0%85%2f%zz#"
+        assert url.params.get("keep") == .Some("one two")
+    }
+}
+
+test "scanned query setters distinguish special schemes and attach the decoded pairs" {
+    let special = URL.new("https://example.test/path#kept")?
+    let other = URL.new("custom://example.test/path#kept")?
+    let plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    let input = "?q=${plain}'\t#é項%2f%zz&tag=one+two"
+    special.set_search(input)
+    other.set_search(input)
+    assert special.href() == "https://example.test/path?q=${plain}%27%23%C3%A9%E9%A0%85%2f%zz&tag=one+two#kept"
+    assert other.href() == "custom://example.test/path?q=${plain}'%23%C3%A9%E9%A0%85%2f%zz&tag=one+two#kept"
+    assert special.params.get("q") == .Some("${plain}'#é項/%zz")
+    assert other.params.get("q") == .Some("${plain}'#é項/%zz")
+    assert special.params.get("tag") == .Some("one two")
+    special.params.set("q", "edited")
+    assert special.href() == "https://example.test/path?q=edited&tag=one+two#kept"
+}
+
+test "long credentials retain userinfo escaping and attached components" {
+    let url = URL.new("https://example.test/path?keep=1#kept")?
+    let plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    url.set_username("${plain}\t\r\n:/%2f%zz")
+    url.set_password("${plain}\t#[]é")
+    assert url.username() == "${plain}%09%0D%0A%3A%2F%2f%zz"
+    assert url.password() == "${plain}%09%23%5B%5D%C3%A9"
+    assert url.href() == "https://${plain}%09%0D%0A%3A%2F%2f%zz:${plain}%09%23%5B%5D%C3%A9@example.test/path?keep=1#kept"
+}
+
+test "long component scans match short encoding for isolated and dense escapes" {
+    let plain = std.text.repeat("A", 257)
+    for set in [UrlEncodeSet.Query, UrlEncodeSet.SpecialQuery, UrlEncodeSet.Fragment, UrlEncodeSet.Userinfo] {
+        let dense = ""
+        let expected = ""
+        for i in 0..128 {
+            let byte = std.text.from_utf8_lossy([i.to_u8()])
+            let escaped = encode_url_part(byte, set)
+            assert encode_url_part("${plain} ${plain}${byte}${plain}", set) ==
+                "${plain}%20${plain}${escaped}${plain}"
+            dense.push(byte)
+            expected.push(escaped)
+        }
+        let unicode = "é🦀"
+        let escaped_unicode = "%C3%A9%F0%9F%A6%80"
+        let mixed = "${dense}${unicode}${dense}${plain}${unicode}${plain}"
+        let escaped_mixed = "${expected}${escaped_unicode}${expected}${plain}${escaped_unicode}${plain}"
+        assert encode_url_part(mixed, set) == escaped_mixed
+        // A clean initial sample selects the scanner. Its later scalar batch
+        // can end inside a UTF-8 scalar before clean spans resume.
+        assert encode_url_part(" ${plain}${mixed}", set) == "%20${plain}${escaped_mixed}"
+    }
+}
+
+test "URL setters preserve repeated clean runs between escaped bytes" {
+    let plain = std.text.repeat("z", 256)
+    let input = std.text.repeat("${plain} \t${plain}'${plain}`${plain}#${plain}é%2f", 4)
+    let url = URL.new("https://example.test/route")?
+    url.set_search("?q=${input}")
+    url.set_hash("#${input}")
+    let query = std.text.repeat("${plain}%20${plain}%27${plain}`${plain}%23${plain}%C3%A9%2f", 4)
+    let fragment = std.text.repeat("${plain}%20${plain}'${plain}%60${plain}#${plain}%C3%A9%2f", 4)
+    assert url.search() == "?q=${query}"
+    assert url.hash() == "#${fragment}"
+    let decoded = std.text.repeat("${plain} ${plain}'${plain}`${plain}#${plain}é/", 4)
+    assert url.params.get("q") == .Some(decoded)
+}

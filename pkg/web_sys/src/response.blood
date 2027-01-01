@@ -1,0 +1,166 @@
+namespace web_sys
+
+@derive(Copy)
+pub enum ResponseError {
+    InvalidStatus(u16),
+    InvalidStatusText,
+    BodyNotAllowed(u16),
+    InvalidHeader,
+    InvalidRedirectStatus(u16),
+    InvalidLocation,
+    InvalidJson,
+    BodyUsed,
+}
+
+@derive(Copy, std.Eq)
+pub enum ResponseType { Default, Error, Basic, Cors, Opaque, OpaqueRedirect }
+
+pub struct ResponseInit {
+    pub status: u16 = 200,
+    pub status_text: str = "",
+    pub headers: Headers = Headers {},
+}
+
+pub struct Response {
+    pub status: u16,
+    pub status_text: str = "",
+    pub headers: Headers,
+    pub body: BufferedBody = BufferedBody {},
+    pub type_: ResponseType = .Default,
+    pub url: str = "",
+    pub redirected: bool = false,
+}
+
+impl Body for Response {
+    fn body(value: Self) -> view BufferedBody { value.body }
+    fn headers(value: Self) -> view Headers { value.headers }
+}
+
+/// Fetch's `ok` getter, computed from status.
+pub fn Response.is_ok(r: Response) -> bool { r.status >= 200 && r.status <= 299 }
+
+/// Blood's built-in `.clone()` is a structural copy and cannot report failure.
+/// Retains URL, redirect history, type, status and header guard, with an
+/// independent body cursor.
+pub fn Response.try_clone(r: Response) -> Response fails { BodyError } {
+    Response {
+        body: r.body.try_clone()?, headers: r.headers.clone(), status: r.status,
+        status_text: r.status_text.clone(), type_: r.type_, url: r.url.clone(), redirected: r.redirected,
+    }
+}
+
+priv fn valid_status_text(text: str) -> bool {
+    // In valid UTF-8, code points above U+00FF have a leading byte above 0xC3.
+    // Latin-1 multibyte sequences cannot contain ASCII controls or DEL.
+    let bytes: [u8] = text
+    let n = text.len()
+    let i: u64 = 0
+    if n >= 32 {
+        let space = std.simd.u8x32.splat(' ')
+        let tab = std.simd.u8x32.splat('\t')
+        let del = std.simd.u8x32.splat(0x7F)
+        let max = std.simd.u8x32.splat(0xC3)
+        while i + 32 <= n {
+            let v = std.simd.u8x32.load(bytes, i)
+            if (((v < space) & (v != tab)) | (v == del) | (v > max)).any() { return false }
+            i += 32
+        }
+    }
+    for b in bytes[i..n] {
+        if (b < ' ' && b != '\t') || b == 0x7F || b > 0xC3 { return false }
+    }
+    true
+}
+
+priv fn make_response(move body: BufferedBody, move init: ResponseInit, mime: str, server: bool) -> Response fails { ResponseError } {
+    let ResponseInit { status, status_text, headers: source } = move init
+    if status < 200 || status > 599 { fail .InvalidStatus(status) }
+    if !valid_status_text(status_text) { fail .InvalidStatusText }
+    if (status == 204 || status == 205 || status == 304) && !body.is_null() {
+        fail .BodyNotAllowed(status)
+    }
+    // Keep individual field lines. Iterating entries() here would normalize
+    // combined values a second time and lose whitespace after empty fields.
+    let headers = move source
+    headers.guard_response(server)
+    try {
+        if !mime.is_empty() && !headers.has("content-type")? {
+            headers.append_inferred_type(mime)?
+        }
+    } catch { _ => fail .InvalidHeader }
+    Response { status, status_text: move status_text, headers: move headers, body: move body }
+}
+
+pub fn Response.new(move body: BodyInit = .Empty, move init: ResponseInit = ResponseInit {}) -> Response fails { ResponseError } {
+    response_from_body(move body, move init, false)?
+}
+
+/// Server responses allow setting cookies. The browser constructor filters them.
+pub fn Response.new_server(move body: BodyInit = .Empty, move init: ResponseInit = ResponseInit {}) -> Response fails { ResponseError } {
+    response_from_body(move body, move init, true)?
+}
+
+priv fn response_from_body(move body: BodyInit, move init: ResponseInit, server: bool) -> Response fails { ResponseError } {
+    let (payload, mime) = extract(move body) catch { _ => fail .BodyUsed }
+    make_response(move payload, move init, mime, server)?
+}
+
+/// Encodes `value` with `std.Json` and renders that JSON data as JSON.stringify
+/// would, including JavaScript Number rounding and property order.
+/// Invalid JSON from a custom encoder, or nesting beyond `std.json.MAX_DEPTH`,
+/// fails with `InvalidJson`.
+pub fn Response.json<T: std.Json>(value: T, move init: ResponseInit = ResponseInit {}) -> Response fails { ResponseError } {
+    response_from_json(value, move init, false)?
+}
+
+/// Send a single validated UTF-8 JSON document exactly as the typed writer
+/// emitted it. In particular, 64-bit identifiers never pass through f64.
+pub fn Response.json_server<T: std.Json>(value: T, move init: ResponseInit = ResponseInit {}) -> Response fails { ResponseError } {
+    response_from_json(value, move init, true)?
+}
+
+priv fn response_from_json<T: std.Json>(value: T, move init: ResponseInit, server: bool) -> Response fails { ResponseError } {
+    let payload = BufferedBody { data: .Some(json_response_bytes(value, server)?) }
+    make_response(move payload, move init, "application/json", server)?
+}
+
+/// Network error response: status zero, error type and immutable headers.
+pub fn Response.error() -> Response {
+    let headers = Headers {}
+    headers.freeze()
+    Response { status: 0, type_: .Error, headers: move headers }
+}
+
+/// Build a redirect response with immutable headers. Accepts 301, 302, 303,
+/// 307 and 308; parses and normalizes the URL before validating the status.
+pub fn Response.redirect(url: str, status: u16 = 302) -> Response fails { ResponseError } {
+    let location = parse_url(url) catch { std.Malformed { .. } => fail .InvalidLocation }
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
+        fail .InvalidRedirectStatus(status)
+    }
+    let headers = Headers {}
+    headers.set("location", location.href()) catch { _ => fail .InvalidLocation }
+    headers.freeze()
+    Response { status, headers: move headers }
+}
+
+test "redirect parses normalizable URL whitespace before validating the status" {
+    // fetch/api/response/response-static-redirect.any.js tests the two error kinds.
+    let url = "https://exa\nmp\tle.org/p\ra#x\n"
+    let response = Response.redirect(url, 307)?
+    assert response.headers.get("location")? == .Some("https://example.org/pa#x")
+    assert (try Response.redirect(url, 200)).err() is .Some(.InvalidRedirectStatus(200))
+    assert (try Response.redirect("http://:This is not an url\n", 200)).err() is .Some(.InvalidLocation)
+}
+
+test "response preserves inferred Blob MIME spaces without normalizing explicit headers differently" {
+    // fetch/api/response/response-init-contenttype.any.js covers inference and overrides.
+    let inferred = Response.new(.Blob(Blob.new([], " TEXT/PLAIN ")))?
+    assert inferred.headers.get("content-type")? == .Some(" text/plain ")
+    assert inferred.try_clone()?.headers.get("content-type")? == .Some(" text/plain ")
+    let only_space = Response.new(.Blob(Blob.new([], " ")))?
+    assert only_space.headers.get("content-type")? == .Some(" ")
+    let override = Headers.new([("Content-Type", " custom/type ")])?
+    let explicit = Response.new(.Blob(Blob.new([], " TEXT/PLAIN ")), ResponseInit { headers: move override })?
+    assert explicit.headers.get("content-type")? == .Some("custom/type")
+}

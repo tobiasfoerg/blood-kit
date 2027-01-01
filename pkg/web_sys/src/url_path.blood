@@ -1,0 +1,123 @@
+namespace web_sys
+
+/// Replaces the path, except on URLs with an opaque path.
+pub fn URL.set_pathname(mut url: URL, value: str) {
+    if url.opaque_path() { return }
+
+    let special = url_special(url.inner.scheme)
+    let file = url.inner.scheme == "file"
+    // A leading slash after the fixed authority starts the path, even for //.
+    // The parser strips tabs/newlines and the final '?' prevents trailing trim.
+    if special && !file && value.starts_with("/") && !value.contains("?") && !value.contains("#")
+        && (try std.url.parse("https://path.invalid${value}?")) is .Ok(parsed) {
+        url.inner.path = move parsed.path
+        url.refresh()
+        return
+    }
+
+    if !file && !value.is_empty() && !value.starts_with("/")
+        && relative_path(value, special) is .Some(path) {
+        url.inner.path = move path
+        url.refresh()
+        return
+    }
+
+    let input = url_strip_tabs(value)
+    if input.is_empty() && !special && url.has_authority() {
+        url.inner.path = ""
+    } else {
+        let base = if file { "file://path.invalid/" }
+            else if special { "https://path.invalid/" }
+            else { "path://path.invalid/" }
+        let path = input.replace("?", "%3F").replace("#", "%23")
+        let slash = if path.starts_with("/") || (special && path.starts_with("\\")) { "" } else { "/" }
+        // The leading dot segment forces path parsing even for // or \\ input.
+        // The final delimiter keeps the parser from trimming trailing spaces or controls.
+        let .Ok(parsed) = try std.url.resolve(base, "/.${slash}${path}?") else { return }
+        url.inner.path = parsed.path.clone()
+    }
+    url.refresh()
+}
+
+// The path percent-encode set also treats '?' and '#' as path data here.
+priv const PATH_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.range(127, 255)
+    .union(std.bytes.ByteSet.ascii_ctrl_or(b" \"#<>?^`{}"))
+
+priv fn relative_path_needs_parser(bytes: [u8], special: bool) -> bool {
+    if bytes[0] == '.' || (bytes.len >= 3 && bytes[0] == '%' && bytes[1] == '2'
+        && (bytes[2] | 32) == 'e') { return true }
+    let at = 0u64
+    // Three extra bytes let each lane check the full "/%2e" prefix across block boundaries.
+    while bytes.len - at >= 35 {
+        let current = std.simd.u8x32.load(bytes, at)
+        // Stripping these bytes can expose a separator or form a dot segment.
+        let stripped = (current == '\t') | (current == '\r') | (current == '\n')
+        if std.simd.boolx32.any(stripped) || (special && std.simd.boolx32.any(current == '\\')) {
+            return true
+        }
+        let slash = current == '/'
+        if std.simd.boolx32.any(slash) {
+            let first = std.simd.u8x32.load(bytes, at + 1)
+            if std.simd.boolx32.any(slash & (first == '.')) { return true }
+            let percent = slash & (first == '%')
+            if std.simd.boolx32.any(percent) {
+                let second = std.simd.u8x32.load(bytes, at + 2)
+                let third = std.simd.u8x32.load(bytes, at + 3) | std.simd.u8x32.splat(32)
+                if std.simd.boolx32.any(percent & (second == '2') & (third == 'e')) { return true }
+            }
+        }
+        at += 32
+    }
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == '\t' || b == '\r' || b == '\n' || (b == '\\' && special) { return true }
+        if b == '/' && bytes.len - at >= 2 {
+            let first = bytes[at + 1]
+            if first == '.' || (bytes.len - at >= 4 && first == '%' && bytes[at + 2] == '2'
+                && (bytes[at + 3] | 32) == 'e') { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn relative_path(value: str, special: bool) -> Option<str> {
+    let bytes: [u8] = value
+    if relative_path_needs_parser(bytes, special) { return .None }
+    let .Some(first) = PATH_STOPS.find_first(bytes, 0) else {
+        let path = "/"
+        path.push(value)
+        return .Some(move path)
+    }
+    let out = std.text.Builder.with_capacity(value.len() + 1)
+    out.push_byte('/')
+    let start = 0
+    let stop = first
+    while stop < bytes.len {
+        let b = bytes[stop]
+        if start < stop { out.push_str_range(value, start, stop - start) }
+        out.push_byte('%')
+        out.push_hex(b.to_u64(), 2, .Upper)
+        start = stop + 1
+        stop = start
+        // Check nearby escapes directly; use the bulk scan for longer spans.
+        while stop < bytes.len && stop - start < 16 && !PATH_STOPS.contains(bytes[stop]) {
+            stop += 1
+        }
+        if stop - start == 16 {
+            stop = PATH_STOPS.find_first(bytes, stop) ?? bytes.len
+        }
+    }
+    if start < bytes.len { out.push_str_range(value, start, bytes.len - start) }
+    .Some(out.finish())
+}
+
+/// Replaces the fragment; empty input removes it, while `"#"` leaves a bare delimiter.
+pub fn URL.set_hash(mut url: URL, value: str) {
+    if value.is_empty() {
+        url.inner.fragment = .None
+    } else {
+        let start = if value.starts_with("#") { 1 } else { 0 }
+        url.inner.fragment = .Some(encode_url_part(value[start..value.len()], .Fragment))
+    }
+}

@@ -1,0 +1,144 @@
+namespace web_sys
+
+// Label fixtures from the WHATWG Encoding Standard's HTML table, §4.2:
+// https://encoding.spec.whatwg.org/commit-snapshots/12e5ae955f719d0cbb597547af9e1c68b28db923/#names-and-labels
+// See encoding_labels.blood for the WHATWG copyright and license.
+priv fn check_label_fixture(canonical: str, aliases: str) fails { TextDecoderError } {
+    let ascii = ""
+    let input: [u8; 130] = [0xff; 130]
+    for i in 0..128 {
+        input[i + 1] = i.to_u8()
+        std.text.push_byte(mut ascii, i.to_u8())
+    }
+    for alias in aliases.split(" ") {
+        let .Some(encoding) = encoding_for_label(alias) else { fail .UnsupportedEncoding }
+        assert encoding_name(encoding) == canonical
+        if canonical == "replacement" {
+            assert (try TextDecoder.new(alias)).err() is .Some(.UnsupportedEncoding)
+        } else {
+            let decoder = TextDecoder.new(alias, TextDecoderOptions { fatal: true })?
+            assert decoder.encoding() == canonical
+            if !(encoding is .Utf8 | .Utf16Le | .Utf16Be | .Iso2022Jp) {
+                assert decoder.decode(input[1..129])? == ascii
+                assert decoder.decode(input[1..64], true)? == ascii[0..63]
+                assert decoder.decode(input[64..129], true)? == ascii[63..128]
+                assert decoder.decode()? == ""
+            }
+        }
+    }
+}
+
+test "all 228 WHATWG labels resolve and ASCII-compatible legacy labels preserve ASCII" {
+    check_label_fixture("utf-8", "unicode-1-1-utf-8 unicode11utf8 unicode20utf8 utf-8 utf8 x-unicode20utf8")?
+    check_label_fixture("ibm866", "866 cp866 csibm866 ibm866")?
+    check_label_fixture("iso-8859-2", "csisolatin2 iso-8859-2 iso-ir-101 iso8859-2 iso88592 iso_8859-2 iso_8859-2:1987 l2 latin2")?
+    check_label_fixture("iso-8859-3", "csisolatin3 iso-8859-3 iso-ir-109 iso8859-3 iso88593 iso_8859-3 iso_8859-3:1988 l3 latin3")?
+    check_label_fixture("iso-8859-4", "csisolatin4 iso-8859-4 iso-ir-110 iso8859-4 iso88594 iso_8859-4 iso_8859-4:1988 l4 latin4")?
+    check_label_fixture("iso-8859-5", "csisolatincyrillic cyrillic iso-8859-5 iso-ir-144 iso8859-5 iso88595 iso_8859-5 iso_8859-5:1988")?
+    check_label_fixture("iso-8859-6", "arabic asmo-708 csiso88596e csiso88596i csisolatinarabic ecma-114 iso-8859-6 iso-8859-6-e iso-8859-6-i iso-ir-127 iso8859-6 iso88596 iso_8859-6 iso_8859-6:1987")?
+    check_label_fixture("iso-8859-7", "csisolatingreek ecma-118 elot_928 greek greek8 iso-8859-7 iso-ir-126 iso8859-7 iso88597 iso_8859-7 iso_8859-7:1987 sun_eu_greek")?
+    check_label_fixture("iso-8859-8", "csiso88598e csisolatinhebrew hebrew iso-8859-8 iso-8859-8-e iso-ir-138 iso8859-8 iso88598 iso_8859-8 iso_8859-8:1988 visual")?
+    check_label_fixture("iso-8859-8-i", "csiso88598i iso-8859-8-i logical")?
+    check_label_fixture("iso-8859-10", "csisolatin6 iso-8859-10 iso-ir-157 iso8859-10 iso885910 l6 latin6")?
+    check_label_fixture("iso-8859-13", "iso-8859-13 iso8859-13 iso885913")?
+    check_label_fixture("iso-8859-14", "iso-8859-14 iso8859-14 iso885914")?
+    check_label_fixture("iso-8859-15", "csisolatin9 iso-8859-15 iso8859-15 iso885915 iso_8859-15 l9")?
+    check_label_fixture("iso-8859-16", "iso-8859-16")?
+    check_label_fixture("koi8-r", "cskoi8r koi koi8 koi8-r koi8_r")?
+    check_label_fixture("koi8-u", "koi8-ru koi8-u")?
+    check_label_fixture("macintosh", "csmacintosh mac macintosh x-mac-roman")?
+    check_label_fixture("windows-874", "dos-874 iso-8859-11 iso8859-11 iso885911 tis-620 windows-874")?
+    check_label_fixture("windows-1250", "cp1250 windows-1250 x-cp1250")?
+    check_label_fixture("windows-1251", "cp1251 windows-1251 x-cp1251")?
+    check_label_fixture("windows-1252", "ansi_x3.4-1968 ascii cp1252 cp819 csisolatin1 ibm819 iso-8859-1 iso-ir-100 iso8859-1 iso88591 iso_8859-1 iso_8859-1:1987 l1 latin1 us-ascii windows-1252 x-cp1252")?
+    check_label_fixture("windows-1253", "cp1253 windows-1253 x-cp1253")?
+    check_label_fixture("windows-1254", "cp1254 csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso88599 iso_8859-9 iso_8859-9:1989 l5 latin5 windows-1254 x-cp1254")?
+    check_label_fixture("windows-1255", "cp1255 windows-1255 x-cp1255")?
+    check_label_fixture("windows-1256", "cp1256 windows-1256 x-cp1256")?
+    check_label_fixture("windows-1257", "cp1257 windows-1257 x-cp1257")?
+    check_label_fixture("windows-1258", "cp1258 windows-1258 x-cp1258")?
+    check_label_fixture("x-mac-cyrillic", "x-mac-cyrillic x-mac-ukrainian")?
+    check_label_fixture("gbk", "chinese csgb2312 csiso58gb231280 gb2312 gb_2312 gb_2312-80 gbk iso-ir-58 x-gbk")?
+    check_label_fixture("gb18030", "gb18030")?
+    check_label_fixture("big5", "big5 big5-hkscs cn-big5 csbig5 x-x-big5")?
+    check_label_fixture("euc-jp", "cseucpkdfmtjapanese euc-jp x-euc-jp")?
+    check_label_fixture("iso-2022-jp", "csiso2022jp iso-2022-jp")?
+    check_label_fixture("shift_jis", "csshiftjis ms932 ms_kanji shift-jis shift_jis sjis windows-31j x-sjis")?
+    check_label_fixture("euc-kr", "cseuckr csksc56011987 euc-kr iso-ir-149 korean ks_c_5601-1987 ks_c_5601-1989 ksc5601 ksc_5601 windows-949")?
+    check_label_fixture("replacement", "csiso2022kr hz-gb-2312 iso-2022-cn iso-2022-cn-ext iso-2022-kr replacement")?
+    check_label_fixture("utf-16be", "unicodefffe utf-16be")?
+    check_label_fixture("utf-16le", "csunicode iso-10646-ucs-2 ucs-2 unicode unicodefeff utf-16 utf-16le")?
+    check_label_fixture("x-user-defined", "x-user-defined")?
+}
+
+// The full decoded UTF-8 output for bytes 00..FF is fingerprinted with
+// FNV-1a (32-bit). This keeps the fixture small while checking every entry.
+priv fn single_byte_fingerprint(text: str) -> u64 {
+    let value: u64 = 2166136261
+    for byte in std.bytes.of_str(text) {
+        value = ((value ^ byte.to_u64()) * 16777619) & 0xffffffff
+    }
+    value
+}
+
+priv fn check_byte_fixture(label: str, fingerprint: u64, unmapped: [u8]) fails { TextDecoderError } {
+    let input: [u8; 256] = [0; 256]
+    for i in 0..256 { input[i] = i.to_u8() }
+    let d = TextDecoder.new(label)?
+    let one_shot = d.decode(input)?
+    assert single_byte_fingerprint(one_shot) == fingerprint
+    let streamed = ""
+    let strict = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+    let next_unmapped: u64 = 0
+    for byte in input {
+        let decoded = d.decode([byte], true)?
+        streamed.push(decoded)
+        if next_unmapped < unmapped.len() && byte == unmapped[next_unmapped] {
+            assert decoded == "�"
+            assert (try strict.decode([byte], true)).err() is .Some(.InvalidData)
+            next_unmapped += 1
+        } else {
+            assert strict.decode([byte], true)? == decoded
+        }
+    }
+    assert next_unmapped == unmapped.len()
+    assert streamed == one_shot
+    assert d.decode()? == ""
+    assert strict.decode()? == ""
+}
+
+// Independent fixtures calculated from the published index-*.txt files at
+// https://encoding.spec.whatwg.org/, including every unmapped pointer.
+// The x-user-defined result follows the formula in §14.5.1.
+// See encoding_single_byte_indices.blood for the WHATWG copyright and license.
+test "single-byte decoders match every byte and unmapped pointer in the WHATWG indices" {
+    check_byte_fixture("ibm866", 0xf4c6e8aa, b"")?
+    check_byte_fixture("iso-8859-2", 0x9531b1b6, b"")?
+    check_byte_fixture("iso-8859-3", 0x71f5f617, b"\xa5\xae\xbe\xc3\xd0\xe3\xf0")?
+    check_byte_fixture("iso-8859-4", 0x0dc1d92f, b"")?
+    check_byte_fixture("iso-8859-5", 0xde843fef, b"")?
+    check_byte_fixture("iso-8859-6", 0x9e54ee42, b"\xa1\xa2\xa3\xa5\xa6\xa7\xa8\xa9\xaa\xab\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbc\xbd\xbe\xc0\xdb\xdc\xdd\xde\xdf\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff")?
+    check_byte_fixture("iso-8859-7", 0xca0d3d89, b"\xae\xd2\xff")?
+    check_byte_fixture("iso-8859-8", 0x0efbe29d, b"\xa1\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xfb\xfc\xff")?
+    check_byte_fixture("iso-8859-8-i", 0x0efbe29d, b"\xa1\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xfb\xfc\xff")?
+    check_byte_fixture("iso-8859-10", 0x8dd9fefb, b"")?
+    check_byte_fixture("iso-8859-13", 0x290d8421, b"")?
+    check_byte_fixture("iso-8859-14", 0x4be4a875, b"")?
+    check_byte_fixture("iso-8859-15", 0x63ae8b40, b"")?
+    check_byte_fixture("iso-8859-16", 0x28c156e2, b"")?
+    check_byte_fixture("koi8-r", 0x8f5185dd, b"")?
+    check_byte_fixture("koi8-u", 0x0cce12a1, b"")?
+    check_byte_fixture("macintosh", 0x39605175, b"")?
+    check_byte_fixture("windows-874", 0x7c892933, b"\xdb\xdc\xdd\xde\xfc\xfd\xfe\xff")?
+    check_byte_fixture("windows-1250", 0xc263ba75, b"")?
+    check_byte_fixture("windows-1251", 0x3d69dc05, b"")?
+    check_byte_fixture("windows-1252", 0x7931c13a, b"")?
+    check_byte_fixture("windows-1253", 0xd03bcd70, b"\xaa\xd2\xff")?
+    check_byte_fixture("windows-1254", 0xfb66a274, b"")?
+    check_byte_fixture("windows-1255", 0x1bb85b7f, b"\xd9\xda\xdb\xdc\xdd\xde\xdf\xfb\xfc\xff")?
+    check_byte_fixture("windows-1256", 0x6f71f10b, b"")?
+    check_byte_fixture("windows-1257", 0x466f26ae, b"\xa1\xa5")?
+    check_byte_fixture("windows-1258", 0x3846d743, b"")?
+    check_byte_fixture("x-mac-cyrillic", 0x5fbeae25, b"")?
+    check_byte_fixture("x-user-defined", 0x591d1245, b"")?
+}

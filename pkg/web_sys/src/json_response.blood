@@ -1,0 +1,695 @@
+namespace web_sys
+
+fn json_response_bytes<T: std.Json>(value: T, server: bool) -> Vec<u8> fails { ResponseError } {
+    // Validate the writer's bytes before converting to text. std.json.encode
+    // repairs invalid UTF-8, which would silently change a custom writer's data.
+    let scratch: [u8; 256] = [0; 256]
+    let size: u64 = 0
+    std.Json.to_json(value, mut scratch, mut size)
+    if size <= scratch.len() {
+        let bytes = scratch[0..size]
+        if checked_document(bytes, server)? is .Some(json) { return move json }
+        return bytes.to_vec()
+    }
+    let encoded = std.bytes.Bytes.new()
+    encoded.resize(size, 0)
+    let written: u64 = 0
+    let dst = encoded.slice_mut(0, size)
+    std.Json.to_json(value, mut dst, mut written)
+    if written != size { fail .InvalidJson }
+    if checked_document(encoded.view_of(), server)? is .Some(json) { return move json }
+    encoded.into_vec()
+}
+
+@derive(Copy)
+priv struct StringArrayScan {
+    inside: bool = false,
+    after_quote: bool = false,
+    literal_bytes: u32 = 0,
+}
+
+// An unescaped string and its separators have the same grammar in reverse.
+@inline(always)
+priv fn scan_string_array_block(mut scan: StringArrayScan, block: simd<u8, 32>, reverse: bool) -> bool {
+    if ((block == std.simd.u8x32.splat('\\')) | std.simd.u8x32.in_range(block, 0, 31)).any() { return false }
+    let quotes = (block == std.simd.u8x32.splat('"')).bitmask()
+    // The ordinary parser is cheap on long literal runs. The 32-byte cap
+    // means only runs crossing a block boundary need a length check.
+    if quotes == 0 {
+        if !scan.inside || scan.literal_bytes != 0 { return false }
+        scan.literal_bytes = 32
+        return true
+    }
+
+    let commas = (block == std.simd.u8x32.splat(',')).bitmask()
+    if reverse {
+        quotes = quotes.reverse_bits()
+        commas = commas.reverse_bits()
+    }
+    if scan.literal_bytes + quotes.trailing_zeros() > 32 { return false }
+    scan.literal_bytes = quotes.leading_zeros()
+    // Prefix XOR toggles the inside bit at every quote (inclusive).
+    let content = quotes
+    content ^= content << 1
+    content ^= content << 2
+    content ^= content << 4
+    content ^= content << 8
+    content ^= content << 16
+    if scan.inside { content = ~content }
+
+    // Every outside byte, except a closing quote, must be a comma
+    // immediately following a closing quote in the scan direction.
+    let closing = quotes & ~content
+    let separators = ~(quotes | content)
+    let expected = (closing << 1) | (if scan.after_quote { 1u32 } else { 0u32 })
+    if separators != expected || separators & ~commas != 0 { return false }
+    scan.inside = (content >> 31) != 0
+    scan.after_quote = (closing >> 31) != 0
+    true
+}
+
+// Compact root arrays of unescaped strings are already in JSON.stringify form.
+// The caller has validated UTF-8 and checked for the opening bracket and quote.
+@inline(never)
+priv fn canonical_string_array(raw: [u8]) -> bool {
+    let end = raw.len - 1
+    if raw[end] != ']' || raw[end - 1] != '"' { return false }
+    // Reject sparse endpoints before running either scan.
+    let sample: u64 = 33
+    if std.bytes.find_byte(raw, 2, 2 + sample, '"') == 2 + sample { return false }
+    if std.bytes.rfind_byte(raw[end - sample - 1..end - 1], '"').is_none() { return false }
+
+    let left = StringArrayScan {}
+    let right = StringArrayScan {}
+    let front: u64 = 1
+    let back = end
+    // Outliers near either end should be found before we scan the opposite
+    // part of the array. Only the gap where the two scans meet is scalar.
+    while back - front >= 64 {
+        if !scan_string_array_block(mut left, std.simd.u8x32.load(raw, front), false) { return false }
+        back -= 32
+        if !scan_string_array_block(mut right, std.simd.u8x32.load(raw, back), true) { return false }
+        front += 32
+    }
+    if back - front >= 32 {
+        if !scan_string_array_block(mut left, std.simd.u8x32.load(raw, front), false) { return false }
+        front += 32
+    }
+    for i in front..back {
+        let byte = raw[i]
+        if left.inside {
+            if byte == '\\' || byte < 32 { return false }
+            if byte == '"' {
+                left.inside = false
+                left.after_quote = true
+                left.literal_bytes = 0
+            } else {
+                left.literal_bytes += 1
+                if left.literal_bytes > 32 { return false }
+            }
+        } else if left.after_quote {
+            if byte != ',' { return false }
+            left.after_quote = false
+        } else {
+            if byte != '"' { return false }
+            left.inside = true
+            left.literal_bytes = 0
+        }
+    }
+    // At the join, both sides must be inside a string, or exactly one
+    // side must be next to a quote (and the other next to its comma).
+    if left.inside != right.inside { return false }
+    if left.inside { return left.literal_bytes + right.literal_bytes <= 32 }
+    left.after_quote != right.after_quote
+}
+
+// None means the original bytes are valid and can be sent directly.
+fn checked_document(encoded: [u8], server: bool) -> Option<Vec<u8>> fails { ResponseError } {
+    if !server && canonical_unsigned_array(encoded) { return .None }
+    if !std.bytes.is_valid_utf8(encoded) { fail .InvalidJson }
+    if !server && encoded.len > 256 && encoded[0] == '[' && encoded[1] == '"' {
+        if canonical_string_array(encoded) { return .None }
+    }
+    let input = std.json.Cursor.new(encoded)
+    let .Some(root) = input.next_doc() catch { _ => fail .InvalidJson } else { fail .InvalidJson }
+    if !input.at_end() { fail .InvalidJson }
+    if server { return .None }
+    let out = std.bytes.Bytes.with_capacity(encoded.len())
+    let root_kind = try {
+        root.kind()?
+    } catch {
+        _ => fail .InvalidJson,
+    }
+    if root_kind is .Object {
+        // Group and order root fields first so discarded duplicate values
+        // never enter subtree preflight; surviving values use the shared path.
+        write_response_object_cursor(mut out, root, .Subtree) catch { _ => fail .InvalidJson }
+    } else {
+        write_response_subtree(mut out, root, root_kind) catch { _ => fail .InvalidJson }
+    }
+    .Some(out.into_vec())
+}
+
+// Prove that a compact array contains only nonnegative safe integers. In that
+// case its ASCII bytes are already valid JSON in JavaScript's output spelling.
+priv fn canonical_unsigned_array(raw: [u8]) -> bool {
+    if raw.len <= 256 || raw[0] != '[' || raw[raw.len - 1] != ']' { return false }
+    let end = raw.len - 1
+    if !std.text.is_ascii_digit(raw[1]) || !std.text.is_ascii_digit(raw[end - 1]) { return false }
+    let at: u64 = 1
+    let run: u32 = 0
+    let comma_simd = std.simd.u8x16.splat(',')
+    let zero_simd = std.simd.u8x16.splat('0')
+    let open_simd = std.simd.u8x16.splat('[')
+    while at + 16 <= end {
+        let current = std.simd.u8x16.load(raw, at)
+        let previous = std.simd.u8x16.load(raw, at - 1)
+        let next = std.simd.u8x16.load(raw, at + 1)
+        let comma = current == comma_simd
+        let digit = std.simd.u8x16.in_range(current, '0', '9')
+        let previous_separator = (previous == comma_simd) | (previous == open_simd)
+        let next_digit = std.simd.u8x16.in_range(next, '0', '9')
+        let leading_zero = (current == zero_simd) & previous_separator & next_digit
+        if (!(comma | digit) | (comma & previous_separator) | leading_zero).any() { return false }
+
+        // Runs between two commas in this block are at most 14 digits.
+        // Longer runs cross a boundary. Sixteen starting below 9 are safe;
+        // leave the rest, including values near 2^53, to the normal path.
+        let delimiters = comma.bitmask()
+        let width = run + std.num.min(delimiters.trailing_zeros(), 16u32)
+        if width > 16 || (width == 16 && raw[at - run.to_u64()] >= '9') { return false }
+        run = if delimiters == 0 { width } else { delimiters.leading_zeros() - 16 }
+        at += 16
+    }
+    while at < end {
+        let c = raw[at]
+        if c == ',' {
+            if run == 0 { return false }
+            run = 0
+        } else {
+            if c < '0' || c > '9' || run >= 16 { return false }
+            if run == 0 && c == '0' && raw[at + 1] != ',' && at + 1 != end { return false }
+            if run == 15 && raw[at - 15] >= '9' { return false }
+            run += 1
+        }
+        at += 1
+    }
+    run != 0
+}
+
+priv fn document_streamable(raw: [u8], last_brace: u64) -> bool fails { std.json.Bad } {
+    let pull = std.json.Pull.new(raw)
+    let kind = std.json.Pull.peek_kind(pull)?
+    streamable_value(mut pull, kind, last_brace)?
+}
+
+priv fn streamable_value(
+    mut pull: std.json.Pull, kind: std.json.Kind, last_brace: u64,
+) -> bool fails { std.json.Bad } {
+    match kind {
+        .Object => {
+            pull.enter_object()?
+            let keys: [u64; 16] = [0u64; 16]
+            let count: u64 = 0
+            let last_index: u64 = 0
+            let has_index = false
+            let ordinary_seen = false
+            while pull.next_field_key()? is .Some(key) {
+                if count == keys.len() || std.json.find_escape(key, 0) != key.len {
+                    return false
+                }
+                // The hash is only a negative filter: equal hashes choose the
+                // canonical Cursor path. Collisions may cost time but cannot
+                // change output.
+                let key_hash = std.hash.fnv1a(key)
+                for i in 0..count {
+                    if keys[i] == key_hash { return false }
+                }
+                keys[count] = key_hash
+                count += 1
+                let index = property_index(key)
+                if index == 4294967295u64 {
+                    ordinary_seen = true
+                } else {
+                    if ordinary_seen || (has_index && index <= last_index) { return false }
+                    last_index = index
+                    has_index = true
+                }
+                let value_kind = pull.peek_kind()?
+                if !streamable_value(mut pull, value_kind, last_brace)? { return false }
+            }
+            true
+        },
+        .Array => {
+            // No `{` after this point: the array cannot contain an object.
+            if pull.offset() > last_brace {
+                pull.skip_value()?
+                return true
+            }
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(item_kind) {
+                if !streamable_value(mut pull, item_kind, last_brace)? { return false }
+            }
+            true
+        },
+        _ => {
+            pull.skip_value()?
+            true
+        },
+    }
+}
+
+// Shared subtree path for non-object roots and surviving root-object values.
+// Eligibility before rendering keeps ineligible objects from formatting large
+// discarded values. A brace inside a string may be found here; that is
+// conservative and can only suppress the array shortcut, never skip an object.
+priv fn write_response_subtree(
+    mut out: std.bytes.Bytes, value: std.json.Cursor, kind: std.json.Kind,
+) fails { std.json.Bad, std.Malformed } {
+    match kind {
+        .Object | .Array => {
+            let raw = value.raw()?
+            if kind is .Array && canonical_unsigned_array(raw) {
+                out.push_bytes(raw)
+                return
+            }
+            let last_brace = std.bytes.rfind_byte(raw, '{')
+            if last_brace is .Some(last) {
+                if !document_streamable(raw, last)? {
+                    if kind is .Array && write_response_chains(mut out, value, raw)? { return }
+                    write_response_json_cursor(mut out, value)?
+                    return
+                }
+            }
+            write_response_json(mut out, raw, kind)?
+        },
+        _ => write_response_json_cursor(mut out, value)?,
+    }
+}
+
+// Single-child wrappers already in canonical form can be copied verbatim.
+// Only optimize deep chains with a small scalar-only object at the leaf.
+priv const RESPONSE_CHAIN_MIN_DEPTH: u64 = 8;
+priv const RESPONSE_CHAIN_MIN_BYTES: u64 = 96;
+priv const RESPONSE_CHAIN_MAX_BYTES: u64 = 1024;
+
+@derive(Copy)
+priv struct ResponseChainLeaf {
+    start: u64,
+    end: u64,
+    item_len: u64,
+}
+
+priv fn response_chain_leaf(raw: [u8], first_item: bool) -> Option<ResponseChainLeaf> fails { std.json.Bad } {
+    let pull = std.json.Pull.new(raw)
+    let kind = if first_item {
+        pull.enter_array()?
+        pull.next_elem_kind()?
+    } else {
+        pull.next_doc()?
+    }
+    let .Some(first_kind) = kind else { return .None }
+    let start = pull.offset()
+    let current = first_kind
+    let depth: u64 = 0
+    let leaf: u64 = 0
+    while true {
+        let at = pull.offset()
+        if current is .Array {
+            pull.enter_array()?
+            let .Some(child) = pull.next_elem_kind()? else { return .None }
+            if pull.offset() != at + 1 { return .None }
+            current = child
+        } else if current is .Object {
+            pull.enter_object()?
+            let .Some(key) = pull.next_field_key()? else { return .None }
+            let child = pull.peek_kind()?
+            if !(child is .Array || child is .Object) {
+                leaf = at
+                break
+            }
+            // Only `{`, two quotes, and `:` may surround the raw key.
+            if pull.offset() != at + key.len + 4 || std.json.find_escape(key, 0) != key.len { return .None }
+            current = child
+        } else {
+            return .None
+        }
+        depth += 1
+    }
+
+    if depth < RESPONSE_CHAIN_MIN_DEPTH { return .None }
+    pull.skip_value()?
+    let count: u64 = 1
+    while pull.next_field_key()?.is_some() {
+        let field = pull.peek_kind()?
+        if count == 16 || field is .Array || field is .Object { return .None }
+        pull.skip_value()?
+        count += 1
+    }
+
+    // The full document is already validated, so consecutive close tokens
+    // must close the wrappers just entered. Whitespace or a sibling's comma
+    // leaves this item on the original path.
+    let end = pull.offset()
+    if raw.len - end < depth { return .None }
+    for i in end..end + depth {
+        if raw[i] != ']' && raw[i] != '}' { return .None }
+    }
+    .Some(ResponseChainLeaf { start: leaf - start, end: end - start, item_len: end + depth - start })
+}
+
+priv fn write_response_chains(mut out: std.bytes.Bytes, value: std.json.Cursor, raw: [u8])
+    -> bool fails { std.json.Bad, std.Malformed } {
+    // Probe only a prefix. A shape mismatch or reaching the end of the
+    // prefix leaves the validated document on its original path.
+    let prefix = raw[0..std.num.min(raw.len, RESPONSE_CHAIN_MAX_BYTES)]
+    let .Some(leaf) = response_chain_leaf(prefix, true) catch { std.json.Bad { .. } => .None } else { return false }
+    let items = value
+    let .Some(first) = items.next_elem()? else { return false }
+    let first_raw = first.raw()?
+    if first_raw.len < RESPONSE_CHAIN_MIN_BYTES { return false }
+    out.push_byte('[')
+    write_response_chain(mut out, first_raw, leaf)?
+    let misses: u64 = 0
+    while items.next_elem()? is .Some(item) {
+        out.push_byte(',')
+        let next = item.raw()?
+        let initial = next[0]
+        // These validated literals already have their canonical spelling.
+        if initial == 'n' || initial == 't' || initial == 'f' {
+            out.push_bytes(next)
+            continue
+        }
+        // Most heterogeneous array items cannot hold a chain. Avoid opening
+        // a second parser for ordinary scalars and small containers.
+        if next.len >= RESPONSE_CHAIN_MIN_BYTES && next.len <= RESPONSE_CHAIN_MAX_BYTES &&
+            (initial == '[' || initial == '{') {
+            // After a run of near misses, sample candidate containers.
+            // A match restores full probing.
+            if misses < 4 || misses % 4 == 0 {
+                if response_chain_leaf(next, false)? is .Some(at) {
+                    write_response_chain(mut out, next, at)?
+                    misses = 0
+                    continue
+                }
+            }
+            misses += 1
+        }
+        write_response_json_cursor(mut out, item)?
+    }
+    out.push_byte(']')
+    true
+}
+
+priv fn write_response_chain(mut out: std.bytes.Bytes, raw: [u8], leaf: ResponseChainLeaf)
+    fails { std.json.Bad, std.Malformed } {
+    if leaf.item_len != raw.len { fail std.Malformed { at: leaf.item_len } }
+    out.push_bytes(raw[0..leaf.start])
+    write_response_object_cursor(mut out, std.json.Cursor.new(raw[leaf.start..leaf.end]), .Cursor)?
+    out.push_bytes(raw[leaf.end..raw.len])
+}
+
+priv fn write_response_json(mut out: std.bytes.Bytes, raw: [u8], kind: std.json.Kind) fails { std.json.Bad, std.Malformed } {
+    let pull = std.json.Pull.new(raw)
+    write_response_value(mut out, mut pull, kind)?
+}
+
+priv fn write_response_value(
+    mut out: std.bytes.Bytes, mut pull: std.json.Pull, kind: std.json.Kind,
+) fails { std.json.Bad, std.Malformed } {
+    match kind {
+        .Number => write_response_number_token(mut out, pull.read_raw()?)?,
+        .Str => write_response_string(mut out, pull.read_str_raw()?),
+        .Object => write_response_object(mut out, mut pull)?,
+        .Array => {
+            pull.enter_array()?
+            out.push_byte('[')
+            let first = true
+            while pull.next_elem_kind()? is .Some(item_kind) {
+                if !first { out.push_byte(',') }
+                write_response_value(mut out, mut pull, item_kind)?
+                first = false
+            }
+            out.push_byte(']')
+        },
+        .Bool | .Null => out.push_bytes(pull.read_raw()?),
+    }
+}
+
+// Both readers have validated the number grammar. Copy safe integer tokens
+// directly so one unusual element does not make the surrounding integers
+// pay for parsing and formatting again.
+priv fn write_response_number_token(mut out: std.bytes.Bytes, raw: [u8]) fails { std.Malformed } {
+    let start: u64 = if raw[0] == '-' { 1 } else { 0 }
+    let digits = raw.len - start
+    if digits <= 15 || (digits == 16 && raw[start] < '9') {
+        // In a valid number, only digits have a high nibble of 3.
+        let integer = if digits >= 8 {
+            let first = std.bytes.load_u64_le(raw, start)
+            let last = std.bytes.load_u64_le(raw, raw.len - 8)
+            ((first ^ 0x3030303030303030u64) | (last ^ 0x3030303030303030u64)) & 0xf0f0f0f0f0f0f0f0u64 == 0
+        } else if digits >= 4 {
+            let first = std.bytes.load_u32_le(raw, start)
+            let last = std.bytes.load_u32_le(raw, raw.len - 4)
+            ((first ^ 0x30303030u32) | (last ^ 0x30303030u32)) & 0xf0f0f0f0u32 == 0
+        } else {
+            for i in start..raw.len {
+                if !std.text.is_ascii_digit(raw[i]) { break false }
+            } else { true }
+        }
+        if integer {
+            if start == 1 && raw[1] == '0' { out.push_byte('0') }
+            else { out.push_bytes(raw) }
+            return
+        }
+    }
+    write_response_number(mut out, std.num.parse_f64_bytes(raw)?)
+}
+
+priv fn write_response_number(mut out: std.bytes.Bytes, number: f64) {
+    if !std.f64.is_finite(number) {
+        out.push_str("null")
+        return
+    }
+    if number == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let shortest = ""
+    std.text.push_f64_shortest_compact(mut shortest, number)
+    let exponent_at = shortest.find("e") ?? shortest.len()
+    if exponent_at == shortest.len() {
+        out.push_str(shortest)
+        return
+    }
+    let exponent = std.num.parse_i64(shortest[exponent_at + 1..shortest.len()]) ?? 0
+    // Keep std's shortest round-tripping digits; ECMAScript lays them out in
+    // decimal for exponents -6 through 20, and signs positive exponents.
+    if exponent < -6 || exponent >= 21 {
+        out.push_str(shortest[0..exponent_at + 1])
+        if exponent >= 0 { out.push_byte('+') }
+        out.push_str(shortest[exponent_at + 1..shortest.len()])
+        return
+    }
+    let start: u64 = if shortest.starts_with("-") { 1 } else { 0 }
+    if start == 1 { out.push_byte('-') }
+    let digits = std.bytes.Bytes.new()
+    for i in start..exponent_at {
+        let digit = shortest.byte(i)
+        if digit != '.' { digits.push_byte(digit) }
+    }
+    if exponent < 0 {
+        out.push_str("0.")
+        for _ in 0..(-exponent - 1).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+        return
+    }
+    let point = exponent.to_u64() + 1
+    let before = std.num.min(point, digits.len())
+    let bytes = digits.view_of()
+    out.push_bytes(bytes[0..before])
+    if point < digits.len() {
+        out.push_byte('.')
+        out.push_bytes(bytes[before..digits.len()])
+    } else {
+        for _ in before..point { out.push_byte('0') }
+    }
+}
+
+// raw is the unquoted content of a validated JSON string. Preserve lone
+// surrogate escapes from custom Json encoders without turning them into U+FFFD.
+priv fn write_response_string(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_byte('"')
+    // raw is validated JSON string content: bytes before any backslash are
+    // literal, and escapes begin only at '\\'. Keep the scalar loop for short
+    // strings; long strings copy literal runs found by byte search.
+    if raw.len < 32u64 {
+        let short_i: u64 = 0
+        while short_i < raw.len {
+            if raw[short_i] != '\\' {
+                out.push_byte(raw[short_i])
+                short_i += 1
+            } else if std.json.decode_escape_at(raw, short_i, .Reject) is .Some(escape) {
+                if escape.cp < 128 {
+                    std.json.push_escape_byte(mut out, escape.cp.to_u8())
+                } else {
+                    let _ = out.push_scalar(escape.cp)
+                }
+                short_i = escape.next
+            } else {
+                let code = std.json.decode_hex4(raw, short_i + 2) ?? 0xfffd
+                out.push_str("\\u")
+                out.push_hex(code.to_u64(), 4, .Lower)
+                short_i += 6
+            }
+        }
+        out.push_byte('"')
+        return
+    }
+    let i: u64 = 0
+    let first = std.bytes.find_byte(raw, 0u64, raw.len, '\\')
+    if first == raw.len {
+        out.push_bytes(raw)
+        out.push_byte('"')
+        return
+    }
+    out.push_bytes(raw[0..first])
+    i = first
+    while i < raw.len {
+        if raw[i] == '\\' {
+            if std.json.decode_escape_at(raw, i, .Reject) is .Some(escape) {
+                if escape.cp < 128 {
+                    std.json.push_escape_byte(mut out, escape.cp.to_u8())
+                } else {
+                    let _ = out.push_scalar(escape.cp)
+                }
+                i = escape.next
+            } else {
+                let code = std.json.decode_hex4(raw, i + 2) ?? 0xfffd
+                out.push_str("\\u")
+                out.push_hex(code.to_u64(), 4, .Lower)
+                i += 6
+            }
+        } else {
+            let escape_at = std.bytes.find_byte(raw, i, raw.len, '\\')
+            out.push_bytes(raw[i..escape_at])
+            i = escape_at
+        }
+    }
+    out.push_byte('"')
+}
+
+priv struct ResponseJsonField {
+    key: str,
+    value: std.json.Cursor,
+    index: u64,
+}
+
+// The sentinel 2^32 - 1 cannot be an ECMAScript array index.
+fn property_index(key: [u8]) -> u64 {
+    let not_index: u64 = 4294967295
+    let len = key.len
+    if len == 0 || len > 10 || (len > 1 && key[0] == '0') { return not_index }
+    let index: u64 = 0
+    for i in 0..len {
+        let byte = key[i]
+        if byte < '0' || byte > '9' { return not_index }
+        index = index * 10 + (byte - '0').to_u64()
+    }
+    std.num.min(index, not_index)
+}
+
+// Stream small objects already in JavaScript property order. Wider objects,
+// out-of-order indices, escaped keys and possible duplicates use the Cursor
+// canonicalizer.
+priv fn write_response_object(mut out: std.bytes.Bytes, mut pull: std.json.Pull)
+    fails { std.json.Bad, std.Malformed } {
+    pull.enter_object()?
+    out.push_byte('{')
+    let first = true
+    while pull.next_field_key()? is .Some(key) {
+        if !first { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(key)
+        out.push_str("\":")
+        let kind = pull.peek_kind()?
+        write_response_value(mut out, mut pull, kind)?
+        first = false
+    }
+    out.push_byte('}')
+}
+
+@derive(Copy)
+priv enum ResponseFieldMode {
+    Cursor,
+    Subtree,
+}
+
+priv fn write_response_json_cursor(mut out: std.bytes.Bytes, value: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    match value.kind()? {
+        .Number => write_response_number_token(mut out, value.raw()?)?,
+        .Str => write_response_string(mut out, value.as_str_raw()?),
+        .Object => write_response_object_cursor(mut out, value, .Cursor)?,
+        .Array => {
+            out.push_byte('[')
+            let items = value
+            let first = true
+            while items.next_elem()? is .Some(item) {
+                if !first { out.push_byte(',') }
+                write_response_json_cursor(mut out, item)?
+                first = false
+            }
+            out.push_byte(']')
+        },
+        .Bool | .Null => out.push_bytes(value.raw()?),
+    }
+}
+
+priv fn write_response_object_cursor(
+    mut out: std.bytes.Bytes, value: std.json.Cursor, field_mode: ResponseFieldMode,
+) fails { std.json.Bad, std.Malformed } {
+    let object = value
+    let fields: Vec<ResponseJsonField> = []
+    while object.next_field()? is .Some(field) {
+        let key_text = std.bytes.Bytes.new()
+        write_response_string(mut key_text, field.key_raw)
+        let key = key_text.into_str_lossy()
+        let index = property_index(key[1..key.len() - 1])
+        fields.push(ResponseJsonField { key: move key, value: field.value, index })
+    }
+    // Group duplicate keys without hashing caller-controlled names. As when
+    // parsing a JS object, the last value keeps the first key's position.
+    let order: Vec<u64> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if fields[a].key == fields[b].key { std.Ord.cmp(a, b) } else { std.Ord.cmp(fields[a].key, fields[b].key) }
+    }
+    let unique: Vec<(u64, u64)> = []
+    for i in order {
+        let len = unique.len()
+        if len > 0 && fields[unique[len - 1].0].key == fields[i].key {
+            unique[len - 1].1 = i
+        } else {
+            unique.push((i, i))
+        }
+    }
+    unique.sort_by { a, b =>
+        let ai = fields[a.0].index
+        let bi = fields[b.0].index
+        if ai == bi { std.Ord.cmp(a.0, b.0) } else { std.Ord.cmp(ai, bi) }
+    }
+    out.push_byte('{')
+    for i in 0..unique.len() {
+        if i > 0 { out.push_byte(',') }
+        let field = fields[unique[i].1]
+        out.push_str(field.key)
+        out.push_byte(':')
+        if field_mode is .Subtree {
+            let kind = field.value.kind()?
+            write_response_subtree(mut out, field.value, kind)?
+        } else {
+            write_response_json_cursor(mut out, field.value)?
+        }
+    }
+    out.push_byte('}')
+}

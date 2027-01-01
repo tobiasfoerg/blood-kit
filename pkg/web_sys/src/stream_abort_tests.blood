@@ -1,0 +1,54 @@
+namespace web_sys
+
+test "transferred live request streams keep linked cancellation across tee branches" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let owner = scope.controller()
+    defer owner.close()
+    let incoming = Request {
+        method: "POST", url: "https://example.org/upload", signal: owner.signal.clone(),
+        body: BufferedBody { live: ReadableStream { invocation: 17 } },
+    }
+    let transferred = Request.new(incoming)?
+    assert incoming.body_used()
+    assert !transferred.body_used()
+    assert transferred.body.live.active()
+    let branch = transferred.try_clone()?
+    assert transferred.body.live.branched.get()
+    assert branch.body.live.branched.get()
+    let reply = Response.new(.Stream(branch.text_stream()?))?
+    owner.abort("upload cancelled")
+    assert transferred.signal.reason() == .Some("upload cancelled")
+    assert branch.signal.reason() == .Some("upload cancelled")
+    assert branch.body_used()
+    assert !transferred.body_used()
+    assert reply.body.live.invocation == 17
+    assert reply.body.live.text
+    assert !reply.body_used()
+}
+
+priv fn live_stream_handoffs_after_abort(mut scope: AbortScope) -> (Request, Request) fails { RequestError, BodyError } {
+    let owner = scope.controller()
+    defer owner.close()
+    let live = Request.new("https://example.org/upload", RequestInit {
+        method: .Some("POST"), body: .Stream(ReadableStream.new([7, 8])),
+        duplex: .Some(.Half), signal: .Some(owner.signal.clone()),
+    })?
+    owner.abort("handoff complete")
+    let settled = live.try_clone()?
+    assert settled.body.live.active()
+    assert settled.body.live.branched.get()
+    (move live, move settled)
+}
+
+test "live stream handoff captures settled cancellation without relinking" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let (linked, settled) = live_stream_handoffs_after_abort(mut scope)?
+    assert linked.signal.aborted()
+    assert linked.signal.reason() == .Some("handoff complete")
+    assert settled.signal.aborted()
+    assert settled.signal.reason() == .Some("handoff complete")
+    assert linked.body.live.active()
+    assert settled.body.live.active()
+}

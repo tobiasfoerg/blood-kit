@@ -1,0 +1,32 @@
+namespace web_sys
+
+test "absolute HTTP paths replace a validated base" {
+    let input = "https://cdn.example.org/file%2Fname?tag=one+two&tag=%2f#"
+    for base in ["https://user:pass@base.example:8443/a?old=1#old",
+        "http://base.example/a", "file:///C:/home", "custom:/a", "mailto:person@example.org"] {
+        assert URL.can_parse(input, .Some(base.clone()))
+        let .Some(url) = URL.parse(input, .Some(base.clone())) else { assert false; return }
+        assert url.href() == input
+        assert url.origin() == "https://cdn.example.org"
+        assert url.username() == "" && url.password() == "" && url.port() == ""
+        assert url.params.get_all("tag") == ["one two", "/"]
+    }
+
+    for base in ["relative/base", "http://bad.example:65536/", "https://a\u{200c}b.example/"] {
+        assert !URL.can_parse(input, .Some(base.clone()))
+        assert URL.parse(input, .Some(base.clone())).is_none()
+    }
+}
+
+test "absolute parsing leaves nonplain authorities and relative references to resolution" {
+    let base = "https://base.example/a/b"
+    assert URL.new("https:next", .Some(base.clone()))?.href() == "https://base.example/a/next"
+    assert URL.new("https://cdn.example.org/download/%2e%2E/file%2Fname?#", .Some(base.clone()))?.href() == "https://cdn.example.org/file%2Fname?#"
+    assert URL.new("https://user:pass@EXAMPLE.com:0443/a", .Some(base.clone()))?.href() == "https://user:pass@example.com/a"
+    assert URL.new("https://0x7f.01/a", .Some(base.clone()))?.hostname() == "127.0.0.1"
+    assert URL.new("https://%C3%A9.example/a", .Some(base.clone()))?.hostname() == "xn--9ca.example"
+    for input in ["https://a%E2%80%8Cb.example/", "https://example.999/a", "https://example.com:65536/a"] {
+        assert !URL.can_parse(input, .Some(base.clone()))
+        assert URL.parse(input, .Some(base.clone())).is_none()
+    }
+}

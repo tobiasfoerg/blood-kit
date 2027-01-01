@@ -1,0 +1,363 @@
+namespace web_sys
+
+/// WHATWG URLSearchParams: an ordered list of name-value pairs parsed from and serialized to
+/// `application/x-www-form-urlencoded`. A URL query keeps its original spelling
+/// until a list mutation switches serialization to form encoding.
+pub struct URLSearchParams {
+    priv pairs: Vec<(str, str)> = [],
+    // URL queries retain their original spelling until the first list update,
+    // including no-op delete/sort. Some("") preserves a bare '?'.
+    priv original: Option<str> = .None,
+    priv replacements: FieldIndex = FieldIndex {},
+}
+
+/// Decodes one form key or value: `+` is a space, `%XX` escapes decode, malformed escapes stay
+/// verbatim, and ill-formed UTF-8 becomes U+FFFD.
+priv fn decode_form_part(raw: [u8], compact: bool) -> str {
+    let first_escape = std.bytes.find_byte2(raw, 0, raw.len(), '%', '+')
+    // Bound the lossy converter's allocation rounding for short unescaped
+    // fields. This cutoff is independent of the string's inline capacity.
+    if first_escape == raw.len() && raw.len() <= 64 {
+        return std.text.from_utf8_lossy(raw)
+    }
+    // Escaped short fields can decode into a bounded local buffer. Their
+    // decoded length cannot exceed the raw length, and lossy UTF-8 conversion
+    // preserves the same replacement behavior as the heap-backed path.
+    if raw.len() <= 64 {
+        let scratch: [u8; 64] = [0; 64]
+        let length: u64 = 0
+        let i: u64 = 0
+        while i < raw.len() {
+            let b = raw[i]
+            if b == '%' && i + 2 < raw.len() {
+                if std.enc.hex_nibble(raw[i + 1]) is .Some(high) {
+                    if std.enc.hex_nibble(raw[i + 2]) is .Some(low) {
+                        scratch[length] = high * 16 + low
+                        length += 1
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            scratch[length] = if b == '+' { ' ' } else { b }
+            length += 1
+            i += 1
+        }
+        return std.text.from_utf8_lossy(scratch[0..length])
+    }
+    // Reserve based on input length and validate after all byte substitutions.
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_bytes(raw[0..first_escape])
+    // Sample past the first few escapes before using the bulk-copy path.
+    // Dense fields stay in the scalar loop without repeated scans.
+    if raw.len() - first_escape >= 128
+        && std.bytes.find_byte2(raw, first_escape + 32, first_escape + 48, '%', '+') == first_escape + 48 {
+        decode_sparse_form(raw, first_escape, mut bytes)
+    } else {
+        let _ = decode_form_chunk(raw, first_escape, raw.len(), mut bytes)
+    }
+    // Both percent decoding and UTF-8 repair can leave spare capacity in
+    // the decoder. Keep only the final text for long-lived FormData entries.
+    let text = bytes.into_str_lossy()
+    if compact && (first_escape < raw.len() || text.len() != raw.len()) {
+        return text.clone()
+    }
+    text
+}
+
+@inline(never)
+priv fn decode_sparse_form(raw: [u8], first_escape: u64, mut bytes: std.bytes.Bytes) {
+    let i = decode_form_chunk(raw, first_escape, first_escape + 1, mut bytes)
+    while i < raw.len() {
+        let end = std.bytes.find_byte2(raw, i, raw.len(), '%', '+')
+        bytes.push_bytes(raw[i..end])
+        // After a short run, decode a block at a time to keep dense escapes cheap.
+        let step = if end - i < 16 { 128 } else { 1 }
+        i = decode_form_chunk(raw, end, end + std.num.min(step, raw.len() - end), mut bytes)
+    }
+}
+
+// The limit counts starting bytes, so an escape may consume bytes past it.
+@inline(always)
+priv fn decode_form_chunk(raw: [u8], start: u64, limit: u64, mut bytes: std.bytes.Bytes) -> u64 {
+    let i = start
+    while i < limit {
+        let b = raw[i]
+        if b == '%' && i + 2 < raw.len() {
+            if std.enc.hex_nibble(raw[i + 1]) is .Some(high) {
+                if std.enc.hex_nibble(raw[i + 2]) is .Some(low) {
+                    bytes.push_byte(high * 16 + low)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        bytes.push_byte(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    i
+}
+
+// URL Standard §5.1. A Fetch form body can mix raw and escaped UTF-8 bytes.
+// Build the caller's entry directly so decoded strings are only owned once.
+fn parse_form_entries<T>(input: [u8], compact: bool, entry: (move str, move str) -> T) -> Vec<T> {
+    let entries: Vec<T> = []
+    let start = 0
+    while start < input.len() {
+        let end = std.bytes.find_byte(input, start, input.len(), '&')
+        if end > start {
+            let eq = std.bytes.find_byte(input, start, end, '=')
+            let name = decode_form_part(input[start..eq], compact)
+            let value = if eq < end { decode_form_part(input[eq + 1..end], compact) } else { "" }
+            entries.push(entry(move name, move value))
+        }
+        start = end + 1
+    }
+    entries
+}
+
+fn parse_form_pairs(input: [u8]) -> Vec<(str, str)> {
+    parse_form_entries(input, false) { move name, move value => (move name, move value) }
+}
+
+/// Only the query-string constructor drops one leading question mark.
+pub fn URLSearchParams.new(input: str = "") -> URLSearchParams {
+    let bytes: [u8] = input
+    let start: u64 = if input.starts_with("?") { 1 } else { 0 }
+    URLSearchParams { pairs: parse_form_pairs(bytes[start..bytes.len()]) }
+}
+
+/// Builds the list from an ordered sequence of name-value pairs, preserving
+/// duplicates. Inputs are literal strings; only `URLSearchParams.new` parses
+/// form escapes.
+pub fn URLSearchParams.from_entries(entries: [(str, str)]) -> URLSearchParams {
+    let n = entries.len()
+    if n == 0 { return URLSearchParams {} }
+    // Keep room for a first append when it would fit the old growth bucket.
+    let capacity = if n < 4 { 4 } else if (n & (n - 1)) == 0 { n } else { n + 1 }
+    let pairs: Vec<(str, str)> = Vec.with_capacity(capacity)
+    for pair in entries { pairs.push((pair.0.clone(), pair.1.clone())) }
+    URLSearchParams { pairs: move pairs }
+}
+
+/// Web IDL record conversion follows OrdinaryOwnPropertyKeys: array indices
+/// first, then other names in insertion order. Use from_entries for pair order.
+pub fn URLSearchParams.from_record(init: Map<str, str>) -> URLSearchParams {
+    let keys = init.keys_view()
+    let previous: u64 = 0
+    let ordered = true
+    // Non-indices all compare equal and follow every array index.
+    for name in keys {
+        let index = property_index(name)
+        if index < previous {
+            ordered = false
+            break
+        }
+        previous = index
+    }
+    if ordered { return URLSearchParams { pairs: init.entries() } }
+
+    let not_index: u64 = 4294967295
+    let indices: Vec<(u64, u64)> = []
+    for i in 0..keys.len() {
+        let index = property_index(keys[i])
+        if index != not_index { indices.push((index, i)) }
+    }
+    // Array-index names are unique in the map, so there are no ties to break.
+    indices.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let values = init.values_view()
+    let pairs: Vec<(str, str)> = Vec.with_capacity(keys.len())
+    for entry in indices {
+        let i = entry.1
+        pairs.push((keys[i].clone(), values[i].clone()))
+    }
+    for i in 0..keys.len() {
+        if property_index(keys[i]) == not_index { pairs.push((keys[i].clone(), values[i].clone())) }
+    }
+    URLSearchParams { pairs: move pairs }
+}
+
+/// Appends a new `(name, value)` pair without removing existing pairs.
+pub fn URLSearchParams.append(mut params: URLSearchParams, name: str, value: str) {
+    params.original = .None
+    params.replacements.reset()
+    params.pairs.push((name.clone(), value.clone()))
+}
+
+/// Replaces the value of the first pair named `name` and removes every other pair named `name`;
+/// appends when `name` is absent.
+pub fn URLSearchParams.set(mut params: URLSearchParams, name: str, value: str) {
+    params.original = .None
+    let length = params.pairs.len()
+    let hit = params.replacements.lookup(name) { i => params.pairs[i].0 == name }
+    if hit < FIELD_INDEX_SCAN {
+        params.pairs[hit].1 = value.clone()
+        return
+    }
+    if hit == FIELD_INDEX_SCAN {
+        let first = length
+        let index: u64 = 0
+        params.pairs.retain { pair =>
+            let at = index
+            index += 1
+            if pair.0 != name { true }
+            else if first == length { first = at; true }
+            else { false }
+        }
+        if first != length {
+            params.pairs[first].1 = value.clone()
+            if params.pairs.len() != length {
+                params.replacements.reset()
+            } else if params.replacements.start(length, name) {
+                for i in 0..length { params.replacements.add(i, params.pairs[i].0) }
+            }
+            return
+        }
+    }
+
+    params.pairs.push((name.clone(), value.clone()))
+    if params.replacements.insert(length, name) {
+        for i in 0..params.pairs.len() { params.replacements.add(i, params.pairs[i].0) }
+    }
+}
+
+/// The value of the first pair named `name`, or `.None`.
+pub fn URLSearchParams.get(params: URLSearchParams, name: str) -> Option<str> {
+    for i in 0..params.pairs.len() {
+        if params.pairs[i].0 == name { return .Some(params.pairs[i].1.clone()) }
+    }
+    .None
+}
+
+/// Every value named `name`, in list order.
+pub fn URLSearchParams.get_all(params: URLSearchParams, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..params.pairs.len() {
+        if params.pairs[i].0 == name { out.push(params.pairs[i].1.clone()) }
+    }
+    out
+}
+
+/// Whether a pair named `name` exists, optionally also requiring its value to equal `value`.
+pub fn URLSearchParams.has(params: URLSearchParams, name: str, value: Option<str> = .None) -> bool {
+    match value {
+        .None => {
+            for i in 0..params.pairs.len() {
+                if params.pairs[i].0 == name { return true }
+            }
+        },
+        .Some(want) => {
+            for i in 0..params.pairs.len() {
+                if params.pairs[i].0 == name && params.pairs[i].1 == want { return true }
+            }
+        },
+    }
+    false
+}
+
+/// Removes every pair named `name`, or only those also holding `value` when given.
+pub fn URLSearchParams.delete(mut params: URLSearchParams, name: str, value: Option<str> = .None) {
+    params.original = .None
+    let length = params.pairs.len()
+    let has_value: bool = value is .Some(_)
+    let want: str = value ?? ""
+    let first = params.pairs.find_index { pair => pair.0 == name && (!has_value || pair.1 == want) }
+    let .Some(start) = first else { return }
+
+    // Leave the prefix untouched and borrow the tail mutably once. The
+    // first match creates a gap, so every retained item in the tail shifts.
+    let kept: u64 = 0
+    {
+        let tail = params.pairs.items.slice_mut(start, length)
+        for i in 1..length - start {
+            if tail[i].0 != name || (has_value && tail[i].1 != want) {
+                std.slice.swap(mut tail, kept, i)
+                kept += 1
+            }
+        }
+    }
+    params.pairs.truncate(start + kept)
+    params.replacements.reset()
+}
+
+/// The number of pairs.
+pub fn URLSearchParams.size(params: URLSearchParams) -> u64 {
+    params.pairs.len()
+}
+
+/// A copy of every `(name, value)` pair in list order.
+pub fn URLSearchParams.entries(params: URLSearchParams) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(params.pairs.len())
+    for i in 0..params.pairs.len() {
+        out.push((params.pairs[i].0.clone(), params.pairs[i].1.clone()))
+    }
+    out
+}
+
+/// A copy of every name in list order, including duplicates.
+pub fn URLSearchParams.keys(params: URLSearchParams) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(params.pairs.len())
+    for i in 0..params.pairs.len() {
+        out.push(params.pairs[i].0.clone())
+    }
+    out
+}
+
+/// A copy of every value in list order, including duplicates.
+pub fn URLSearchParams.values(params: URLSearchParams) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(params.pairs.len())
+    for i in 0..params.pairs.len() {
+        out.push(params.pairs[i].1.clone())
+    }
+    out
+}
+
+/// Runs `f(value, name)` for every pair in list order, stopping on the first failure.
+pub fn URLSearchParams.for_each(params: URLSearchParams, f: (str, str) -> () fails E) fails E {
+    for i in 0..params.pairs.len() {
+        f(params.pairs[i].1, params.pairs[i].0)?
+    }
+}
+
+// UTF-8 byte order matches UTF-16 code-unit order except that supplementary
+// scalars (UTF-8 lead F0..F4; UTF-16 high surrogate D800..DBFF) sort before
+// U+E000..FFFF (lead EE..EF). The first differing UTF-8 byte identifies the case.
+priv fn utf16_cmp(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let at = std.bytes.common_prefix_len(ab, bb)
+    if at == ab.len || at == bb.len {
+        return std.Ord.cmp(ab.len, bb.len)
+    }
+    let x = ab[at]
+    let y = bb[at]
+    let reverse = (x >= 0xEE && x <= 0xEF && y >= 0xF0 && y <= 0xF4)
+        || (y >= 0xEE && y <= 0xEF && x >= 0xF0 && x <= 0xF4)
+    if x < y {
+        if reverse { .Greater } else { .Less }
+    } else {
+        if reverse { .Less } else { .Greater }
+    }
+}
+
+/// Stable-sorts pairs by name using UTF-16 code units, as WHATWG URLSearchParams.sort requires.
+/// Even a no-op sort switches a URL query to form encoding.
+pub fn URLSearchParams.sort(mut params: URLSearchParams) {
+    params.original = .None
+    params.replacements.reset()
+    params.pairs.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        utf16_cmp(a.0, b.0)
+    })
+}
+
+/// Serializes the list as `application/x-www-form-urlencoded`, without a leading `?`.
+pub fn URLSearchParams.to_string(params: URLSearchParams) -> str {
+    let out = ""
+    for i in 0..params.pairs.len() {
+        if i > 0 { out.push("&") }
+        std.url.encode_form(mut out, params.pairs[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, params.pairs[i].1)
+    }
+    out
+}

@@ -1,0 +1,212 @@
+namespace web_sys
+
+test "native endings normalize only text parts independently" {
+    let parts: Vec<BlobPart> = [.Text("a\r\nb\r"), .Text("\nc"), .Bytes([13]), .Blob(Blob.new([10]))]
+    let newline = if std.os.windows() { "\r\n" } else { "\n" }
+    let expected = "a${newline}b${newline}${newline}c\r\n"
+    assert Blob.from_parts(parts).text() == "a\r\nb\r\nc\r\n"
+    assert Blob.from_parts(parts, "", .Native).text() == expected
+    provide { TestFileClock } {
+        assert File.from_parts(parts, "f", "", .None, .Native).text() == expected
+    }
+}
+
+layer TestFileClock: FileClock {
+    fn now_ms() -> i64 { 1736179000123 }
+}
+
+@budget(max_heap_allocs: 20)
+priv fn native_blob_with_budget(parts: [BlobPart]) -> Blob {
+    Blob.from_parts(parts, "", .Native)
+}
+
+test "native Blob and File endings preserve Unicode and binary parts byte for byte" {
+    let parts: Vec<BlobPart> = [
+        .Text("é\n🌍"), .Text("tail\r"), .Text("\nleft\r\nright\r\r"), .Text(""),
+        .Bytes([13, 10, 0]), .Blob(Blob.new([13])), .File(file_from_mime([10], "nested.bin", "")),
+    ]
+    let raw = std.bytes.of_str("é\n🌍tail\r\nleft\r\nright\r\r\r\n\u{0}\r\n")
+    let normalized = std.bytes.of_str(if std.os.windows() {
+        "é\r\n🌍tail\r\n\r\nleft\r\nright\r\n\r\n\r\n\u{0}\r\n"
+    } else {
+        "é\n🌍tail\n\nleft\nright\n\n\r\n\u{0}\r\n"
+    })
+    assert Blob.from_parts(parts).bytes() == raw
+    assert Blob.from_parts(parts, "", .Native).bytes() == normalized
+    provide { TestFileClock } {
+        let file = File.from_parts(parts, "joined.bin", "APPLICATION/OCTET-STREAM", .None, .Native)
+        assert file.bytes() == normalized
+        assert file.name() == "joined.bin"
+        assert file.type_() == "application/octet-stream"
+        assert file.last_modified() == 1736179000123
+    }
+}
+
+test "native endings handle dense CR, CR runs and sparse CRLF byte for byte" {
+    let newline = if std.os.windows() { "\r\n" } else { "\n" }
+    let dense = std.text.repeat("\r", 16384)
+    assert Blob.from_parts([.Text(dense.clone())]).bytes() == std.bytes.of_str(dense)
+    assert Blob.from_parts([.Text(dense)], "", .Native).bytes() == std.bytes.of_str(std.text.repeat(newline, 16384))
+    provide { TestFileClock } {
+        for width in [1u64, 2, 4, 8] {
+            let crs = std.text.repeat("\r", width)
+            let lone = "a${crs}b"
+            let before_lf = "a${crs}\nb"
+            let expected = "a${std.text.repeat(newline, width)}b"
+            for text in [lone, before_lf] {
+                let parts: Vec<BlobPart> = [.Text(text.clone())]
+                assert Blob.from_parts(parts, "", .Native).bytes() == std.bytes.of_str(expected)
+                let file = File.from_parts(parts, "run.txt", "", .Some(7), .Native)
+                assert file.bytes() == std.bytes.of_str(expected)
+                assert file.last_modified() == 7 && file.name() == "run.txt"
+            }
+            let split: Vec<BlobPart> = [.Text("a${crs}"), .Text("\nb")]
+            let split_expected = "a${std.text.repeat(newline, width + 1)}b"
+            assert Blob.from_parts(split, "", .Native).bytes() == std.bytes.of_str(split_expected)
+        }
+    }
+    let alternation = std.text.repeat("\rX", 4096)
+    let alternation_expected = std.text.repeat("${newline}X", 4096)
+    assert Blob.from_parts([.Text(alternation)], "", .Native).bytes() == std.bytes.of_str(alternation_expected)
+    let sparse = "plain\rtext\r\nkeeps 世界\r\nplain\r"
+    let sparse_expected = "plain${newline}text${newline}keeps 世界${newline}plain${newline}"
+    let sparse_parts: Vec<BlobPart> = [
+        .Text("plain\rtext\r\n"), .Text("keeps 世界\r\n"), .Bytes([13, 10]), .Text("plain\r"),
+    ]
+    let sparse_parts_expected = "plain${newline}text${newline}keeps 世界${newline}\r\nplain${newline}"
+    assert Blob.from_parts(sparse_parts, "", .Native).bytes() == std.bytes.of_str(sparse_parts_expected)
+    assert Blob.from_parts([.Text(sparse)], "", .Native).bytes() == std.bytes.of_str(sparse_expected)
+}
+
+test "native endings preserve Unicode across short and long unchanged spans" {
+    let newline = if std.os.windows() { "\r\n" } else { "\n" }
+    for width in [0u64, 1, 7, 8, 9, 15, 16, 31, 32, 63, 64, 127, 128, 4096] {
+        let padding = std.text.repeat("x", width)
+        let text = "${padding}\r\n${padding}🌍${padding}\r${padding}é\r\n${padding}"
+        let expected = "${padding}${newline}${padding}🌍${padding}${newline}${padding}é${newline}${padding}"
+        assert Blob.from_parts([.Text(text)], "", .Native).bytes() == std.bytes.of_str(expected)
+    }
+    // The second CR is at offset 15; its LF falls in the next block.
+    let split_pair = "\r0123456789abcd\r\n🌍\r"
+    let expected = "${newline}0123456789abcd${newline}🌍${newline}"
+    assert Blob.from_parts([.Text(split_pair)], "", .Native).bytes() == std.bytes.of_str(expected)
+}
+
+test "native CRLF normalization releases unused input capacity" {
+    if std.os.windows() { return }
+    let text = std.text.repeat("\r\n", 32768)
+    let blob = Blob.from_parts([.Text(move text)], "", .Native)
+    assert blob.data == Vec.filled(32768, '\n')
+    assert blob.data.cap() == blob.size()
+}
+
+test "native LF-only and mixed-endings batches avoid per-part allocations" {
+    if std.os.windows() { return }
+    let part = std.text.repeat("x", 63)
+    part.push("\n")
+    let parts: Vec<BlobPart> = Vec.with_capacity(4096)
+    for _i in 0..4096 { parts.push(.Text(part.clone())) }
+    let blob = native_blob_with_budget(parts)
+    assert blob.data == std.bytes.of_str(std.text.repeat(part, 4096))
+
+    let part = "é🌍\r\n0123456789abcdefghijk\r"
+    let parts: Vec<BlobPart> = Vec.with_capacity(4096)
+    for _i in 0..4096 { parts.push(.Text(part.clone())) }
+    let blob = native_blob_with_budget(parts)
+    assert blob.data == std.bytes.of_str(std.text.repeat("é🌍\n0123456789abcdefghijk\n", 4096))
+}
+
+test "native CRLF-terminated records avoid per-part allocations" {
+    if std.os.windows() { return }
+    let parts: Vec<BlobPart> = Vec.with_capacity(4096)
+    let expected = ""
+    for i in 0..4096 {
+        let line = "${i},Montréal,east,shipment for the fulfillment center"
+        parts.push(.Text("${line}\r\n"))
+        expected.push(line)
+        expected.push("\n")
+    }
+    let blob = native_blob_with_budget(parts)
+    assert blob.data == std.bytes.of_str(expected)
+}
+
+test "native endings normalize empty records without joining adjacent parts" {
+    let parts: Vec<BlobPart> = [.Text("\r"), .Text("\n"), .Text("\r\n"), .Text("行\r")]
+    let newline = if std.os.windows() { "\r\n" } else { "\n" }
+    let expected = "${newline}${newline}${newline}行${newline}"
+    assert Blob.from_parts(parts, "", .Native).text() == expected
+    assert Blob.from_parts(parts).text() == "\r\n\r\n行\r"
+    provide { TestFileClock } {
+        assert File.from_parts(parts, "records", "", .Some(0), .Native).text() == expected
+    }
+}
+
+test "File clock distinguishes an omitted timestamp from explicit epoch zero" {
+    provide { TestFileClock } {
+        assert File.new([], "current").last_modified() == 1736179000123
+        assert File.new([], "epoch", "", .Some(0)).last_modified() == 0
+        assert File.from_parts([], "current").last_modified() == 1736179000123
+        assert File.from_parts([], "pre-epoch", "", .Some(-1)).last_modified() == -1
+    }
+}
+
+test "Blob parts concatenate UTF-8 and binary data without inheriting nested types" {
+    let parts: Vec<BlobPart> = [
+        .Text("é\r\n"), .Bytes([0, 255]), .Blob(Blob.new([65], "text/plain")),
+        .File(file_from_mime([66], "source.bin", "application/octet-stream")),
+    ]
+    let blob = Blob.from_parts(parts)
+    assert blob.type_.is_empty()
+    assert blob.bytes() == [195, 169, 13, 10, 0, 255, 65, 66]
+    let file = provide { TestFileClock } {
+        File.from_parts(parts, "joined.bin", "Application/Octet-Stream", .Some(123))
+    }
+    assert file.bytes() == blob.bytes()
+    assert file.type_ == "application/octet-stream"
+    assert file.name == "joined.bin"
+    assert file.last_modified == 123
+    assert file.slice(-2).text() == "AB"
+    assert file.slice(-2).type_.is_empty()
+}
+
+test "empty parts and clamped slices create non-null blobs with normalized types" {
+    let empty = Blob.from_parts([], "bad\ttype")
+    assert empty.type_.is_empty()
+    assert empty.size() == 0
+    let res = Response.new(.Blob(move empty))?
+    assert !res.body.is_null()
+    assert res.bytes()?.is_empty()
+    assert res.body_used()
+    let original = Blob.from_parts([.Text("abc")])
+    assert original.slice(std.i64.MIN, std.i64.MAX, "TEXT/PLAIN").type_ == "text/plain"
+    assert original.slice(2, 1).size() == 0
+}
+
+test "Blob and File types fold ASCII while preserving printable spaces and punctuation" {
+    let original = Blob.new([65])
+    let file = provide { TestFileClock } { File.new([65], "original") }
+    for len in [0u64, 15, 16, 23, 24, 31, 32, 63, 64, 4096] {
+        let prefix = std.text.repeat("x", len)
+        let mime = "${prefix} A B Z [@]~ "
+        let normalized = "${prefix} a b z [@]~ "
+        assert Blob.new([], mime).type_() == normalized
+        assert Blob.new([], normalized).type_() == normalized
+        assert original.slice(0, 1, mime).type_() == normalized
+        assert file.slice(0, 1, mime).type_() == normalized
+        assert provide { TestFileClock } { File.new([], "test", mime).type_() == normalized }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reject_blob_type(mime: str) -> Blob {
+    Blob.new([], mime)
+}
+
+test "Blob type rejection does not allocate even when invalid bytes follow a long printable prefix" {
+    let prefix = std.text.repeat("x", 4096)
+    for invalid in ["\u{0}", "\u{1f}", "\u{7f}", "é", "😀"] {
+        assert reject_blob_type("$invalid$prefix").type_().is_empty()
+        assert reject_blob_type("$prefix$invalid").type_().is_empty()
+        assert reject_blob_type("A$prefix$invalid").type_().is_empty()
+    }
+}

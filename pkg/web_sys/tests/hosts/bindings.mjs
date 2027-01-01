@@ -1,0 +1,147 @@
+import { createHost } from "../../host/index.mjs";
+import { symbols } from "../../host/generated.mjs";
+
+const grants = ["URL", "URLSearchParams", "Headers", "TextEncoder"];
+const cases = [
+  "URL and live params",
+  "Headers",
+  "TextEncoder",
+  "byte transfers and limits",
+  "invalid handles",
+  "expired handle",
+];
+
+function check(ok, label) {
+  if (!ok) throw new Error(label);
+}
+
+function throws(callback, pattern) {
+  try {
+    callback();
+  } catch (error) {
+    if (pattern.test(error.message)) return;
+    throw error;
+  }
+  throw new Error(`expected ${pattern}`);
+}
+
+async function load(file) {
+  const module = await WebAssembly.compileStreaming(fetch(`/out/${file}.wasm`));
+  const imports = WebAssembly.Module.imports(module);
+  check(
+    imports.length === symbols.length &&
+      symbols.every((name) =>
+        imports.some(
+          (item) => item.module === "env" && item.kind === "function" && item.name === name,
+        ),
+      ),
+    `${file}: unexpected Wasm import surface`,
+  );
+  return module;
+}
+
+function instance(module, capabilities = grants) {
+  const host = createHost({ memory: () => wasm.memory, capabilities });
+  const calls = new Set();
+  const env = Object.fromEntries(
+    symbols.map((name) => [
+      name,
+      (...args) => {
+        calls.add(name);
+        return host.imports[name](...args);
+      },
+    ]),
+  );
+  const wasm = new WebAssembly.Instance(module, { env }).exports;
+  return { host, wasm, calls };
+}
+
+// Require actual calls inside the example, independent of the JS oracle.
+function example(module) {
+  const { host, wasm, calls } = instance(module);
+  const seen = new Set();
+  const restore = [];
+  try {
+    for (const [type, key] of [
+      [URL, "origin"],
+      [URLSearchParams, "append"],
+      [Headers, "get"],
+      [TextEncoder, "encode"],
+    ]) {
+      const target = type.prototype;
+      const original = Object.getOwnPropertyDescriptor(target, key);
+      const field = original.get ? "get" : "value";
+      Object.defineProperty(target, key, {
+        ...original,
+        [field](...args) {
+          // Ignore the bridge's internal UTF-8 conversion of string results.
+          if (type !== TextEncoder || args[0] === "a😀") seen.add(type.name);
+          return Reflect.apply(original[field], this, args);
+        },
+      });
+      restore.push(() => Object.defineProperty(target, key, original));
+    }
+    check(host.run(wasm.web_example) === 1, "web_example failed");
+    for (const name of grants) check(seen.has(name), `no native ${name} call`);
+    for (const name of symbols) check(calls.has(name), `unused import ${name}`);
+  } finally {
+    for (const reset of restore) reset();
+  }
+}
+
+function run({ host, wasm }, which, id = 0) {
+  const label = cases[which] ?? `denied ${grants[which - 6]}`;
+  try {
+    check(host.run(() => wasm.web_test(which, id)) === 1, "unexpected HostError");
+  } catch (error) {
+    throw new Error(`${label}: ${error}`);
+  }
+}
+
+export async function bindings() {
+  const [demo, suite] = await Promise.all([load("example"), load("browser")]);
+  example(demo);
+  example(demo);
+  const first = instance(suite);
+  const second = instance(suite);
+  for (let which = 0; which < 5; which++) run(first, which);
+  for (const [i, name] of grants.entries()) {
+    const allowed = grants.filter((g) => g !== name);
+    const { host, wasm, calls } = instance(demo, allowed);
+    const denied = [
+      "web_url_new",
+      "web_url_search_params",
+      "web_headers_new",
+      "web_text_encoder_new",
+    ][i];
+    check(host.run(wasm.web_example) === 0 && calls.has(denied), `example without ${name}`);
+    run(instance(suite, allowed), 6 + i);
+  }
+  const { host, wasm } = first;
+  const api = host.imports;
+  throws(() => createHost({ capabilities: ["unknown"] }), /Unknown/);
+  const id = host.run(() => {
+    const live = api.web_headers_new();
+    run(second, 5, live);
+    return live;
+  });
+  check(api.web_headers_new() === -2, "unscoped import");
+  run(first, 5, id);
+  let abandoned;
+  throws(
+    () =>
+      host.run(() => {
+        abandoned = api.web_headers_new();
+        host.run(() => 0);
+      }),
+    /Nested/,
+  );
+  run(first, 5, abandoned);
+  throws(() => host.run(async () => 1), /synchronous/);
+  // Only the embedder can supply an out-of-bounds address or a forged length.
+  host.run(() => {
+    check(api.web_url_new(wasm.memory.buffer.byteLength, 1) === -5, "bad address accepted");
+    check(api.web_url_new(0, 1048577) === -4, "oversized argument accepted");
+  });
+  return { cases: cases.length + grants.length, imports: symbols.length };
+}

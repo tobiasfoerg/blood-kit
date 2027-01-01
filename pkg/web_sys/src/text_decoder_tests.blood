@@ -1,0 +1,181 @@
+namespace web_sys
+
+test "TextDecoder accepts UTF-8 labels with ASCII whitespace" {
+    for label in ["\tUtF-8\r\n", "utf8", "unicode-1-1-utf-8", "Unicode11UTF8", "unicode20utf8", " x-unicode20utf8\u{C}"] {
+        let decoder = TextDecoder.new(label)?
+        assert decoder.encoding() == "utf-8"
+        assert !decoder.fatal()
+        assert !decoder.ignore_bom()
+    }
+    for label in ["", "utf_8", "\u{B}utf8", "utf8\u{A0}", "win dows-1252", "wındows-1252", "utf-8\u{0000}"] {
+        assert (try TextDecoder.new(label)).err() is .Some(.UnsupportedEncoding)
+    }
+}
+
+test "TextDecoder trims long ASCII padding without accepting interior or non-Infra whitespace" {
+    let padding = std.text.repeat(" \t\r\n\u{C}", 8192)
+    assert TextDecoder.new("${padding}UtF-8$padding")?.encoding() == "utf-8"
+    for label in ["", "\u{B}utf8", "utf8\u{A0}", "utf- 8", "UTF-8-xxxxxxxxxxxxxxxxxxxxx"] {
+        assert (try TextDecoder.new("${padding}${label}$padding")).err() is .Some(.UnsupportedEncoding)
+    }
+}
+
+test "TextDecoder suppresses only the initial BOM across empty and split chunks" {
+    let d = TextDecoder.new()?
+    assert d.decode([], true)? == ""
+    assert d.decode([0xef], true)? == ""
+    assert d.decode([], true)? == ""
+    assert d.decode([0xbb], true)? == ""
+    assert d.decode([0xbf, 65, 0xef], true)? == "A"
+    assert d.decode([0xbb, 0xbf])? == "\u{FEFF}"
+    assert d.decode([0xef, 0xbb, 0xbf, 66])? == "B"
+    let keep = TextDecoder.new("utf8", TextDecoderOptions { ignore_bom: true })?
+    assert keep.ignore_bom()
+    assert keep.decode([0xef, 0xbb], true)? == ""
+    assert keep.decode([0xbf])? == "\u{FEFF}"
+}
+
+test "TextDecoder emits invalid sequences immediately and flushes an incomplete scalar once" {
+    let d = TextDecoder.new()?
+    assert d.decode([0xe0, 0x80], true)? == "��"
+    assert d.decode([0xed, 0xa0], true)? == "��"
+    assert d.decode([0xf4, 0x90], true)? == "��"
+    assert d.decode([0x61, 0xe2, 0x82], true)? == "a"
+    assert d.decode([0x62, 0xf0, 0x9f, 0x8c], true)? == "�b"
+    assert d.decode()? == "�"
+    assert d.decode()? == ""
+}
+
+test "fatal errors reset both the pending bytes and BOM state" {
+    let d = TextDecoder.new("utf-8", TextDecoderOptions { fatal: true })?
+    assert d.fatal()
+    assert d.decode([65, 0xe2], true)? == "A"
+    assert (try d.decode([66, 0xf0], true)).err() is .Some(.InvalidData)
+    assert d.decode([0xef, 0xbb, 0xbf, 67, 0xf0], true)? == "C"
+    assert (try d.decode()).err() is .Some(.InvalidData)
+    assert d.decode([0xef, 0xbb, 0xbf, 68])? == "D"
+    assert (try d.decode([0xed, 0xa0], true)).err() is .Some(.InvalidData)
+    assert d.decode([0xf0, 0x9f], true)? == ""
+    assert d.decode([0x8c, 0x8d])? == "🌍"
+    assert (try d.decode([0xff, 0xe2], true)).err() is .Some(.InvalidData)
+    assert d.decode([0xef, 0xbb, 0xbf, 69])? == "E"
+}
+
+test "decoder owns pending bytes and a copy can finish a different scalar" {
+    let d = TextDecoder.new()?
+    let chunk: Vec<u8> = [0xe2, 0x82]
+    assert d.decode(chunk, true)? == ""
+    let copy = d
+    chunk[0] = 0
+    assert d.decode([0xac])? == "€"
+    assert copy.decode([0xa1])? == "₡"
+    assert d.decode([0xff, 0xef, 0xbb, 0xbf])? == "�\u{FEFF}"
+}
+
+test "streaming at every pair of byte boundaries matches Fetch text decoding" {
+    let data: Vec<u8> = [
+        0xef, 0xbb, 0xbf, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x8c, 0x8d,
+        0, 0xc2, 0x80, 0x80, 0xe2, 65, 0xe0, 0x80, 0xef, 0xbb, 0xbf, 0xf0, 0x90,
+    ]
+    let expected = Response.new(.Bytes(data.clone()))?.text()?
+    assert expected == "é€🌍\u{0}\u{80}��A��\u{FEFF}�"
+    let d = TextDecoder.new()?
+    for first in 0..=data.len() {
+        for second in first..=data.len() {
+            let result = d.decode(data[0..first], true)?
+            result.push(d.decode(data[first..second], true)?)
+            result.push(d.decode(data[second..data.len()])?)
+            assert result == expected
+        }
+    }
+}
+
+test "TextDecoder treats ASCII and Latin-1 labels as windows-1252 without BOM handling" {
+    for label in ["\tUs-ASCII\u{C}", "ISO_8859-1:1987", "latin1", "x-cp1252"] {
+        let d = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        assert d.encoding() == "windows-1252"
+        assert d.decode([0xef, 0xbb, 0xbf, 0x80], true)? == "ï»¿€"
+        assert d.decode([0x81, 0x8d, 0x8f, 0x90, 0x9d, 0xff])? == "\u{81}\u{8D}\u{8F}\u{90}\u{9D}ÿ"
+        assert d.decode()? == ""
+    }
+}
+
+test "legacy ASCII shortcut checks the whole slice before decoding a high byte" {
+    let decoder = TextDecoder.new("windows-1252", TextDecoderOptions { fatal: true })?
+    let input: [u8; 519] = [0x58; 519]
+    for offset in [0u64, 1, 7, 8, 15, 16, 23, 24, 31, 32, 63, 64, 127, 128, 255, 256, 511, 516] {
+        input[offset + 1] = 0x80
+        let output = decoder.decode(input[1..518])?
+        assert output.len() == 519
+        assert output[offset..offset + 3] == "€"
+        assert output[0..offset] == decoder.decode(input[1..offset + 1])?
+        assert output[offset + 3..output.len()] == decoder.decode(input[offset + 2..518])?
+        input[offset + 1] = 0x58
+    }
+}
+
+test "TextDecoder copies independently at any pending UTF-16 boundary" {
+    let d = TextDecoder.new("unicode")?
+    assert d.encoding() == "utf-16le"
+    assert d.decode([0xff], true)? == ""
+    assert d.decode([], true)? == ""
+    assert d.decode([0xfe, 0x3c, 0xd8, 0x0d], true)? == ""
+    let copy = d
+    // Both decoders own the high surrogate and half of the next code unit.
+    assert d.decode([0xdf, 0xff, 0xfe])? == "🌍\u{FEFF}"
+    assert copy.decode([0xd8, 0x00, 0xdc])? == "�\u{13400}"
+    assert d.decode([0xff, 0xfe, 0x41, 0])? == "A"
+}
+
+test "TextDecoder UTF-16 matches scalar fixtures at every pair of byte boundaries" {
+    let le: Vec<u8> = [
+        0xff, 0xfe, 0x00, 0x00, 0x00, 0xd8, 0x00, 0xdc, 0xff, 0xdb, 0xff, 0xdf,
+        0x00, 0xdc, 0x00, 0xd8, 0x41, 0x00, 0xff, 0xfe, 0xfe, 0xff, 0x00, 0xd8, 0x42,
+    ]
+    let be: Vec<u8> = [
+        0xfe, 0xff, 0x00, 0x00, 0xd8, 0x00, 0xdc, 0x00, 0xdb, 0xff, 0xdf, 0xff,
+        0xdc, 0x00, 0xd8, 0x00, 0x00, 0x41, 0xfe, 0xff, 0xff, 0xfe, 0xd8, 0x00, 0x42,
+    ]
+    let expected = "\u{0}\u{10000}\u{10FFFF}��A\u{FEFF}\u{FFFE}�"
+    for (label, input) in [("utf-16", le), ("unicodefffe", be)] {
+        let d = TextDecoder.new(label)?
+        for first in 0..=input.len() {
+            for second in first..=input.len() {
+                let result = d.decode(input[0..first], true)?
+                result.push(d.decode(input[first..second], true)?)
+                result.push(d.decode(input[second..input.len()])?)
+                assert result == expected
+            }
+        }
+    }
+}
+
+test "UTF-16 recognizes only a matching initial BOM and can preserve it" {
+    let le = TextDecoder.new("utf-16le")?
+    let be = TextDecoder.new("utf-16be", TextDecoderOptions { ignore_bom: true, fatal: true })?
+    assert le.decode([0xfe, 0xff, 0xff, 0xfe])? == "\u{FFFE}\u{FEFF}"
+    assert le.decode([0x00, 0xdc, 0xff, 0xfe])? == "�\u{FEFF}"
+    assert le.decode([0x00, 0xd8, 0xff, 0xfe])? == "�\u{FEFF}"
+    assert be.decode([0xfe], true)? == ""
+    assert be.decode([0xff, 0x00, 0x41])? == "\u{FEFF}A"
+    assert be.decode([0xff, 0xfe])? == "\u{FFFE}"
+}
+
+test "UTF-16 fatal errors and empty flushes reset partial units, surrogates and BOM state" {
+    let d = TextDecoder.new("utf-16be", TextDecoderOptions { fatal: true })?
+    assert d.decode([0xfe, 0xff, 0xd8, 0x00, 0x00], true)? == ""
+    assert (try d.decode()).err() is .Some(.InvalidData)
+    assert d.decode([0xfe, 0xff, 0x00, 0x41], true)? == "A"
+    assert d.decode([0xdc], true)? == ""
+    assert (try d.decode([0x00], true)).err() is .Some(.InvalidData)
+    assert d.decode([0xfe, 0xff, 0xd8, 0x00], true)? == ""
+    assert (try d.decode([0x00, 0x41], true)).err() is .Some(.InvalidData)
+    assert d.decode([0xfe, 0xff])? == ""
+    let replace = TextDecoder.new("utf-16le")?
+    assert replace.decode([0x41], true)? == ""
+    assert replace.decode()? == "�"
+    assert replace.decode([0x00, 0xd8], true)? == ""
+    assert replace.decode()? == "�"
+    assert replace.decode()? == ""
+    assert replace.decode([0x41, 0])? == "A"
+}

@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, chore/blood-0-0-30, feat/web-sys]
   schedule:
     - cron: "23 3 * * *"
 

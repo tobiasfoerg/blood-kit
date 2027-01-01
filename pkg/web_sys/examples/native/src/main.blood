@@ -1,0 +1,16 @@
+namespace example
+
+/// Portable web API showcase.
+///
+/// `blood run example` prints a readable field report. `blood run example -- --json`
+/// emits the same observations for `node tests/compare.mjs`, which diffs every
+/// value against Node's WHATWG URL, URLSearchParams, Headers, TextEncoder,
+/// TextDecoder, and Blob implementations.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.Malformed, web_sys.HeaderError, web_sys.TextDecoderError } {
+    let args = std.os.args()
+    let text = if args.contains("--json") { showcase.report_json()? } else { showcase.report_text()? }
+    match (try std.sys.Stdio.write_out(text)) {
+        .Ok(_) => 0,
+        .Err(_) => 1,
+    }
+}

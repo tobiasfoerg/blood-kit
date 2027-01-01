@@ -1,0 +1,38 @@
+namespace web_sys
+
+/// Web API failures crossing the synchronous host boundary.
+@derive(Copy, std.Eq)
+pub enum HostError { Unavailable, InvalidHandle, TypeError, LimitExceeded, InvalidData, Exception }
+
+priv fn host_error(code: i32) -> HostError {
+    match code {
+        -1 => .Unavailable,
+        -2 => .InvalidHandle,
+        -3 => .TypeError,
+        -4 => .LimitExceeded,
+        -5 => .InvalidData,
+        _ => .Exception,
+    }
+}
+
+priv fn checked_handle(code: i32) -> i32 fails { HostError } {
+    if code <= 0 { fail host_error(code) }
+    code
+}
+
+priv fn host_bytes(code: i32) -> Vec<u8> needs { WebHost } fails { HostError } {
+    let id = checked_handle(code)?
+    let n = WebHost.length(id)
+    if n < 0 { fail host_error(n) }
+    if n > 1048576 { fail .LimitExceeded }
+    let bytes = Vec.zeroed_u8(n.to_u64())
+    let read = WebHost.read(id, mut bytes)
+    if read < 0 { fail host_error(read) }
+    if read != n { fail .InvalidData }
+    move bytes
+}
+
+priv fn host_string(code: i32) -> str needs { WebHost } fails { HostError } {
+    let bytes = host_bytes(code)?
+    std.text.from_utf8_slice(bytes) catch { _ => fail .InvalidData }
+}

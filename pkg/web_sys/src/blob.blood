@@ -1,0 +1,223 @@
+namespace web_sys
+
+/// An immutable byte sequence with a Fetch-normalized media type. `type_` is
+/// ASCII lowercased when every byte is printable ASCII (0x20..0x7E), and is
+/// otherwise the empty string.
+pub struct Blob {
+    priv data: Vec<u8>,
+    priv type_: str = "",
+}
+
+/// A `File` is a named `Blob` with a last-modified timestamp in epoch milliseconds.
+pub struct File {
+    priv data: Vec<u8>,
+    priv name: str,
+    priv type_: str = "",
+    priv last_modified: i64 = 0,
+}
+
+pub fn Blob.type_(blob: Blob) -> view str { blob.type_ }
+pub fn File.type_(file: File) -> view str { file.type_ }
+pub fn File.name(file: File) -> view str { file.name }
+pub fn File.last_modified(file: File) -> i64 { file.last_modified }
+
+/// Supplied by the embedding runtime. Timestamps are Unix epoch milliseconds.
+pub service FileClock {
+    fn now_ms() -> i64
+}
+
+// Fetch assigns the received MIME value directly. Applying the public
+// constructor's ASCII folding here would corrupt multipart boundaries.
+fn file_from_mime(move data: Vec<u8>, name: str, mime: str) -> File {
+    File { data: move data, name: name.clone(), type_: mime.clone() }
+}
+
+/// File API BlobPart. Files contribute their bytes just like other blobs.
+pub enum BlobPart {
+    Text(str),
+    Bytes(Vec<u8>),
+    Blob(Blob),
+    File(File),
+}
+
+/// Line ending mode for text in Blob/File parts.
+@derive(Copy)
+pub enum Endings {
+    /// Preserve the text's line endings.
+    Transparent,
+    /// Normalize line endings to the host convention.
+    Native,
+}
+
+priv fn push_lf_text(mut bytes: std.bytes.Bytes, text: str, first: u64) {
+    let len = text.len()
+
+    // Drop a CR before LF, and map every other CR to LF. The output can only
+    // shrink, so each full vector fits even when its last lanes will be dropped.
+    let src: [u8] = text
+    let base = bytes.len()
+    bytes.resize(base + len, 0)
+    if first > 0 { bytes.copy_from_slice(base, src, 0, first) }
+    let i = first
+    let written = base + first
+    let cr = std.simd.u8x16.splat('\r')
+    let lf = std.simd.u8x16.splat('\n')
+    while len - i > 16 {
+        let chunk = std.simd.u8x16.load(src, i)
+        let is_cr = chunk == cr
+        if std.simd.boolx16.any(is_cr) {
+            let next = std.simd.u8x16.load(src, i + 1)
+            let drop_cr = is_cr & (next == lf)
+            let mapped = std.simd.u8x16.select(is_cr, lf, chunk)
+            let dropped = drop_cr.bitmask()
+            let output = if dropped == 0 { mapped } else { std.simd.u8x16.compress(mapped, !drop_cr) }
+            let dst = bytes.slice_mut(written, written + 16)
+            std.simd.u8x16.store(output, mut dst, 0)
+            written += 16 - dropped.popcount().to_u64()
+            i += 16
+        } else {
+            let next = std.bytes.find_byte(src, i + 16, len, '\r')
+            bytes.copy_from_slice(written, src, i, next - i)
+            written += next - i
+            i = next
+        }
+    }
+    while i < len {
+        let byte = src[i]
+        i += 1
+        if byte == '\r' && i < len && src[i] == '\n' { continue }
+        bytes.set(written, if byte == '\r' { '\n' } else { byte })
+        written += 1
+    }
+    bytes.truncate(written)
+}
+
+priv fn process_parts(parts: [BlobPart], endings: Endings) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    let shortened = false
+    for part in parts {
+        match part {
+            .Text(text) => {
+                if endings is .Transparent {
+                    bytes.push_str(text)
+                } else if std.os.windows() {
+                    let lf = text.replace("\r\n", "\n").replace("\r", "\n")
+                    bytes.push_str(lf.replace("\n", "\r\n"))
+                } else {
+                    let n = text.len()
+                    let cr = std.text.find_byte_in(text, 0, n, '\r')
+                    if cr == n {
+                        bytes.push_str(text)
+                    } else if n - cr == 1 || (n - cr == 2 && text.byte(cr + 1) == '\n') {
+                        // A single trailing CR or CRLF needs no temporary string.
+                        bytes.push_str_range(text, 0, cr)
+                        bytes.push_byte('\n')
+                    } else {
+                        let before = bytes.len()
+                        push_lf_text(mut bytes, text, cr)
+                        if bytes.len() - before < n { shortened = true }
+                    }
+                }
+            },
+            .Bytes(data) => bytes.push_bytes(data),
+            .Blob(blob) => bytes.push_bytes(blob.data),
+            .File(file) => bytes.push_bytes(file.data),
+        }
+    }
+    // The writer reserves the unnormalized length. Don't retain that extra
+    // capacity in a long-lived Blob or File after collapsing CRLF pairs.
+    if shortened && bytes.cap() > bytes.len() { return bytes.view_of().to_vec() }
+    bytes.into_vec()
+}
+
+/// Build a Blob from BlobParts. Text parts use UTF-8 and the requested line
+/// endings; Blob and File parts contribute only their bytes.
+pub fn Blob.from_parts(parts: [BlobPart], type_: str = "", endings: Endings = .Transparent) -> Blob {
+    Blob.new(process_parts(parts, endings), type_)
+}
+
+/// Build a File from BlobParts; an omitted timestamp uses `FileClock.now_ms()`.
+pub fn File.from_parts(parts: [BlobPart], name: str, type_: str = "", last_modified: Option<i64> = .None, endings: Endings = .Transparent) -> File needs { FileClock } {
+    File.new(process_parts(parts, endings), name, type_, last_modified)
+}
+
+priv const NON_PRINTABLE_ASCII: std.bytes.ByteSet =
+    std.bytes.ByteSet.range(0, 0x1f).union(std.bytes.ByteSet.range(0x7f, 0xff))
+priv const UNNORMALIZED_TYPE_BYTES: std.bytes.ByteSet =
+    NON_PRINTABLE_ASCII.union(std.bytes.ByteSet.range('A', 'Z'))
+
+fn normalize_type(value: str) -> str {
+    if value.is_empty() { return "" }
+    let .Some(first) = UNNORMALIZED_TYPE_BYTES.find_first(value, 0) else {
+        // Keep short types inline and copy longer types without their spare capacity.
+        if value.len() <= 23 { return value.clone() }
+        let out = std.text.Builder.from_str(value)
+        return out.finish()
+    }
+    // The prefix was already checked; validate the rest before allocating.
+    if NON_PRINTABLE_ASCII.find_first(value, first).is_some() { return "" }
+    std.text.ascii_lower_str(value)
+}
+
+/// Construct a `Blob` by moving `data`. `type_` defaults to the empty string
+/// and is normalized per the Fetch/File API Blob constructor rules.
+pub fn Blob.new(move data: Vec<u8>, type_: str = "") -> Blob {
+    Blob { data: move data, type_: normalize_type(type_) }
+}
+
+/// Byte length of the blob content.
+pub fn Blob.size(blob: Blob) -> u64 {
+    blob.data.len()
+}
+
+/// Construct a `File` by moving `data`. `type_` defaults to the empty string
+/// and is normalized per the Fetch/File API Blob constructor rules.
+pub fn File.new(move data: Vec<u8>, name: str, type_: str = "", last_modified: Option<i64> = .None) -> File needs { FileClock } {
+    let timestamp = match last_modified {
+        .Some(value) => value,
+        .None => FileClock.now_ms(),
+    }
+    File {
+        data: move data,
+        name: name.clone(),
+        type_: normalize_type(type_),
+        last_modified: timestamp,
+    }
+}
+
+/// Byte length of the file content.
+pub fn File.size(file: File) -> u64 {
+    file.data.len()
+}
+
+priv fn blob_index(i: i64, size: u64) -> u64 {
+    if i < 0 {
+        if i <= -size.to_i64() { return 0 }
+        return size - (-i).to_u64()
+    }
+    std.num.min(i.to_u64(), size)
+}
+
+priv fn slice_blob(data: Vec<u8>, start: i64, end: i64, mime: str) -> Blob {
+    let first = blob_index(start, data.len())
+    let last = std.num.max(first, blob_index(end, data.len()))
+    Blob.new(data.slice(first, last), mime)
+}
+
+/// Slice clamped to the content length, counting negative offsets from the end.
+/// The result is a Blob with `content_type` normalized by the constructor.
+pub fn Blob.slice(b: Blob, start: i64 = 0, end: i64 = std.i64.MAX, content_type: str = "") -> Blob {
+    slice_blob(b.data, start, end, content_type)
+}
+
+/// Slice clamped like `Blob.slice`, returning a Blob.
+pub fn File.slice(f: File, start: i64 = 0, end: i64 = std.i64.MAX, content_type: str = "") -> Blob {
+    slice_blob(f.data, start, end, content_type)
+}
+
+pub fn Blob.bytes(b: Blob) -> Vec<u8> { b.data.clone() }
+pub fn Blob.array_buffer(b: Blob) -> Vec<u8> { b.data.clone() }
+pub fn Blob.text(b: Blob) -> str { decode_text(b.data) }
+pub fn File.bytes(f: File) -> Vec<u8> { f.data.clone() }
+pub fn File.array_buffer(f: File) -> Vec<u8> { f.data.clone() }
+pub fn File.text(f: File) -> str { decode_text(f.data) }

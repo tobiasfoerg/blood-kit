@@ -1,0 +1,275 @@
+namespace web_sys
+
+priv fn utf16_test_bytes(text: str, big_endian: bool) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(text) {
+        if big_endian { bytes.push_u16_be(unit) }
+        else { bytes.push_u16_le(unit) }
+    }
+    bytes
+}
+
+test "UTF-16 ASCII decodes exact bytes around SIMD and dispatch boundaries" {
+    // A 95-character period leaves every 8-character SIMD half distinguishable.
+    let expected = ""
+    for i in 0..2080 {
+        std.text.push_scalar(mut expected, (32 + i % 95).to_u32())
+    }
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let input = utf16_test_bytes(expected, big_endian)
+        let d = TextDecoder.new(label)?
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        for size in [0u64, 1, 31, 32, 33, 255, 256, 257, 258, 287, 288, 289, 4095, 4096, 4097] {
+            let prefix = expected[0..size / 2]
+            let chunk = input.view_of()[0..size]
+            if size % 2 == 0 {
+                assert d.decode(chunk)? == prefix
+                assert fatal.decode(chunk)? == prefix
+            } else {
+                assert d.decode(chunk)? == "${prefix}�"
+                assert (try fatal.decode(chunk)).err() is .Some(.InvalidData)
+            }
+        }
+
+        // 258 bytes exercise the tail unit after eight 32-byte SIMD blocks.
+        let tail_expected = ""
+        for code_unit in 0..=127u32 {
+            std.text.push_scalar(mut tail_expected, code_unit)
+        }
+        std.text.push_scalar(mut tail_expected, 90u32)
+        assert tail_expected.len() == 129
+        let tail_input = utf16_test_bytes(tail_expected, big_endian)
+        assert tail_input.len() == 258
+        assert d.decode(tail_input)? == tail_expected
+        assert fatal.decode(tail_input)? == tail_expected
+
+        let chunk = input.view_of()[0..4096]
+        let allocs = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let actual = d.decode(chunk)?
+        assert std.perf.heap_allocs() - allocs <= 1
+        assert std.perf.heap_bytes() - bytes <= 2048 + 64
+        assert actual == expected[0..2048]
+    }
+}
+
+test "UTF-16 ASCII fallback detects non-ASCII in both byte lanes and at the tail" {
+    let expected = std.text.repeat("A", 161)
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let d = TextDecoder.new(label)?
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        for offset in [0u64, 15, 16, 159, 160] {
+            for unit in [0x80u16, 0x100, 0xd800, 0xdc00] {
+                let input = utf16_test_bytes(expected, big_endian)
+                if big_endian { input.put_u16_be(offset * 2, unit) }
+                else { input.put_u16_le(offset * 2, unit) }
+                let malformed = unit >= 0xd800
+                let scalar = if malformed { "�" } else { std.text.from_scalar(unit.to_u32()) }
+                let result = "${expected[0..offset]}$scalar${expected[offset + 1..161]}"
+                assert d.decode(input)? == result
+                if malformed {
+                    assert (try fatal.decode(input)).err() is .Some(.InvalidData)
+                } else {
+                    assert fatal.decode(input)? == result
+                }
+            }
+        }
+    }
+}
+
+test "UTF-16 ASCII preserves streaming boundaries, BOM handling, and reset" {
+    let ascii = std.text.repeat("A\u{0}Z\u{7F}", 40)
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let bom_ascii = utf16_test_bytes("\u{FEFF}$ascii", big_endian)
+        let body = utf16_test_bytes(ascii, big_endian)
+        let d = TextDecoder.new(label)?
+        let bom = bom_ascii.view_of()
+        assert d.decode(bom, true)? == ascii
+        assert d.decode([], true)? == ""
+        assert d.decode(bom)? == "\u{FEFF}$ascii"
+        assert d.decode(bom[0..1], true)? == ""
+        assert d.decode([], true)? == ""
+        assert d.decode(bom[1..bom.len()])? == ascii
+        assert d.decode(bom)? == ascii
+
+        let keep = TextDecoder.new(label, TextDecoderOptions { ignore_bom: true, fatal: true })?
+        assert keep.decode(bom)? == "\u{FEFF}$ascii"
+
+        let scalar = utf16_test_bytes("🌍", big_endian)
+        let low_ascii = std.bytes.Bytes.new()
+        low_ascii.push_bytes(scalar.view_of()[2..4])
+        low_ascii.push_bytes(body.view_of())
+        assert d.decode(scalar.view_of()[0..2], true)? == ""
+        assert d.decode([], true)? == ""
+        assert d.decode(low_ascii)? == "🌍$ascii"
+        assert d.decode(scalar.view_of()[0..2], true)? == ""
+        assert d.decode(body)? == "�$ascii"
+
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        assert fatal.decode(scalar.view_of()[0..2], true)? == ""
+        assert (try fatal.decode(body, true)).err() is .Some(.InvalidData)
+        assert fatal.decode(bom)? == ascii
+        assert fatal.decode(body.view_of()[0..1], true)? == ""
+        assert (try fatal.decode()).err() is .Some(.InvalidData)
+        assert fatal.decode(bom)? == ascii
+    }
+}
+
+test "UTF-16 mixed ASCII runs match byte-at-a-time streaming" {
+    let ascii = ""
+    for i in 0..1040 {
+        std.text.push_scalar(mut ascii, (i % 128).to_u32())
+    }
+
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        for offset in [15u64, 16, 127, 128, 511, 512, 513] {
+            let content = "${ascii[0..offset]}éĀ日本🌍\u{FEFF}${ascii[offset..ascii.len()]}"
+            let source = "\u{FEFF}$content"
+            let input = utf16_test_bytes(source, big_endian)
+            let bytes = input.view_of()
+
+            let scalar = TextDecoder.new(label)?
+            let expected = ""
+            for i in 0..bytes.len() {
+                expected.push(scalar.decode(bytes[i..i + 1], true)?)
+            }
+            expected.push(scalar.decode()?)
+            assert expected == content
+
+            let d = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+            let allocs = std.perf.heap_allocs()
+            let actual = d.decode(bytes)?
+            assert std.perf.heap_allocs() - allocs == 1
+            assert actual == expected
+
+            // Split the BOM, a BMP scalar, its byte, and both halves of a
+            // supplementary scalar, then check the trailing odd-byte case.
+            let mixed = (offset + 1) * 2
+            for split in [1u64, mixed, mixed + 1, mixed + 9, mixed + 10, mixed + 11, bytes.len() - 1] {
+                let first = d.decode(bytes[0..split], true)?
+                let rest = d.decode(bytes[split..bytes.len()])?
+                assert "$first$rest" == expected
+            }
+
+            let keep = TextDecoder.new(label, TextDecoderOptions { ignore_bom: true })?
+            assert keep.decode(bytes)? == source
+        }
+    }
+}
+
+test "UTF-16 mixed ASCII runs preserve malformed boundaries and fatal reset" {
+    let ascii = std.text.repeat("A\u{0}Z\u{7F}", 133)
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let body = utf16_test_bytes(ascii, big_endian)
+        let high = utf16_test_bytes("🌍", big_endian)
+        let bom = utf16_test_bytes("\u{FEFF}$ascii", big_endian)
+        let d = TextDecoder.new(label)?
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        for offset in [15u64, 16, 511, 512, 531] {
+            for unit in [0xd800u16, 0xdc00] {
+                let bad = utf16_test_bytes(ascii, big_endian)
+                if big_endian { bad.put_u16_be(offset * 2, unit) }
+                else { bad.put_u16_le(offset * 2, unit) }
+                let bytes = bad.view_of()
+                let expected = "${ascii[0..offset]}�${ascii[offset + 1..ascii.len()]}"
+                assert d.decode(bytes)? == expected
+
+                let split = offset * 2 + 1
+                assert fatal.decode(bytes[0..split], true)? == ascii[0..offset]
+                if unit == 0xd800 && offset + 1 == ascii.len() {
+                    // A final high surrogate is incomplete until the flush.
+                    assert fatal.decode(bytes[split..bytes.len()], true)? == ""
+                    assert (try fatal.decode()).err() is .Some(.InvalidData)
+                } else {
+                    assert (try fatal.decode(bytes[split..bytes.len()], true)).err() is .Some(.InvalidData)
+                }
+                assert fatal.decode(bom)? == ascii
+                assert (try fatal.decode(bytes)).err() is .Some(.InvalidData)
+                assert fatal.decode(bom)? == ascii
+            }
+        }
+
+        assert d.decode(high.view_of()[0..2], true)? == ""
+        assert d.decode(body)? == "�$ascii"
+        assert fatal.decode(high.view_of()[0..2], true)? == ""
+        assert (try fatal.decode(body)).err() is .Some(.InvalidData)
+
+        // A high surrogate and one byte of its prospective pair are one error
+        // when they are flushed together.
+        let truncated = utf16_test_bytes(ascii, big_endian)
+        truncated.push_bytes(high.view_of()[0..3])
+        assert d.decode(truncated)? == "$ascii�"
+        assert d.decode(truncated, true)? == ascii
+        assert d.decode()? == "�"
+        assert fatal.decode(truncated, true)? == ascii
+        assert (try fatal.decode()).err() is .Some(.InvalidData)
+        assert fatal.decode(bom)? == ascii
+    }
+}
+
+test "UTF-16 slight expansion fits the initial output allocation" {
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let decoder = TextDecoder.new(label)?
+        for (accents, capacity) in [(4092u64, 8192u64), (4094, 8192), (4096, 16384)] {
+            let expected = "${std.text.repeat("é", accents)}日"
+            let input = utf16_test_bytes(expected, big_endian)
+            assert expected.len() == input.len() + 1
+            let allocs = std.perf.heap_allocs()
+            let bytes = std.perf.heap_bytes()
+            let actual = decoder.decode(input)?
+            assert std.perf.heap_allocs() - allocs == 1
+            assert std.perf.heap_bytes() - bytes <= capacity + 64
+            assert actual == expected
+        }
+    }
+}
+
+test "UTF-16 empty flush of pending input does not allocate" {
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let input = utf16_test_bytes("🌍", big_endian)
+        let bytes = input.view_of()
+        let decoder = TextDecoder.new(label)?
+        for len in [1u64, 2, 3] {
+            assert decoder.decode(bytes[0..len], true)? == ""
+            let allocs = std.perf.heap_allocs()
+            let actual = decoder.decode()?
+            assert std.perf.heap_allocs() == allocs
+            assert actual == "�"
+            assert decoder.decode()? == ""
+        }
+    }
+}
+
+test "UTF-16 adjacent lone lows are separate errors across chunks and an odd tail" {
+    let ascii = std.text.repeat("A\u{0}Z\u{7F}", 133)
+    for (label, big_endian) in [("utf-16le", false), ("utf-16be", true)] {
+        let pair = utf16_test_bytes("🌍", big_endian)
+        let low = pair.view_of()[2..4]
+        let body = utf16_test_bytes(ascii, big_endian)
+        let input = utf16_test_bytes(ascii, big_endian)
+        input.push_bytes(low)
+        input.push_bytes(low)
+        input.push_bytes(pair.view_of())
+        for _i in 0..3 { input.push_bytes(low) }
+        input.push_bytes(body.view_of())
+        input.push_bytes(low)
+        input.push_bytes(low)
+        let expected = "${ascii}��🌍���${ascii}��"
+        let bytes = input.view_of()
+        let d = TextDecoder.new(label)?
+        for end in [bytes.len(), bytes.len() - 1] {
+            assert d.decode(bytes[0..end])? == expected
+            for split in [body.len() + 1, body.len() + 2, body.len() + 3, body.len() + 5, end - 2] {
+                let first = d.decode(bytes[0..split], true)?
+                let rest = d.decode(bytes[split..end], true)?
+                let flush = d.decode()?
+                assert "$first$rest$flush" == expected
+            }
+        }
+
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        assert fatal.decode(bytes[0..body.len() + 1], true)? == ascii
+        assert (try fatal.decode(bytes[body.len() + 1..body.len() + 2], true)).err() is .Some(.InvalidData)
+        assert fatal.decode(pair)? == "🌍"
+    }
+}

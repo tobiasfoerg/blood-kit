@@ -1,0 +1,458 @@
+namespace web_sys
+
+test "record conversion orders array indices before ordinary keys" {
+    let fields: Map<str, str> = Map.new()
+    for name in ["q", "10", "02", "4294967295", "2", "4294967294", "0"] {
+        fields.insert(name.clone(), "v")
+    }
+    assert URLSearchParams.from_record(fields).keys() == ["0", "2", "10", "4294967294", "q", "02", "4294967295"]
+}
+
+test "record conversion preserves owned values from a map edited in place" {
+    let fields: Map<str, str> = Map.new()
+    let long_value = std.text.repeat("café & + ", 64)
+    fields.insert("0", "zero")
+    fields.insert("4294967294", "last index")
+    fields.insert("discard", "removed")
+    fields.insert("名前", "old")
+    fields.insert("4294967295", "ordinary")
+    assert fields.shift_remove("discard") == .Some("removed")
+    fields.insert("名前", long_value.clone())
+
+    let params = URLSearchParams.from_record(fields)
+    assert params.entries() == [
+        ("0", "zero"), ("4294967294", "last index"), ("名前", long_value.clone()), ("4294967295", "ordinary"),
+    ]
+    assert params.size() == fields.len()
+    fields.insert("名前", "new")
+    params.set("0", "changed")
+    assert fields.lookup("0") == .Some("zero")
+    assert params.get("名前") == .Some(long_value.clone())
+    assert URLSearchParams.from_record(fields).get("名前") == .Some("new")
+    assert URLSearchParams.from_record(Map.new()).size() == 0
+}
+
+test "record conversion matches array-index order across record permutations" {
+    let ordinary_names = [
+        "", "00", "01", "-0", "+1", "1.0", "1e2", " 1", "1 ", "4294967295",
+        "4294967296", "10000000000", "１２", "٣", "é", "é", "😀", "a\u{0}b",
+    ]
+    let index_count: u64 = 79
+    let case_count: u64 = 131
+    for step in [1u64, 130, 73, 37] {
+        let fields: Map<str, str> = Map.new()
+        let other_pairs: Vec<(str, str)> = []
+        for i in 0..case_count {
+            let slot = (i * step) % case_count
+            let name = if slot < index_count {
+                if slot == index_count - 1 { "4294967294" } else { "${slot * 619}" }
+            } else if slot - index_count < ordinary_names.len() {
+                ordinary_names[slot - index_count].clone()
+            } else {
+                "billing-config-with-a-long-key-$slot"
+            }
+            let value = "値+% & original value of field $slot"
+            fields.insert(name.clone(), value.clone())
+            if slot >= index_count { other_pairs.push((move name, move value)) }
+        }
+        fields.insert("0", "replaced first index")
+        let expected: Vec<(str, str)> = [("0", "replaced first index")]
+        for slot in 1..index_count - 1 {
+            expected.push(("${slot * 619}", "値+% & original value of field $slot"))
+        }
+        expected.push(("4294967294", "値+% & original value of field ${index_count - 1}"))
+        for pair in other_pairs { expected.push((pair.0.clone(), pair.1.clone())) }
+
+        let result = URLSearchParams.from_record(fields)
+        assert result.size() == case_count
+        assert result.entries() == expected
+        assert URLSearchParams.new(result.to_string()).entries() == expected
+    }
+}
+
+test "query parsing handles empty fields, plus and malformed escapes" {
+    let input = "?a=1&&b=one+two&plus+key=plus+value&plain&empty=&=value&dup=first&dup=second"
+    input = "${input}&escaped=%26%3d%2B&percent=%&short=%2&bad=%GG&double=%%41&split=%2%41"
+    input = "${input}&utf8=%C3%A9%F0%9F%98%80&lone=%FF&trunc=%E2%82&badcont=%C3%28"
+    input = "${input}&surrogate=%ED%A0%80&overlong=%C0%AF&beyond=%F4%90%80%80&"
+    let p = URLSearchParams.new(input)
+    assert p.get("a") == .Some("1")
+    assert p.get("b") == .Some("one two")
+    assert p.get("plus key") == .Some("plus value")
+    assert p.get("plain") == .Some("")
+    assert p.get("empty") == .Some("")
+    assert p.get("") == .Some("value")
+    assert p.get("dup") == .Some("first")
+    assert p.get_all("dup") == ["first", "second"]
+    assert p.get("escaped") == .Some("&=+")
+    assert p.get("percent") == .Some("%")
+    assert p.get("short") == .Some("%2")
+    assert p.get("bad") == .Some("%GG")
+    assert p.get("double") == .Some("%A")
+    assert p.get("split") == .Some("%2A")
+    assert p.get("utf8") == .Some("é😀")
+    assert p.get("lone") == .Some("\u{FFFD}")
+    assert p.get("trunc") == .Some("\u{FFFD}")
+    assert p.get("badcont") == .Some("\u{FFFD}(")
+    assert p.get("surrogate") == .Some("\u{FFFD}\u{FFFD}\u{FFFD}")
+    assert p.get("overlong") == .Some("\u{FFFD}\u{FFFD}")
+    assert p.get("beyond") == .Some("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+}
+
+test "query parsing preserves plain UTF-8 and decodes replacement sequences across escapes" {
+    let plain = std.text.repeat("café😀", 2048)
+    let p = URLSearchParams.new("?plain=${plain}&encoded=%EF%BF%BD&truncated=%E2%82+end&raw=�")
+    assert p.entries() == [
+        ("plain", plain.clone()), ("encoded", "�"), ("truncated", "� end"), ("raw", "�"),
+    ]
+}
+
+test "plain query values preserve UTF-8 at the 64-byte decode cutoff" {
+    for len in 63..66 {
+        let ascii = std.text.repeat("x", len)
+        let prefix = std.text.repeat("x", len - 3)
+        let multibyte = "${prefix}€"
+        let p = URLSearchParams.new("?ascii=${ascii}&multibyte=${multibyte}")
+        assert p.get("ascii") == .Some(ascii.clone())
+        assert p.get("multibyte") == .Some(multibyte.clone())
+    }
+}
+
+test "long query decoding agrees with short decoding across literal runs" {
+    let tail = std.text.repeat("café😀", 32)
+    for len in 15..18 {
+        let run = std.text.repeat("x", len)
+        for escapes in ["%%41+%2B", "%C3%28", "%ED%A0%80", "%00", "%7F%FF"] {
+            let short = URLSearchParams.new("value=$escapes").get("value") ?? ""
+            let long = URLSearchParams.new("?%2B${tail}+key=%20${run}+${tail}${escapes}%2")
+            assert long.entries() == [("+${tail} key", " ${run} ${tail}${short}%2")]
+        }
+    }
+}
+
+@budget(max_heap_allocs: 4)
+priv fn parse_short_query(input: str) -> URLSearchParams {
+    URLSearchParams.new(input)
+}
+
+test "short plain query fields stay inline during parsing" {
+    let p = parse_short_query("a=one&b=two&c=three&d=four&e=five&f=six")
+    assert p.entries() == [("a", "one"), ("b", "two"), ("c", "three"), ("d", "four"), ("e", "five"), ("f", "six")]
+}
+
+test "short escaped query fields avoid per-field temporary allocations" {
+    let p = parse_short_query("a=one+two&b=%2B%25&c=%C3%A9&d=%FF&e=%2&f=%GG")
+    assert p.entries() == [
+        ("a", "one two"), ("b", "+%"), ("c", "é"), ("d", "�"), ("e", "%2"), ("f", "%GG"),
+    ]
+}
+
+test "form serialization percent-encodes bytes and round trips" {
+    let p = URLSearchParams.new()
+    p.append("a b", "~!*'()é😀\u{0}\n%&=+?/:;,[]#")
+    p.append("long", "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd")
+    p.append("empty", "")
+    let first = "a+b=%7E%21*%27%28%29%C3%A9%F0%9F%98%80%00%0A%25%26%3D%2B%3F%2F%3A%3B%2C%5B%5D%23"
+    let expected = "${first}&long=aaaaaaaaaa+bbbbbbbbbb+cccccccccc+dddddddddd&empty="
+    assert p.to_string() == expected
+    assert URLSearchParams.new("?${p.to_string()}").entries() == p.entries()
+
+    let empty = URLSearchParams.new()
+    assert empty.to_string() == ""
+    empty.append("", "")
+    assert empty.to_string() == "="
+}
+
+test "sort is stable and compares UTF-16 code units" {
+    let p = URLSearchParams.from_entries([
+        ("b", "x"), ("a", "first"), ("😀", "astral"), ("\u{E000}", "pua"),
+        ("\u{10000}", "high"), ("a", "second"), ("é", "eacute"), ("Z", "upper"),
+        ("", "empty"), ("aa", "double"), ("ab", "sibling"), ("a😀", "astral-tail"),
+    ])
+    p.sort()
+    assert p.keys() == [
+        "", "Z", "a", "a", "aa", "ab", "a😀", "b", "é",
+        "\u{10000}", "😀", "\u{E000}",
+    ]
+    assert p.get_all("a") == ["first", "second"]
+    assert p.get("a😀") == .Some("astral-tail")
+    assert p.get("\u{E000}") == .Some("pua")
+
+    let empty = URLSearchParams.new()
+    empty.sort()
+    assert empty.entries().is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_alloc_free(mut params: URLSearchParams) {
+    params.sort()
+}
+
+test "sort orders long shared prefixes and supplementary scalars by UTF-16 code units" {
+    let prefix = "common_prefix_that_exceeds_inline_string_storage_"
+    let p = URLSearchParams.from_entries([
+        ("${prefix}\u{E000}", "pua"),
+        ("${prefix}a", "first"),
+        ("${prefix}😀", "emoji"),
+        ("${prefix}\u{10000}", "high"),
+        ("${prefix}", "prefix"),
+        ("${prefix}a", "second"),
+        ("${prefix}Z", "upper"),
+        ("${prefix}é", "accent"),
+        ("${prefix}\u{D7FF}", "before-supp"),
+        ("${prefix}\u{10FFFF}", "max"),
+        ("${prefix}\u{FFFF}", "bmp-max"),
+    ])
+    p.sort()
+    assert p.entries() == [
+        ("common_prefix_that_exceeds_inline_string_storage_", "prefix"),
+        ("${prefix}Z", "upper"),
+        ("${prefix}a", "first"),
+        ("${prefix}a", "second"),
+        ("${prefix}é", "accent"),
+        ("${prefix}\u{D7FF}", "before-supp"),
+        ("${prefix}\u{10000}", "high"),
+        ("${prefix}😀", "emoji"),
+        ("${prefix}\u{10FFFF}", "max"),
+        ("${prefix}\u{E000}", "pua"),
+        ("${prefix}\u{FFFF}", "bmp-max"),
+    ]
+}
+
+test "sort invalidates attached URLs and preserves duplicates and later fields" {
+    let sorted = URL.new("https://example.org/p?a=hello%20world&b=x~y#frag")?
+    sort_alloc_free(mut sorted.params)
+    assert sorted.search() == "?a=hello+world&b=x%7Ey"
+    assert sorted.href() == "https://example.org/p?a=hello+world&b=x%7Ey#frag"
+
+    let sorted_unicode = URL.new("https://example.org/p?a=x%20y&%C3%A9=2&%F0%9F%98%80=3&%EE%80%80=4#frag")?
+    sort_alloc_free(mut sorted_unicode.params)
+    assert sorted_unicode.search() == "?a=x+y&%C3%A9=2&%F0%9F%98%80=3&%EE%80%80=4"
+
+    let url = URL.new("https://example.org/p?b=2&a=first&a=second&%C3%A9=accent&%F0%9F%98%80=astral&%EE%80%80=pua#frag")?
+    url.params.sort()
+    assert url.search() == "?a=first&a=second&b=2&%C3%A9=accent&%F0%9F%98%80=astral&%EE%80%80=pua"
+    url.params.append("new", "field value")
+    assert url.href() == "https://example.org/p?a=first&a=second&b=2&%C3%A9=accent&%F0%9F%98%80=astral&%EE%80%80=pua&new=field+value#frag"
+
+    let ordered = URLSearchParams.new()
+    for i in 0..300 {
+        ordered.append("key_${i + 1000}", "value_${i}")
+    }
+    let before = ordered.entries()
+    sort_alloc_free(mut ordered)
+    assert ordered.entries() == before
+}
+
+test "sort handles empty and single inputs without allocation" {
+    let empty = URLSearchParams.new()
+    sort_alloc_free(mut empty)
+    assert empty.size() == 0
+    let single = URLSearchParams.from_entries([("b", "1")])
+    sort_alloc_free(mut single)
+    assert single.entries() == [("b", "1")]
+}
+
+test "mutation, lookup and iteration cover the standard surface" {
+    let p = URLSearchParams.new()
+    assert p.size() == 0
+    assert p.entries().is_empty()
+    assert p.keys().is_empty()
+    assert p.values().is_empty()
+    assert URLSearchParams.new("?").entries().is_empty()
+
+    let p = URLSearchParams.from_entries([("a", "1"), ("b", "2"), ("a", "3"), ("a", "4")])
+    assert p.entries() == [("a", "1"), ("b", "2"), ("a", "3"), ("a", "4")]
+    p.set("a", "9")
+    assert p.entries() == [("a", "9"), ("b", "2")]
+    p.set("c", "0")
+    assert p.entries() == [("a", "9"), ("b", "2"), ("c", "0")]
+    assert p.size() == 3
+    assert p.get("a") == .Some("9")
+    assert p.get("missing").is_none()
+    assert p.get_all("missing").is_empty()
+    assert p.has("a")
+    assert p.has("a", .Some("9"))
+    assert !p.has("a", .Some("1"))
+    assert !p.has("missing", .Some(""))
+
+    p.append("x", "")
+    p.append("x", "1")
+    assert p.get_all("x") == ["", "1"]
+    assert p.has("x", .Some(""))
+    p.delete("x", .Some(""))
+    assert p.get_all("x") == ["1"]
+    p.delete("x")
+    assert !p.has("x")
+    p.delete("b", .Some("wrong"))
+    assert p.has("b")
+    assert p.keys() == ["a", "b", "c"]
+    assert p.values() == ["9", "2", "0"]
+
+    let seen: Vec<(str, str)> = []
+    p.for_each(|value: str, name: str| {
+        seen.push((name.clone(), value.clone()))
+    })
+    assert seen == [("a", "9"), ("b", "2"), ("c", "0")]
+}
+
+@budget(max_heap_allocs: 1)
+priv fn from_inline_entries(entries: [(str, str)]) -> URLSearchParams {
+    URLSearchParams.from_entries(entries)
+}
+
+test "ordered entry construction reserves once and preserves duplicates after append" {
+    for n in [0u64, 1, 2, 4, 5, 8, 9, 40, 1025] {
+        let entries: Vec<(str, str)> = []
+        for i in 0..n { entries.push(("dup", "$i")) }
+        let params = from_inline_entries(entries)
+        params.append("dup", "last")
+        entries.push(("dup", "last"))
+        assert params.entries() == entries
+    }
+}
+
+test "constructors accept entry sequences and records" {
+    let entries = [("name", "one"), ("name", "two"), ("", "")]
+    let from_entries = URLSearchParams.from_entries(entries)
+    assert from_entries.entries() == entries
+    assert from_entries.get_all("name") == ["one", "two"]
+
+    let record: Map<str, str> = Map.new()
+    record.insert("x", "1")
+    record.insert("y", "2")
+    let from_record = URLSearchParams.from_record(record)
+    assert from_record.size() == 2
+    assert from_record.get("x") == .Some("1")
+    assert from_record.get("y") == .Some("2")
+    assert URLSearchParams.from_entries(from_record.entries()).entries() == from_record.entries()
+}
+
+priv struct VisitStop {
+    name: str,
+}
+
+priv fn visit_until_stop(params: URLSearchParams) -> u64 fails { VisitStop } {
+    let visited: u64 = 0
+    params.for_each(|value: str, name: str| -> () {
+        let _ = value
+        if name == "b" { fail VisitStop { name: name.clone() } }
+        visited += 1
+    })?
+    visited
+}
+
+test "for_each propagates callback failures" {
+    let p = URLSearchParams.from_entries([("a", "1"), ("b", "2"), ("c", "3")])
+    let stopped = try {
+        let _ = visit_until_stop(p)?
+        false
+    } catch {
+        VisitStop { name } => {
+            assert name == "b"
+            true
+        },
+    }
+    assert stopped
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compact_existing(mut params: URLSearchParams, name: str, value: str) {
+    params.set(name, value)
+    params.delete(name)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn delete_empty_values(mut params: URLSearchParams, name: str) {
+    params.delete(name, .Some(""))
+}
+
+test "duplicate edits preserve order, first position and filtered values" {
+    let key = "duplicated-filter-name-longer-than-inline"
+    let params = URLSearchParams.new("before=kept&${key}=value-longer-than-inline&tag=&${key}=second-long-value&tag=camp-b&${key}=third-long-value&tag=")
+    params.set(key, "replacement-longer-than-inline")
+    assert params.size() == 5
+    assert params.keys()[0] == "before"
+    assert params.keys()[1] == key
+    assert params.get_all(key) == ["replacement-longer-than-inline"]
+    delete_empty_values(mut params, "tag")
+    assert params.entries() == [("before", "kept"), (key.clone(), "replacement-longer-than-inline"), ("tag", "camp-b")]
+    for i in 0..32 {
+        params.append("tag", "value-longer-than-inline-${i}")
+        params.set("tag", "value-longer-than-inline-${i}")
+        params.delete(key, .Some("missing"))
+        assert params.keys() == ["before", key.clone(), "tag"]
+        assert params.get("tag") == .Some("value-longer-than-inline-${i}")
+    }
+    let budgeted = URLSearchParams.new("${key}=value-longer-than-inline&${key}=second-long-value")
+    compact_existing(mut budgeted, key, "short")
+    assert budgeted.size() == 0
+}
+
+test "unfiltered delete compacts separated matches and leaves copies intact" {
+    let params = URLSearchParams.new("before=kept&tag=one&middle=value-longer-than-inline&tag=two&after=kept&tag=three")
+    let copy = params.clone()
+    copy.delete("tag")
+    assert copy.entries() == [("before", "kept"), ("middle", "value-longer-than-inline"), ("after", "kept")]
+    assert params.get_all("tag") == ["one", "two", "three"]
+}
+
+test "mutations keep a realistic URL href synchronized" {
+    let query = std.bytes.Bytes.new()
+    query.push_str("q=trail+running+shoes~sale&page=2")
+    for i in 0..96 {
+        query.push_str("&filter_")
+        query.push_u64(i)
+        query.push_str("=value+")
+        query.push_u64(i)
+    }
+    query.push_str("&tag=trail&tag=running")
+    let query = query.to_str()?
+    let url = URL.new("https://shop.example.org/search?${query}#results")?
+    assert url.href().len() < 16 * 1024
+    assert url.params.size() == 100
+    assert url.search() == "?${query}"
+    url.params.delete("tag", .Some("absent"))
+    assert url.params.size() == 100
+    let encoded = query.replace("~", "%7E")
+    assert url.search() == "?${encoded}"
+    let replacement = "tag-value-longer-than-inline-storage"
+    url.params.set("tag", replacement)
+    assert url.params.size() == 99
+    assert url.params.keys()[98] == "tag"
+    assert url.params.get_all("tag") == [replacement.clone()]
+    assert url.search() == "?${url.params.to_string()}"
+    assert url.href() == "https://shop.example.org/search?${url.params.to_string()}#results"
+    url.params.delete("tag", .Some(replacement))
+    assert url.params.size() == 98
+    assert url.search() == "?${url.params.to_string()}"
+    assert URL.new(url.href())?.params.entries() == url.params.entries()
+}
+
+test "4100-field form strings and URLSearchParams bodies round-trip" {
+    let query = std.bytes.Bytes.with_capacity(90000)
+    let expected: Vec<(str, str)> = Vec.with_capacity(3843)
+    for i in 0..4100 {
+        if i > 0 { query.push_byte('&') }
+        if i % 16 == 0 {
+            query.push_str("tag=camping")
+        } else {
+            query.push_str("field_")
+            query.push_u64(i)
+            query.push_str("=value_")
+            query.push_u64(i)
+            expected.push(("field_${i}", "value_${i}"))
+        }
+    }
+    let params = URLSearchParams.new(query.to_str()?)
+    params.set("tag", "replacement")
+    assert params.size() == 3844
+    assert params.get_all("tag") == ["replacement"]
+    params.delete("tag")
+    assert params.size() == 3843
+    assert params.entries() == expected
+    let serialized = params.to_string()
+    let body = Response.new(.URLSearchParams(move params))?
+    assert body.text()? == serialized
+    assert URLSearchParams.new(serialized).entries() == expected
+}

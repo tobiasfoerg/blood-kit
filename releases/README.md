@@ -1,5 +1,11 @@
 # Component releases
 
+`web_sys-vX.Y.Z` covers the entire `pkg/web_sys` source tree, including
+host files, examples, benchmarks, IDL, licenses and notices. It starts
+without an inherited version. The first feature proposes 0.1.0; the planner
+writes the manifest version, changelog and version record together. Verify
+`bash ci/portable.sh` on the candidate before requesting publication.
+
 [components.json](components.json) assigns each workspace member to one
 release. `glass-vX.Y.Z` covers Glass UI. `updater-vX.Y.Z` covers Updater,
 `updatehelper`, BloodUpdater and the macOS support packages. The original

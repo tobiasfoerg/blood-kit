@@ -1,0 +1,33 @@
+namespace web_sys
+
+test "host request protects inherited credentials and preserves repeated fields" {
+    let headers = Headers.new([("Cookie", "a=b"), ("x-test", "1"), ("x-test", "2")])?
+    let request = Request.from_host("GET", "https://example.org/", move headers,
+        BufferedBody {}, .Manual, AbortSignal {})
+    assert request.should_omit_credential("cookie")
+    assert (try request.headers.append("x-test", "3")).is_err()
+    let Request { headers: frozen, .. } = move request
+    assert frozen.into_pairs().len() == 3
+}
+
+test "host transfer distinguishes null, empty, local and live bodies" {
+    let (absent, _) = BufferedBody.into_host(BufferedBody {})
+    assert absent.is_none()
+    let (empty, _) = BufferedBody.from_bytes([]).into_host()
+    assert empty.is_some()
+    let response = Response.new(.Text("abc"))?
+    let local = response.text_stream()?.into_host()
+    assert local.local is .Some(bytes) && std.bytes.eq(bytes, b"abc")
+    let (_, live) = BufferedBody.from_host(7, 42).into_host()
+    assert live.invocation == 7 && live.source_id == 42
+    assert live.local.is_none() && live.callback.is_none()
+}
+
+test "host tee validates identity and transfers callback state" {
+    let (left, right) = ReadableStream.new([1, 2]).tee()
+    assert left.host_tee(left) is .Invalid
+    assert left.host_tee(right) is .Shared
+    let transfer = left.into_host()
+    assert transfer.branched
+    assert transfer.callback is .Some(state) && state.len() == 2
+}

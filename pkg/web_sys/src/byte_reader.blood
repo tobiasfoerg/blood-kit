@@ -1,0 +1,167 @@
+namespace web_sys
+
+struct ByteCursor {
+    used: std.cell.Cell<bool> = std.cell.Cell.new(false),
+    lock: std.cell.Cell<bool> = std.cell.Cell.new(false),
+    position: std.cell.Cell<u64> = std.cell.Cell.new(0),
+}
+
+fn ByteCursor.acquire(c: ByteCursor) fails { BodyError } {
+    if c.lock.replace(true) { fail .Locked }
+}
+
+fn ByteCursor.finish(c: ByteCursor, end: u64) {
+    c.used.set(true)
+    c.position.set(end)
+}
+
+/// A local byte stream borrows immutable bytes. Each branch has its own cursor.
+pub struct ReadableByteStream {
+    priv data: [u8],
+    priv cursor: ByteCursor = ByteCursor {},
+    priv proxy: bool = false,
+}
+
+/// Create an independent reader position over the blob's borrowed bytes.
+pub fn Blob.stream(blob: Blob) -> ReadableByteStream from { blob } { ReadableByteStream { data: blob.data.view_of() } }
+/// Create an independent reader position over the file's borrowed bytes.
+pub fn File.stream(file: File) -> ReadableByteStream from { file } { ReadableByteStream { data: file.data.view_of() } }
+
+pub fn ReadableByteStream.locked(stream: ReadableByteStream) -> bool { stream.cursor.lock.get() }
+
+pub fn ReadableByteStream.get_reader(stream: ReadableByteStream) -> ReadableStreamDefaultReader from { stream } fails { BodyError } {
+    stream.cursor.acquire()?
+    ReadableStreamDefaultReader { data: stream.data, cursor: stream.cursor }
+}
+
+pub fn ReadableByteStream.get_byob_reader(stream: ReadableByteStream) -> ReadableStreamBYOBReader from { stream } fails { BodyError } {
+    if stream.locked() { fail .Locked }
+    if stream.proxy { fail .UnsupportedStream }
+    stream.cursor.acquire()?
+    ReadableStreamBYOBReader { data: stream.data, cursor: stream.cursor }
+}
+
+pub fn ReadableByteStream.cancel(stream: ReadableByteStream) fails { BodyError } {
+    if stream.locked() { fail .Locked }
+    stream.cursor.finish(stream.data.len())
+}
+
+pub fn ReadableByteStream.tee(stream: ReadableByteStream) -> (ReadableByteStream, ReadableByteStream) from { stream } fails { BodyError } {
+    stream.cursor.acquire()?
+    stream.cursor.used.set(true)
+    let data = stream.data[stream.cursor.position.get()..stream.data.len()]
+    (ReadableByteStream { data, proxy: stream.proxy }, ReadableByteStream { data, proxy: stream.proxy })
+}
+
+/// Lock and consume the body, returning two independently readable branches.
+/// Cancelling one branch leaves the other readable.
+pub fn BufferedBody.tee(body: BufferedBody) -> (ReadableByteStream, ReadableByteStream) from { body } fails { BodyError } {
+    acquire(body)?
+    body.cursor.used.set(true)
+    let bytes = body.buffer()
+    let data = bytes[body.cursor.position.get()..bytes.len()]
+    (ReadableByteStream { data, proxy: body.proxy }, ReadableByteStream { data, proxy: body.proxy })
+}
+
+/// A reader borrows the stream and must release its lock exactly once.
+pub linear struct ReadableStreamDefaultReader {
+    priv data: [u8],
+    priv cursor: view ByteCursor,
+}
+
+pub fn BufferedBody.locked(body: BufferedBody) -> bool { body.cursor.lock.get() }
+
+priv fn acquire(body: BufferedBody) fails { BodyError } {
+    if body.locked() { fail .Locked }
+    if body.live.active() { fail .LiveBody }
+    if body.is_null() { fail .UnsupportedStream }
+    body.cursor.acquire()?
+}
+
+/// Acquire a default reader without changing `body_used()`. Release it once to
+/// preserve unread bytes for the next reader; the first read or cancellation
+/// marks the body used. Null and live bodies fail instead of acquiring.
+pub fn BufferedBody.get_reader(body: BufferedBody) -> ReadableStreamDefaultReader from { body } fails { BodyError } {
+    acquire(body)?
+    ReadableStreamDefaultReader { data: body.buffer(), cursor: body.cursor }
+}
+
+pub fn ReadableStreamDefaultReader.release_lock(move reader: ReadableStreamDefaultReader) {
+    let ReadableStreamDefaultReader { cursor, .. } = move reader
+    cursor.lock.set(false)
+}
+
+priv fn pull_bytes(cursor: ByteCursor, data: [u8], limit: u64) -> [u8] from { data } {
+    cursor.used.set(true)
+    let start = cursor.position.get()
+    let end = start + std.num.min(data.len() - start, limit)
+    cursor.position.set(end)
+    data[start..end]
+}
+
+/// The underlying bytes are already available. None means done.
+pub fn ReadableStreamDefaultReader.read(reader: ReadableStreamDefaultReader) -> Option<Vec<u8>> {
+    let bytes = pull_bytes(reader.cursor, reader.data, 65536)
+    if bytes.is_empty() { .None } else { .Some(bytes.to_vec()) }
+}
+
+/// Discard unread bytes and mark the body or stream used; the lock remains
+/// until release.
+pub fn ReadableStreamDefaultReader.cancel(reader: ReadableStreamDefaultReader) {
+    reader.cursor.finish(reader.data.len())
+}
+
+/// Discard the remaining buffered bytes and mark the body used. Fails `Locked`
+/// while a reader holds it, `LiveBody` for live sources and `UnsupportedStream`
+/// for a null body.
+pub fn BufferedBody.cancel(body: BufferedBody) fails { BodyError } {
+    if body.locked() { fail .Locked }
+    if body.live.active() { fail .LiveBody }
+    if body.is_null() { fail .UnsupportedStream }
+    body.cursor.finish(body.buffer().len())
+}
+
+/// Bring-your-own-buffer reader for a byte stream.
+pub linear struct ReadableStreamBYOBReader {
+    priv data: [u8],
+    priv cursor: view ByteCursor,
+}
+
+@derive(Copy)
+pub enum BYOBError {
+    /// The supplied destination has zero length.
+    EmptyView,
+    /// The minimum must be in `1..=destination.len()`.
+    InvalidMinimum,
+}
+
+/// Acquire a BYOB reader without changing `body_used()`. Identity proxies
+/// reject BYOB with `UnsupportedStream`. Release once; unread bytes remain.
+pub fn BufferedBody.get_byob_reader(body: BufferedBody) -> ReadableStreamBYOBReader from { body } fails { BodyError } {
+    if body.locked() { fail .Locked }
+    if body.proxy { fail .UnsupportedStream }
+    acquire(body)?
+    ReadableStreamBYOBReader { data: body.buffer(), cursor: body.cursor }
+}
+
+/// Fill the supplied view up to EOF. All bytes are ready, so a valid minimum
+/// can only be missed on the final short read. Zero indicates EOF.
+pub fn ReadableStreamBYOBReader.read(
+    reader: ReadableStreamBYOBReader, mut destination: [u8], min: u64 = 1,
+) -> u64 fails { BYOBError } {
+    if destination.len() == 0 { fail .EmptyView }
+    if min == 0 || min > destination.len() { fail .InvalidMinimum }
+    let bytes = pull_bytes(reader.cursor, reader.data, destination.len())
+    std.slice.copy_bytes(mut destination, bytes)
+}
+
+/// Discard unread bytes and mark the body or stream used; the lock remains
+/// until release.
+pub fn ReadableStreamBYOBReader.cancel(reader: ReadableStreamBYOBReader) {
+    reader.cursor.finish(reader.data.len())
+}
+
+pub fn ReadableStreamBYOBReader.release_lock(move reader: ReadableStreamBYOBReader) {
+    let ReadableStreamBYOBReader { cursor, .. } = move reader
+    cursor.lock.set(false)
+}

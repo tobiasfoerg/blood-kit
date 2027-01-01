@@ -41,7 +41,7 @@ clean() {
 
 release_base() {
     local branch remote record found=no path
-    [[ $component =~ ^[a-z][a-z0-9-]*$ ]] || { reject 'invalid component'; return 1; }
+    [[ $component =~ ^[a-z][a-z0-9_-]*$ ]] || { reject 'invalid component'; return 1; }
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { reject 'invalid version'; return 1; }
     branch=$(git rev-parse --abbrev-ref HEAD) || return
     [[ $branch == HEAD ]] || { reject 'detach the candidate'; return 1; }

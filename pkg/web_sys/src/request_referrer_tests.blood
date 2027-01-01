@@ -1,0 +1,74 @@
+namespace web_sys
+
+test "request referrer preserves canonical query and fragment spelling" {
+    let target = "https://example.org/"
+    let source = " HTTPS://bÜcher.example:443/a/../p?flag&x=%2f+x&x=%ff&y='a'#café "
+    let req = Request.new(target, RequestInit { referrer: .Some(source) })?
+    assert req.referrer == "https://xn--bcher-kva.example/p?flag&x=%2f+x&x=%ff&y=%27a%27#caf%C3%A9"
+    assert Request.new(target, RequestInit {
+        referrer: .Some("https://example.org/p?#"),
+    })?.referrer == "https://example.org/p?#"
+    assert Request.new(target, RequestInit {
+        referrer: .Some("blob:https://example.org/id?apostrophe='#"),
+    })?.referrer == "blob:https://example.org/id?apostrophe='#"
+    assert Request.new(target, RequestInit {
+        referrer: .Some("custom://example.org/p?#"),
+    })?.referrer == "about:client"
+}
+
+test "request referrer retains URL validation and constructor error order" {
+    let invalid = "https://a\u{200d}b.example/?x=y"
+    assert (try Request.new("not a URL", RequestInit {
+        referrer: .Some(invalid.clone()), mode: .Some(.Navigate),
+    })).err() is .Some(.InvalidUrl)
+    assert (try Request.new("https://example.org/", RequestInit {
+        referrer: .Some(invalid), mode: .Some(.Navigate),
+    })).err() is .Some(.InvalidReferrer)
+    assert (try Request.new("https://example.org/", RequestInit {
+        referrer: .Some("https://example.org/p?a=b"), mode: .Some(.Navigate),
+    })).err() is .Some(.InvalidMode)
+}
+
+test "request referrer preserves a large untouched query" {
+    let tail = std.bytes.Bytes.new()
+    tail.push_byte('?')
+    for _ in 0..4000 { tail.push_str("x=%2f+%ff&flag&&") }
+    tail.push_str("#fragment")
+    let suffix = tail.into_str_lossy()
+    let req = Request.new("https://example.org/", RequestInit {
+        referrer: .Some("HTTPS://EXAMPLE.ORG:443/old/../new$suffix"),
+    })?
+    assert req.referrer == "https://example.org/new$suffix"
+}
+
+test "request referrer matches the live URL constructor across URL forms" {
+    let heads = [
+        "https://example.org", " HtTpS:\\EXAMPLE.ORG:0443/a/./../b",
+        "http://127.1:8080/", "ftp://u:p@[2001:DB8::0001]:021/",
+        "ws://%62%C3%BCcher.example/p", "wss://user:@example.org/",
+        "https://xn--.example/", "http://a\u{200d}b.example/", "https://[::g]/",
+        "https://example.org:65536/", "https://u:p@/p", "https://example.org%2fother/",
+        "file:///C:/p", "custom://Host/p", "custom:/.//p", "custom:///p",
+        "data:text/html,p", "about:blank", "blob:null/id",
+        "blob:https://EXAMPLE.org:443/id", "blob:http:\\example.org/id",
+        "blob:https://[::g]/id", "blob:ftp://example.org/id",
+        "blob:/https://example.org/id", "blob://https:/example.org/id",
+        "blob:https://example.org/id ", "/relative", "//example.org",
+    ]
+    let tails = [
+        "", "?", "#", "?#", "?&&flag&x=%2f+~&x=%ff&noval&=#",
+        "?q=%zz&x=é&y='<>\"\u{0}#a`#b?", "?\tq=1\n\r#f\t", "#?q=1",
+    ]
+    for head in heads {
+        for tail in tails {
+            let source = "$head$tail"
+            let actual = try Request.new("https://example.org/", RequestInit { referrer: .Some(source.clone()) })
+            if (try URL.new(source)) is .Ok(url) {
+                let expected = if url.origin() == "null" { "about:client" } else { url.href() }
+                assert actual is .Ok(req) && req.referrer == expected
+            } else {
+                assert actual.err() is .Some(.InvalidReferrer)
+            }
+        }
+    }
+}

@@ -1,0 +1,395 @@
+namespace web_sys
+
+test "Request accepts a resolved URL and enforces the same credential checks as a string" {
+    let url = URL.new("../search?q=one+two", .Some("https://example.org/a/"))?
+    let req = Request.new(url, RequestInit { redirect: .Some(.Manual) })?
+    assert req.url == url.to_string()
+    assert req.redirect == .Manual
+    assert url.search_params().get("q") == .Some("one two")
+    let credentials = URL.new("https://user:password@example.org/")?
+    assert (try Request.new(credentials)).err() is .Some(.InvalidUrl)
+}
+
+test "new exposes canonical components and normalizes defaults" {
+    let url = URL.new("HTTP://Example.COM:80/a/../b?x=1#f")?
+    assert url.href() == "http://example.com/b?x=1#f"
+    assert url.origin() == "http://example.com"
+    assert url.protocol() == "http:"
+    assert url.hostname() == "example.com"
+    assert url.host() == "example.com"
+    assert url.port() == ""
+    assert url.pathname() == "/b"
+    assert url.search() == "?x=1"
+    assert url.hash() == "#f"
+    assert url.username() == ""
+    assert url.password() == ""
+}
+
+test "canonicalizing an international authority preserves the full URL tail" {
+    let path = "/account/${std.text.repeat("A", 4096)}"
+    let suffix = "$path?q=one+two#section"
+    for (authority, canonical) in [
+        ("b%C3%\tBCcher.xn--fiqs8s.example:00443", "xn--bcher-kva.xn--fiqs8s.example"),
+        ("مثال.example:8000", "xn--mgbh0fb.example:8000"),
+        ("xn--a.example", "xn--a.example")
+    ] {
+        let input = "https://$authority$suffix"
+        let expected = "https://$canonical$suffix"
+        let url = URL.new(input)?
+        assert url.pathname() == path
+        assert url.href() == expected
+        assert url.params.get("q") == .Some("one two")
+        assert Request.new(input)?.url == expected
+        assert Request.new_server(input)?.url == expected
+    }
+
+    let normalized = URL.new("https://bücher.example$path/../café?q=it's#frag ")?
+    assert normalized.href() == "https://xn--bcher-kva.example/account/caf%C3%A9?q=it%27s#frag"
+}
+
+test "long authorities that map to plain ASCII do not rebuild the URL" {
+    let path = "/${std.text.repeat("A", 65536)}"
+    for (host, canonical) in [
+        ("%65xample.org", "example.org"),
+        ("ｅxample.org", "example.org"),
+        ("１２７.１", "127.0.0.1"),
+        ("exam\tple.org", "example.org"),
+        ("[::1]:\t443", "[::1]")
+    ] {
+        for (tail, expected_path) in [(path.clone(), path.clone()), ("$path/..", "/")] {
+            let input = "https://$host$tail"
+            let before_original = std.perf.heap_bytes()
+            let original = std.url.parse(input)?
+            let original_bytes = std.perf.heap_bytes() - before_original
+            let before = std.perf.heap_bytes()
+            let parsed = parse_url(input)?
+            let allocated = std.perf.heap_bytes() - before
+            // Allow bounded prefix work and reject another path-sized buffer.
+            assert allocated <= original_bytes + 1024
+            assert url_idna_parse_long_http(input).is_none()
+            assert parsed.text == original.text && parsed.host == canonical && parsed.path == expected_path
+            let request = Request.new(input)?
+            assert request.url == parsed.text
+        }
+    }
+}
+
+test "long Punycode URLs avoid allocating the tail during IDNA validation" {
+    let path = std.text.repeat("A", 65536)
+    let input = "https://b%C3%BCcher.example/$path"
+    let before_original = std.perf.heap_bytes()
+    let original = std.url.parse(input)?
+    url_idna_validate_authority(input, original, "")?
+    let original_bytes = std.perf.heap_bytes() - before_original
+
+    let before = std.perf.heap_bytes()
+    let parsed = parse_url(input)?
+    let allocated = std.perf.heap_bytes() - before
+    assert parsed.text == original.text && parsed.host == "xn--bcher-kva.example"
+    assert allocated + path.len() <= original_bytes
+}
+
+test "long trailing controls on international URLs are trimmed without copying" {
+    let repetitions = 32768u64
+    for padding in [
+        std.text.repeat(" ", repetitions),
+        std.text.repeat("\t", repetitions),
+        std.text.repeat("\u{0}", repetitions),
+        std.text.repeat("\u{1f} \r\n\t\u{0}", repetitions)
+    ] {
+        for (tail, canonical) in [("/", "/"), ("/a/..", "/"), ("/p?q=1#f", "/p?q=1#f")] {
+            let input = "https://bücher.example$tail$padding"
+            let before = std.perf.heap_bytes()
+            let request = Request.new(input)?
+            let allocated = std.perf.heap_bytes() - before
+            assert allocated < 4096
+            assert request.url == "https://xn--bcher-kva.example$canonical"
+        }
+    }
+}
+
+test "long international URLs keep IDNA failures and original error offsets" {
+    let path = std.text.repeat("x", 2048)
+    for (host, offset) in [("123.مثال.example", 8u64), ("a\u{200c}b.example", 8), ("bücher.xn--a", 21)] {
+        let input = "https://$host/$path"
+        URL.new(input) catch {
+            std.Malformed { at } => {
+                assert at == offset
+                assert (try Request.new(input)).err() is .Some(.InvalidUrl)
+                continue
+            },
+        }
+        assert false
+    }
+
+    for host in ["bücher.example", "%65xample.org", "ｅxample.org", "１２７.１", "exam\tple.org"] {
+        let prefix = "https://$host:65\t536"
+        let input = "$prefix/$path"
+        URL.new(input) catch {
+            std.Malformed { at } => {
+                assert at == prefix.len() - 1
+                assert (try Request.new(input)).err() is .Some(.InvalidUrl)
+                continue
+            },
+        }
+        assert false
+    }
+}
+
+test "credentials and IPv6 components preserve standard serialization" {
+    let url = URL.new("https://us%20er:p%40ss@[2001:DB8:0:0:0:0:0:1]:8443/root?q=a#top")?
+    assert url.href() == "https://us%20er:p%40ss@[2001:db8::1]:8443/root?q=a#top"
+    assert url.origin() == "https://[2001:db8::1]:8443"
+    assert url.protocol() == "https:"
+    assert url.username() == "us%20er"
+    assert url.password() == "p%40ss"
+    assert url.hostname() == "[2001:db8::1]"
+    assert url.host() == "[2001:db8::1]:8443"
+    assert url.port() == "8443"
+    assert url.pathname() == "/root"
+    assert url.search() == "?q=a"
+    assert url.hash() == "#top"
+}
+
+test "large queries keep their spelling until the live list changes" {
+    for n in [4089u64, 4090, 4091, 65536] {
+        let value = std.text.repeat("x", n)
+        let input = "https://example.test/a?v=${value}%2f+#end"
+        let url = URL.new(input)?
+        assert url.href() == input
+        assert url.search() == "?v=${value}%2f+"
+        assert url.params.get("v") == .Some("${value}/ ")
+        url.params.append("b", "c")
+        assert url.href() == "https://example.test/a?v=${value}%2F+&b=c#end"
+    }
+}
+
+test "bare delimiters keep canonical text while search and hash stay empty" {
+    let bare = URL.new("https://example.org/path?#")?
+    assert bare.href() == "https://example.org/path?#"
+    assert bare.search() == ""
+    assert bare.hash() == ""
+    assert bare.search_params().entries().is_empty()
+
+    let query = URL.new("https://example.org/path?")?
+    assert query.href() == "https://example.org/path?"
+    assert query.search() == ""
+    let hash = URL.new("https://example.org/path#")?
+    assert hash.href() == "https://example.org/path#"
+    assert hash.hash() == ""
+    let plain = URL.new("https://example.org/path")?
+    assert plain.search() == ""
+    assert plain.hash() == ""
+    assert plain.search_params().size() == 0
+}
+
+test "cloning search_params detaches the copy and preserves leading question marks" {
+    let url = URL.new("https://example.org/?a=1&a=2&empty=&plus=one+two")?
+    let params = url.search_params().to_owned()
+    assert params.entries() == [("a", "1"), ("a", "2"), ("empty", ""), ("plus", "one two")]
+    params.set("a", "9")
+    params.append("extra", "x")
+    params.delete("empty")
+    assert url.search_params().entries() == [("a", "1"), ("a", "2"), ("empty", ""), ("plus", "one two")]
+    assert url.href() == "https://example.org/?a=1&a=2&empty=&plus=one+two"
+
+    let encoded = URL.new("https://example.org/?%3Fa=1&b=2")?
+    assert encoded.search() == "?%3Fa=1&b=2"
+    assert encoded.search_params().get("?a") == .Some("1")
+    assert encoded.search_params().get("a").is_none()
+
+    let literal = URL.new("https://example.org/??a=1&b=2")?
+    assert literal.search() == "??a=1&b=2"
+    assert literal.search_params().get("?a") == .Some("1")
+    assert literal.search_params().get("a").is_none()
+}
+
+test "WHATWG URLSearchParams updates reserialize even unchanged pairs" {
+    let url = URL.new("https://example.com/?a=b%20~#top")?
+    assert url.search_params().to_string() == "a=b+%7E"
+    assert url.search() == "?a=b%20~"
+    url.params.sort()
+    assert url.href() == "https://example.com/?a=b+%7E#top"
+    url.set_search("x=%2f&flag")
+    url.params.delete("absent")
+    assert url.search() == "?x=%2F&flag="
+    url.set_search("?")
+    assert url.search() == ""
+    assert url.href() == "https://example.com/?#top"
+    url.params.sort()
+    assert url.href() == "https://example.com/#top"
+}
+
+test "live params preserve duplicate order and immediately update Fetch input" {
+    let url = URL.new("https://example.org/p?b=1&a=2&b=3#f")?
+    url.params.append("b", "1")
+    url.params.append("a", "4")
+    url.params.sort()
+    assert url.search() == "?a=2&a=4&b=1&b=3&b=1"
+    url.params.delete("b", .Some("1"))
+    assert url.search_params().get_all("b") == ["3"]
+    url.params.set("a", "é +")
+    assert url.href() == "https://example.org/p?a=%C3%A9+%2B&b=3#f"
+    assert Request.new(url)?.url == url.href()
+    let copy = url.clone()
+    url.params.delete("a")
+    url.params.delete("b")
+    assert url.href() == "https://example.org/p#f"
+    assert copy.search_params().get("a") == .Some("é +")
+}
+
+test "set_href is atomic and replaces both components and the live query" {
+    let url = URL.new("https://example.org/?old=1")?
+    url.params.set("old", "2")
+    assert (try url.set_href("/relative")).is_err()
+    assert url.href() == "https://example.org/?old=2"
+    url.set_href("http://OTHER.test:80/b?new=1&new=2#")?
+    assert url.origin() == "http://other.test"
+    assert url.params.get_all("new") == ["1", "2"]
+    assert !url.params.has("old")
+    url.params.append("new", "3")
+    assert url.href() == "http://other.test/b?new=1&new=2&new=3#"
+    url.set_href("mailto:user@example.org")?
+    assert url.params.size() == 0
+    assert url.origin() == "null"
+    url.params.append("subject", "hi there")
+    assert url.href() == "mailto:user@example.org?subject=hi+there"
+}
+
+test "query override encodes special punctuation and preserves an actual question mark" {
+    let url = URL.new("https://example.org/a#frag")?
+    url.set_search("??q=\t café#<>\"'%zz+~\u{0}")
+    assert url.href() == "https://example.org/a??q=%20caf%C3%A9%23%3C%3E%22%27%zz+~%00#frag"
+    assert url.params.get("?q") == .Some(" café#<>\"'%zz ~\u{0}")
+    url.params.sort()
+    assert url.search() == "?%3Fq=+caf%C3%A9%23%3C%3E%22%27%25zz+%7E%00"
+    url.set_search("")
+    assert url.params.size() == 0
+    assert url.href() == "https://example.org/a#frag"
+    url.set_href("foo:/p#frag")?
+    url.set_search("q='\n\r ")
+    assert url.search() == "?q='%20"
+    url.set_search("\t")
+    assert url.href() == "foo:/p?#frag"
+}
+
+test "relative input resolves against base while absolute input replaces it" {
+    let base = "https://example.org/a/b/c?old=1#frag"
+    let relative = URL.new("../next?q=2#top", .Some(base.clone()))?
+    assert relative.href() == "https://example.org/a/next?q=2#top"
+    assert relative.origin() == "https://example.org"
+    assert relative.pathname() == "/a/next"
+    assert relative.search() == "?q=2"
+    assert relative.hash() == "#top"
+
+    let root = URL.new("/root", .Some(base.clone()))?
+    assert root.href() == "https://example.org/root"
+    let network = URL.new("//cdn.example.org/lib.js", .Some(base.clone()))?
+    assert network.href() == "https://cdn.example.org/lib.js"
+    assert network.hostname() == "cdn.example.org"
+    let query_only = URL.new("?q=3", .Some(base.clone()))?
+    assert query_only.href() == "https://example.org/a/b/c?q=3"
+    let fragment_only = URL.new("#next", .Some(base.clone()))?
+    assert fragment_only.href() == "https://example.org/a/b/c?old=1#next"
+    let absolute = URL.new("http://other.test/x", .Some(base))?
+    assert absolute.href() == "http://other.test/x"
+    assert absolute.origin() == "http://other.test"
+}
+
+test "parse and can_parse report invalid input and base without failing" {
+    assert URL.parse("not a url").is_none()
+    assert !URL.can_parse("not a url")
+    assert URL.parse("../relative").is_none()
+    assert URL.parse("../relative", .Some("https://example.org/a/b")).is_some()
+    assert URL.can_parse("../relative", .Some("https://example.org/a/b"))
+    assert URL.parse("https://other.test/x", .Some("not a url")).is_none()
+    assert URL.parse("https://other.test/x", .Some("https://example.org/")).is_some()
+
+    let failure = try URL.new("relative/path")
+    match failure {
+        .Err(std.Malformed { .. }) => {},
+        .Ok(_) => assert false,
+    }
+}
+
+test "opaque and hostless URLs expose empty host components" {
+    let mailto = URL.new("mailto:user@example.com?subject=hi#top")?
+    assert mailto.href() == "mailto:user@example.com?subject=hi#top"
+    assert mailto.origin() == "null"
+    assert mailto.protocol() == "mailto:"
+    assert mailto.hostname() == ""
+    assert mailto.host() == ""
+    assert mailto.port() == ""
+    assert mailto.pathname() == "user@example.com"
+    assert mailto.search() == "?subject=hi"
+    assert mailto.hash() == "#top"
+    assert mailto.username() == ""
+    assert mailto.password() == ""
+}
+
+test "special hosts require a valid Unicode joiner context" {
+    let valid = URL.new("https://a\u{094d}\u{200d}b.نامه\u{200c}ای/")?
+    assert valid.hostname() == "xn--ab-fsf014u.xn--mgba3gch31f060k"
+    assert URL.can_parse("https://ب\u{064e}\u{200c}\u{064e}ب.example/")
+    assert !URL.can_parse("https://ب\u{200d}ب.example/")
+    assert !URL.can_parse("https://a%E2%80%8Cb.example/")
+    assert !URL.can_parse("file://a\u{200c}b.example/share")
+    assert URL.parse("https://a\u{200c}b.example/").is_none()
+    assert (try parse_url("https://a\u{200c}b.example/")).is_err()
+
+    // The same bytes in credentials, paths, or opaque hosts are not IDNA input.
+    assert URL.can_parse("https://a\u{200c}b@example.org/a\u{200c}b")
+    assert URL.can_parse("custom://a\u{200c}b.example/")
+    assert URL.can_parse("https:/a\u{200c}b", .Some("https://example.org/"))
+    assert !URL.can_parse("https:/a\u{200c}b", .Some("http://example.org/"))
+    assert !URL.can_parse("\\\\/a\u{200c}b", .Some("https://example.org/"))
+    assert !URL.can_parse("//a\u{200c}b", .Some("file:///C:/home"))
+    assert !URL.can_parse("https://example.com/", .Some("https://a\u{200c}b.example/"))
+}
+
+test "Unicode Bidi domains check every label including decoded A-labels" {
+    assert URL.can_parse("https://a1.א\u{05b0}.example/")
+    assert !URL.can_parse("https://1a.א.example/")
+    assert !URL.can_parse("https://a-.א.example/")
+    assert !URL.can_parse("https://aא.example/")
+    assert !URL.can_parse("https://א1١.example/")
+    assert !URL.can_parse("https://1a.xn--4db.é/")
+    assert !URL.can_parse("https://é.xn--ab-j1t/")
+    assert URL.can_parse("https://é.xn--4db/")
+
+    // The non-strict URL domain parser lowercases and preserves ASCII input.
+    let url = URL.new("https://XN--AB-J1T.example/")?
+    assert url.hostname() == "xn--ab-j1t.example"
+    assert URL.can_parse("https://%78n--ab-j1t.example/")
+    assert URL.can_parse("https://1a.xn--4db.example/")
+}
+
+test "ASCII URL authorities keep their A-labels while escaped Unicode is validated" {
+    let prefix = std.text.repeat("a", 16_384)
+    let parsed = parse_url("https://${prefix}.xn--9ca.example/")?
+    assert parsed.host == "${prefix}.xn--9ca.example"
+
+    let cleaned = parse_url(" \rht\ttps://user:pass@1a.XN--4\tDB.example:8443/path\n ")?
+    assert cleaned.host == "1a.xn--4db.example"
+    assert URL.can_parse("//1a.XN--4DB.example/", .Some("https://example.org/"))
+
+    assert URL.can_parse("https://é:%D7%90@1a.xn--4db.example/path/א")
+    assert !URL.can_parse("https://user:pass@1a.%D7%\t90.example:8443/path")
+    assert !URL.can_parse("//1a.%D7%90.example/", .Some("https://example.org/"))
+    assert !URL.can_parse("https://1a.xn--4db.example:invalid/")
+}
+
+test "host and href mutations use the same domain validation" {
+    let url = URL.new("https://example.org:8443/path?q=1#f")?
+    assert (try url.set_href("https://a\u{200c}b.example/?lost=1")).is_err()
+    url.set_host("xn--ab-j1t.é:443")
+    url.set_hostname("1a.א")
+    assert url.href() == "https://example.org:8443/path?q=1#f"
+
+    url.set_host("XN--AB-J1T.example:443")
+    assert url.href() == "https://xn--ab-j1t.example/path?q=1#f"
+    url.set_hostname("é.xn--4db")
+    assert url.hostname() == "xn--9ca.xn--4db"
+    url.set_href("https://نامه\u{200c}ای/?new=1")?
+    assert url.href() == "https://xn--mgba3gch31f060k/?new=1"
+}

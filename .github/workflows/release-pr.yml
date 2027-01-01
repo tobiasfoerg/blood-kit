@@ -34,7 +34,7 @@ jobs:
             name=${dir##*/}
             dest="releases/$name"
             version=$(cat "$dir/$dest/version.txt")
-            [[ "$name" =~ ^[a-z][a-z0-9-]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$name" =~ ^[a-z][a-z0-9_-]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             prefix="release/$name/"
             open=$(gh pr list --base main --state open --limit 1000 --json headRefName,isCrossRepository \
               --jq ".[] | select(.isCrossRepository == false) | .headRefName | select(startswith(\"$prefix\"))")

@@ -1,0 +1,44 @@
+name: Portable packages
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, chore/blood-0-0-30, feat/web-sys]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          version-file: package.json
+          node-version: 24
+          run-install: false
+          cache: false
+      - name: Verify Blood for Linux x86-64 and locate the Wasm linker
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o compiler.tar.gz
+          echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  compiler.tar.gz' | sha256sum -c -
+          mkdir compiler
+          tar -xzf compiler.tar.gz -C compiler
+          test -x compiler/blood
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+          linker="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld"
+          test -x "$linker"
+          echo "BLOOD_WASM_LD=$linker" >> "$GITHUB_ENV"
+      - name: Run native, Git consumer and headless Chrome Wasm checks
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome)"
+          test -x "$chrome"
+          "$chrome" --version
+          CHROME_BIN="$chrome" bash ci/portable.sh

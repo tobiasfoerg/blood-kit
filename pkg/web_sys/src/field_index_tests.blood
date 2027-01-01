@@ -1,0 +1,226 @@
+namespace web_sys
+
+test "field index bounds its table and rebuilds only after a longer stable run" {
+    let index = FieldIndex {}
+    let at_cap = std.text.repeat("é", 32)
+    let over_cap = "${at_cap}x"
+    for _ in 0..129 {
+        assert !index.start(255, at_cap)
+        assert !index.start(16385, at_cap)
+        assert !index.start(16384, over_cap)
+    }
+    for _ in 0..64 { assert !index.start(16384, at_cap) }
+    assert index.start(16384, at_cap)
+    index.add(16383, at_cap)
+    assert index.lookup(at_cap) { i => i == 16383 } == 16383
+
+    for _ in 0..3 {
+        index.reset()
+        for _ in 0..65 { assert !index.start(256, at_cap) }
+    }
+    for _ in 65..128 { assert !index.start(256, at_cap) }
+    assert index.start(256, at_cap)
+    index.reset()
+    for _ in 0..129 { assert !index.start(256, at_cap) }
+}
+
+test "ordered replacement scans for a duplicate beyond the probe limit" {
+    let target = "dupe\u{0}雪"
+    let length: u64 = 256
+    let buckets = field_buckets(length)
+    let bucket = std.Hash.hash(target) % buckets
+    let names: Vec<str> = [target.clone()]
+    for i in 0..10000 {
+        let name = "collision-$i"
+        if std.Hash.hash(name) % buckets == bucket { names.push(move name) }
+        if names.len() == 32 { break }
+    }
+    assert names.len() == 32
+    names.push(target.clone())
+    for i in 0..500 {
+        let name = "other-$i"
+        if std.Hash.hash(name) % buckets != bucket { names.push(move name) }
+        if names.len() == length { break }
+    }
+    assert names.len() == length
+
+    let params = URLSearchParams.new()
+    let form = FormData.new()
+    for name in names {
+        params.append(name, "old")
+        form.append_text(name, "old")
+    }
+    for _ in 0..65 {
+        params.set(names[33], "warm")
+        form.set_text(names[33], "warm")
+    }
+    assert !params.replacements.links.is_empty()
+    assert !form.replacements.links.is_empty()
+
+    params.set(target, "new")
+    let file = file_from_mime([255, 0, 3], "old.bin", "application/x-test")
+    file.last_modified = 22
+    form.set_file(target, file, .Some("new.bin"))
+    let expected = names.clone()
+    expected.remove(32)?
+    assert params.keys() == expected && form.keys() == expected
+    assert params.get_all(target) == ["new"]
+    let .Some(.File(updated)) = form.get_view(target) else { assert false; return }
+    assert updated.name == "new.bin" && updated.type_ == "application/x-test"
+    assert updated.last_modified == 22 && updated.bytes() == [255, 0, 3]
+    assert params.replacements.links.is_empty()
+    assert form.replacements.links.is_empty()
+}
+
+test "ordered replacements remain local to copies after sort, delete and append" {
+    let params = URLSearchParams.new()
+    let form = FormData.new()
+    let long = std.text.repeat("é", 33)
+    params.append(long, "long")
+    form.append_text(long, "long")
+    for i in 0..256 {
+        params.append("k-${255 - i}", "old")
+        form.append_text("k-${255 - i}", "old")
+    }
+    for _ in 0..65 {
+        params.set("k-0", "warm")
+        form.set_text("k-0", "warm")
+    }
+
+    let sorted = params.clone()
+    sorted.sort()
+    sorted.set("k-0", "sorted")
+    assert sorted.entries()[0] == ("k-0", "sorted")
+    assert sorted.replacements.links.is_empty()
+    assert params.keys()[0] == long && params.get("k-0") == .Some("warm")
+    params.delete("k-0", .Some("missing"))
+    assert !params.replacements.links.is_empty()
+    params.delete("k-255", .Some("old"))
+    params.set("k-254", "shifted")
+    assert params.entries()[1] == ("k-254", "shifted")
+
+    let copied = form.clone()
+    copied.set_text(long, "copied long")
+    assert !copied.replacements.links.is_empty()
+    copied.append_text("k-0", "duplicate")
+    copied.set_text("k-0", "deduped")
+    assert copied.get_all("k-0").len() == 1
+    assert copied.get_view("k-0") is .Some(.Text("deduped"))
+    assert copied.get_view(long) is .Some(.Text("copied long"))
+    assert form.get_view("k-0") is .Some(.Text("warm"))
+    assert form.get_view(long) is .Some(.Text("long"))
+}
+
+test "warmed ordered replacements update a unique field and append a missing field on a copy" {
+    let params = URLSearchParams.new()
+    let form = FormData.new()
+    for i in 0..256 {
+        params.append("k-$i", "old")
+        form.append_text("k-$i", "old")
+    }
+    for i in 0..65 {
+        params.set("k-$i", "warm")
+        form.set_text("k-$i", "warm")
+    }
+    assert !params.replacements.links.is_empty() && !form.replacements.links.is_empty()
+
+    let query_copy = params.clone()
+    let form_copy = form.clone()
+    query_copy.set("k-65", "copy")
+    form_copy.set_text("k-65", "copy")
+    assert query_copy.entries()[65] == ("k-65", "copy")
+    assert form_copy.get_view("k-65") is .Some(.Text("copy"))
+    assert !query_copy.replacements.links.is_empty() && !form_copy.replacements.links.is_empty()
+
+    query_copy.set("new", "appended")
+    form_copy.set_text("new", "appended")
+    let expected = params.keys()
+    expected.push("new")
+    assert query_copy.keys() == expected && form_copy.keys() == expected
+    assert query_copy.get("new") == .Some("appended")
+    assert form_copy.get_view("new") is .Some(.Text("appended"))
+    assert !query_copy.replacements.links.is_empty() && !form_copy.replacements.links.is_empty()
+    assert !params.has("new") && !form.has("new")
+    assert params.get("k-65") == .Some("old")
+    assert form.get_view("k-65") is .Some(.Text("old"))
+
+    params.set("k-65", "original")
+    form.set_text("k-65", "original")
+    assert params.get("k-65") == .Some("original")
+    assert form.get_view("k-65") is .Some(.Text("original"))
+    assert query_copy.get("k-65") == .Some("copy")
+    assert form_copy.get_view("k-65") is .Some(.Text("copy"))
+}
+
+test "sets on absent and present names grow the ordered index across reservations" {
+    let params = URLSearchParams.new("x=%20")
+    let form = FormData.new()
+    form.set_text("x", " ")
+    let long = std.text.repeat("🗿", 17)
+    let expected: Vec<str> = ["x"]
+    let capacity: u64 = 0
+    let growths: u64 = 0
+    for i in 0..2048 {
+        let key = if i % 23 == 0 { "$long$i" } else { "field-\u{0}$i" }
+        params.set(key, "new")
+        form.set_text(key, "new")
+        expected.push(key.clone())
+        let older = expected[i / 2]
+        params.set(older, "old")
+        form.set_text(older, "old")
+        let current = params.replacements.capacity.to_u64()
+        assert form.replacements.capacity.to_u64() == current
+        if current != capacity {
+            assert current >= params.size()
+            if capacity != 0 { assert current >= params.size() * 2 }
+            capacity = current
+            growths += 1
+        }
+    }
+    assert growths >= 3 && growths <= 5
+    assert params.keys() == expected && form.keys() == expected
+    assert params.to_string().starts_with("x=old&")
+
+    let copy = params.clone()
+    copy.sort()
+    copy.set("a", "after sort")
+    params.delete(expected[31], .Some("missing"))
+    assert params.replacements.capacity.to_u64() == capacity
+    params.set(expected[31], "still indexed")
+    assert copy.get(expected[31]) == .Some("old")
+    assert params.entries()[31] == (expected[31].clone(), "still indexed")
+    assert copy.entries()[copy.size() - 1] == ("a", "after sort")
+
+    let form_copy = form.clone()
+    let file = file_from_mime(Vec.filled(8192, 255), "original.bin", "application/x-test")
+    file.last_modified = 123
+    form_copy.set_file(expected[31], move file, .Some("copy.bin"))
+    let .Some(.File(updated)) = form_copy.get_view(expected[31]) else { assert false; return }
+    assert updated.name == "copy.bin" && updated.type_ == "application/x-test"
+    assert updated.last_modified == 123 && updated.size() == 8192
+    assert form.get_view(expected[31]) is .Some(.Text("old"))
+    form_copy.delete(expected[0])
+    form_copy.append_text(expected[31], "dupe")
+    form_copy.set_text(expected[31], "kept first position")
+    assert form_copy.keys()[30] == expected[31]
+    assert form_copy.get_all(expected[31]).len() == 1
+    assert form.keys() == expected
+}
+
+test "an uncertain growth lookup cannot report an authoritative miss" {
+    let index = FieldIndex {}
+    for _ in 0..64 { assert !index.start(16384, "target") }
+    assert index.start(16384, "target")
+    index.add(0, "target")
+    assert index.lookup("target") { i => i == 0 } == 0
+    for i in 1..32 { index.add(i, "target") }
+    assert index.lookup("target") { _ => false } == FIELD_INDEX_MISSING
+    index.add(32, "target")
+    assert index.lookup("target") { i => i == 0 } == FIELD_INDEX_SCAN
+    assert index.lookup("target") { _ => false } == FIELD_INDEX_SCAN
+    assert index.lookup(std.text.repeat("z", 65)) { _ => false } == FIELD_INDEX_SCAN
+    assert index.links.len() == 20481
+    assert !index.insert(16384, "past-cap")
+    assert index.capacity == 0 && index.links.is_empty()
+    assert index.lookup("past-cap") { _ => false } == FIELD_INDEX_SCAN
+}

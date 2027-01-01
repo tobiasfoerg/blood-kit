@@ -1,0 +1,123 @@
+namespace web_sys
+
+/// Failure raised by the HTML Base64 utility methods.
+@derive(Copy, Eq)
+pub enum Base64Error {
+    InvalidCharacter,
+}
+
+// Infra ASCII whitespace plus base64 padding. Everything else can go straight
+// to the standard decoder, which validates alphabet and quantum length.
+priv const B64_ATOB_DELIMITERS: std.bytes.ByteSet = std.bytes.ByteSet.of(
+    [32u8, 9, 10, 12, 13, 61],
+)
+
+/// HTML `btoa()`: encodes a binary string (code points U+0000..U+00FF) as
+/// forgiving-base64. Characters above U+00FF fail with InvalidCharacter.
+pub fn btoa(data: str) -> str fails { Base64Error } {
+    let raw: [u8] = data
+    // Blood strings are UTF-8; ASCII bytes are already the binary code points.
+    if std.bytes.is_ascii(raw) {
+        return std.enc.base64_str(raw, .Standard)
+    }
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 0x80 {
+            bytes.push_byte(b)
+            i += 1
+        } else if b == 0xc2 || b == 0xc3 {
+            // Only U+0080..U+00FF have two-byte UTF-8 leads C2/C3.
+            if i + 1 >= raw.len() { fail .InvalidCharacter }
+            let scalar = (((b & 0x1f).to_u32() << 6) | (raw[i + 1] & 0x3f).to_u32()).to_u8()
+            bytes.push_byte(scalar)
+            i += 2
+        } else {
+            fail .InvalidCharacter
+        }
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn decode_base64_lenient(digits: [u8]) -> Vec<u8> fails { Base64Error } {
+    std.enc.base64_decode_vec_with(digits, .Standard, .Lenient) catch {
+        _ => fail .InvalidCharacter
+    }
+}
+
+priv fn binary_str_from_decoded(move decoded: Vec<u8>) -> str {
+    let n: u64 = decoded.len()
+    // Pure-ASCII binary strings are valid UTF-8: transfer the decoded buffer directly.
+    if std.bytes.is_ascii(decoded.view_of()) {
+        return std.Vec.into_str_lossy(move decoded)
+    }
+    let raw: [u8] = decoded.view_of()
+    let out = std.bytes.Bytes.zeroed(n * 2)
+    let dst = out.slice_mut(0, n * 2)
+    let j: u64 = 0
+    for b in raw {
+        if b < 0x80 {
+            dst[j] = b
+            j += 1
+        } else {
+            dst[j] = 0xc0u8 | (b >> 6)
+            dst[j + 1] = 0x80u8 | (b & 0x3f)
+            j += 2
+        }
+    }
+    out.truncate(j)
+    out.into_str_lossy()
+}
+
+/// HTML `atob()`: forgiving-base64 decodes `data` and returns a binary string
+/// whose code points U+0000..U+00FF represent the decoded bytes.
+pub fn atob(data: str) -> str fails { Base64Error } {
+    let raw: [u8] = data
+    let n: u64 = raw.len()
+    let digits_end: u64 = n
+    // Already-normalized input decodes directly from the caller's slice into a
+    // separate result, without the whitespace-stripping copy. Whitespace,
+    // misplaced padding, or stray delimiters defer to the forgiving fallback.
+    let special = B64_ATOB_DELIMITERS.find_first(raw, 0)
+    if special is .Some(at) {
+        if raw[at] == '=' {
+            if at + 1 == n {
+                if n % 4 != 0 { return atob_fallback(data)? }
+                digits_end = at
+            } else if at + 2 == n && raw[at + 1] == '=' {
+                if n % 4 != 0 { return atob_fallback(data)? }
+                digits_end = at
+            } else {
+                return atob_fallback(data)?
+            }
+        } else {
+            return atob_fallback(data)?
+        }
+    }
+    let decoded = decode_base64_lenient(raw[0..digits_end])?
+    binary_str_from_decoded(move decoded)
+}
+
+priv fn atob_fallback(data: str) -> str fails { Base64Error } {
+    let clean = std.bytes.Bytes.with_capacity(data.len())
+    let padding: u64 = 0
+    let raw: [u8] = data
+    for b in raw {
+        // Infra ASCII whitespace: TAB, LF, FF, CR and SPACE.
+        if std.text.is_ascii_space(b) { continue }
+        // The standard library's lenient decoder stops at the first '='.
+        // Enforce Infra's stricter placement rule before passing it the digits.
+        if b == '=' {
+            padding += 1
+            if padding > 2 { fail .InvalidCharacter }
+            continue
+        }
+        if padding != 0 { fail .InvalidCharacter }
+        clean.push_byte(b)
+    }
+    if padding != 0 && (clean.len() + padding) % 4 != 0 { fail .InvalidCharacter }
+    // Validate alphabet and length, ignoring discarded trailing bits.
+    let decoded = decode_base64_lenient(clean.view_of())?
+    binary_str_from_decoded(move decoded)
+}

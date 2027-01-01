@@ -1,0 +1,671 @@
+namespace web_sys
+
+priv fn repeat_pattern_to(pattern: str, len: u64) -> str {
+    let out = ""
+    while out.len() < len {
+        let remain = len - out.len()
+        if remain >= pattern.len() { out.push(pattern) } else { out.push(pattern[0..remain]) }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 1)
+priv fn keys_within_one_allocation(h: Headers) -> u64 {
+    let keys = h.keys()
+    keys.len()
+}
+
+test "no-cors checks a single MIME essence and counts combined ByteString octets" {
+    let req = Request.new("https://example.org/", RequestInit { mode: .Some(.NoCors) })?
+    req.headers.set("content-type", "text/plain\u{A0}")?
+    assert !req.headers.has("content-type")?
+    req.headers.set("content-type", "application/json, text/plain")?
+    assert !req.headers.has("content-type")?
+    req.headers.set("content-type", "TEXT/PLAIN\t; charset=utf-8")?
+    assert req.headers.has("content-type")?
+    let prefix = ""
+    for _i in 0..125 { prefix.push("é") }
+    req.headers.append("accept", prefix)?
+    req.headers.append("accept", "x")?
+    assert req.headers.get("accept")? == .Some("$prefix, x")
+    req.headers.append("accept", "y")?
+    assert req.headers.get("accept")? == .Some("$prefix, x")
+}
+
+test "no-cors append counts inherited multipart types by code point and removes Range only on success" {
+    // The inferred file type reaches the request without Headers.set's
+    // ByteString validation. Include the comma and space in the 128 limit.
+    for symbol in ["a", "é", "一", "😀"] {
+        for count in [111u64, 112, 256] {
+            let mime = "text/plain; p=${std.text.repeat(symbol, count)}"
+            let multipart = Response.new(.Text(
+                "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f.txt\"\r\nContent-Type: $mime\r\n\r\nbody\r\n--b--\r\n"
+            ), ResponseInit { headers: Headers.new([("Content-Type", "multipart/form-data; boundary=b")])? })?
+            let form = provide { TestFileClock } { multipart.form_data()? }
+            let .Some(.File(file)) = form.get("f") else { assert false; return }
+            let response = Response.new(.File(move file))?
+            response.headers.append("Range", "bytes=0-9")?
+            let original = Request {
+                url: "https://example.org/", mode: .NoCors, headers: response.headers.clone(),
+            }
+            let request = Request.new(original)?
+            request.headers.append("Content-Type", "x")?
+            if count == 111 {
+                assert request.headers.raw_entries() == [("content-type", mime.clone()), ("content-type", "x")]
+                assert request.headers.get("content-type")? == .Some("$mime, x")
+            } else {
+                assert request.headers.raw_entries() == [("content-type", mime.clone()), ("range", "bytes=0-9")]
+            }
+        }
+    }
+}
+
+test "no-cors validates oversized appends before applying the guard" {
+    let h = Headers.new([("range", "bytes=0-9"), ("accept", "text/html")])?
+    h.guard = .RequestNoCors
+    let long = std.text.repeat("A", 4096)
+    assert (try h.append("bad name", "\u{0}$long")) is .Err(.InvalidName)
+    assert (try h.append("accept", "\u{100}$long")) is .Err(.InvalidValue)
+    assert (try h.append("x-ignored", "$long\u{0}")) is .Err(.InvalidValue)
+    h.append("accept", "$long\r\n")?
+    h.append("range", "bytes=10-19")?
+    assert h.raw_entries() == [("range", "bytes=0-9"), ("accept", "text/html")]
+
+    let pad = std.text.repeat(" \t\r\n", 1024)
+    h.append("Accept", "$pad*/*$pad")?
+    assert h.raw_entries() == [("accept", "text/html"), ("accept", "*/*")]
+}
+
+test "no-cors append checks inherited values and the combined MIME essence" {
+    let source = Headers.new([
+        ("range", "bytes=0-9"), ("accept", std.text.repeat("x", 4096)), ("content-type", "text/plain; q=1"),
+    ])?
+    let original = Request.new("https://example.org/", RequestInit { headers: .Some(source.clone()) })?
+    original.mode = .NoCors
+    let inherited = Request.new(original)?
+    inherited.headers.append("accept", "text/html")?
+    assert inherited.headers.raw_entries() == source.raw_entries()
+
+    let limited = Request.new(original, RequestInit { mode: .Some(.NoCors) })?
+    assert limited.headers.raw_entries() == [("content-type", "text/plain; q=1")]
+    limited.headers.append("Content-Type", "application/json")?
+    limited.headers.append("Content-Type", "x:y")?
+    assert limited.headers.get("content-type")? == .Some("text/plain; q=1, application/json")
+}
+
+test "Headers.set compacts duplicates without moving interleaved long values" {
+    let value = std.text.repeat("v", 64)
+    let headers = Headers.new([("a", "prefix"), ("x-target", "old")])?
+    let expected: Vec<(str, str)> = [("a", "prefix"), ("x-target", "new")]
+    for i in 0..128 {
+        headers.append("x-$i", value)?
+        expected.push(("x-$i", value.clone()))
+    }
+    for name in ["x-target", "x-target", "x-a", "x-target", "x-b", "x-c", "x-target"] {
+        headers.append(name, value)?
+        if name != "x-target" { expected.push((name.clone(), value.clone())) }
+    }
+    headers.set("X-Target", "new")?
+    assert headers.raw_entries() == expected
+    headers.append("X-Target", "last")?
+    headers.set("x-target", "new")?
+    assert headers.raw_entries() == expected
+}
+
+test "deleting an absent safelisted name leaves a privileged range untouched" {
+    let h = Headers.new([("Range", "bytes=0-9")])?
+    h.guard = .RequestNoCors
+    h.delete("accept")?
+    assert h.has("range")?
+    h.set("accept", "text/plain")?
+    assert !h.has("range")?
+}
+
+test "HeadersInit records apply normal validation and combine case variants in map order" {
+    let record: Map<str, str> = Map.new()
+    record.insert("X-Test", " first ")
+    record.insert("x-test", "second")
+    record.insert("Set-Cookie", "a=1")
+    record.insert("set-cookie", "b=2")
+    let h = Headers.from_record(record)?
+    assert h.get("X-TEST")? == .Some("first, second")
+    assert h.get_set_cookie() == ["a=1", "b=2"]
+    record.insert("bad name", "bad")
+    assert (try Headers.from_record(record)).err() is .Some(.InvalidName)
+}
+
+test "header records keep edited keys paired with their owned values" {
+    let fields = Map.new<str, str>()
+    let text = std.text.repeat("abc", 100)
+    fields.insert("X", "first")
+    fields.insert("discard", "unused")
+    fields.insert("x", " $text ")
+    fields.remove("discard")
+    fields.insert("Y", "last")
+    let headers = Headers.from_record(fields)?
+    fields.remove("x")
+    assert headers.get("x")? == .Some("first, $text")
+    assert headers.get("y")? == .Some("last")
+    assert headers.get("discard")?.is_none()
+}
+
+test "header values follow Fetch ByteString and HTTP whitespace normalization" {
+    let value = std.text.from_utf8([1, 11, 127, 195, 191])?
+    let h = Headers.new([("X", "\t$value \r\n")])?
+    assert h.get("x")? == .Some(value.clone())
+    assert (try h.append("x", std.text.from_utf8([0])?)) is .Err(.InvalidValue)
+    assert (try h.append("x", "a\rb")) is .Err(.InvalidValue)
+    assert (try h.append("x", "a\nb")) is .Err(.InvalidValue)
+    assert h.get("x")? == .Some(value.clone())
+}
+
+test "method override splitting respects quoted strings and escaped quotes" {
+    let req = Request.new("https://example.org/")?
+    let name = "X-Method-Override"
+    req.headers.set(name, "\"TRACE\"")?
+    assert req.headers.get(name)? == .Some("\"TRACE\"")
+    let quoted = "\"a\\\", CONNECT, b\", PATCH"
+    req.headers.set(name, quoted)?
+    assert req.headers.get(name)? == .Some(quoted.clone())
+    req.headers.set(name, "\"a,b\", CONNECT")?
+    assert req.headers.get(name)? == .Some(quoted)
+}
+
+test "header iteration combines duplicate names but preserves cookie lines" {
+    let h = Headers.new([
+        ("Z", " \tfirst\r\n"), ("Set-Cookie", "a=1; Path=/"), ("a", ""),
+        ("z", "second"), ("set-cookie", "b=2"),
+    ])?
+    assert h.get("Z")? == .Some("first, second")
+    assert h.get("a")? == .Some("")
+    assert h.get("absent")?.is_none()
+    assert h.keys() == ["a", "set-cookie", "set-cookie", "z"]
+    assert h.get_set_cookie() == ["a=1; Path=/", "b=2"]
+    assert h.values() == ["", "a=1; Path=/", "b=2", "first, second"]
+    h.set("SET-COOKIE", "c=3")?
+    assert h.get_set_cookie() == ["c=3"]
+    h.delete("z")?
+    assert !h.has("Z")?
+}
+
+test "raw_entries keeps duplicates, empty trailing values, Set-Cookie lines and insertion order" {
+    let h = Headers.new([
+        ("X-Dup", " first, second "), ("Set-Cookie", "a=1; Path=/"),
+        ("x-dup", "third"), ("set-cookie", "b=2"), ("X-DUP", ""),
+    ])?
+    assert h.raw_entries() == [
+        ("x-dup", "first, second"), ("set-cookie", "a=1; Path=/"),
+        ("x-dup", "third"), ("set-cookie", "b=2"), ("x-dup", ""),
+    ]
+    // Fetch entries() still sorts and combines duplicates while keeping cookies separate.
+    assert h.entries() == [
+        ("set-cookie", "a=1; Path=/"), ("set-cookie", "b=2"),
+        ("x-dup", "first, second, third, "),
+    ]
+}
+
+test "raw_entries snapshots pairs independently of header and result edits" {
+    let first = "a header value longer than inline text storage"
+    let h = Headers.new([("X", first.clone()), ("X", "two")])?
+    let expected: Vec<(str, str)> = [("x", first.clone()), ("x", "two")]
+    let raw = h.raw_entries()
+    raw[0].1.push("-edited")
+    raw.push(("x-added", "added"))
+    assert h.raw_entries() == expected
+    let snapshot = h.raw_entries()
+    h.set("x", "three")?
+    h.append("x", "four")?
+    assert snapshot == expected
+    assert h.raw_entries() == [("x", "three"), ("x", "four")]
+}
+
+test "raw_entries reads through guards without bypassing filtering or freezing" {
+    let req = Request.new("https://example.org/")?
+    req.headers.set("X-Allowed", "kept")?
+    req.headers.set("Host", "filtered")?
+    assert req.headers.raw_entries() == [("x-allowed", "kept")]
+    let source = Headers.new([
+        ("Set-Cookie", "a=1"), ("Set-Cookie2", "b=2"), ("X-Trace", ""),
+    ])?
+    let browser = Response.new(.Empty, ResponseInit { headers: source.clone() })?
+    assert browser.headers.raw_entries() == [("x-trace", "")]
+    let server = Response.new_server(.Empty, ResponseInit { headers: source.clone() })?
+    assert server.headers.raw_entries() == [
+        ("set-cookie", "a=1"), ("set-cookie2", "b=2"), ("x-trace", ""),
+    ]
+    let frozen = Response.redirect("https://example.org/")?
+    assert frozen.headers.raw_entries() == [("location", "https://example.org/")]
+    assert (try frozen.headers.append("x", "y")) is .Err(.Immutable)
+}
+
+test "header validation precedes mutation and immutable guards" {
+    let h = Headers.new([("safe", "original")])?
+    assert (try h.append("bad name", "x")) is .Err(.InvalidName)
+    assert (try h.set("safe", "one\r\ntwo")) is .Err(.InvalidValue)
+    assert (try h.set("safe", "☃")) is .Err(.InvalidValue)
+    assert h.get("safe")? == .Some("original")
+    let redirect = Response.redirect("https://example.org/")?
+    let copy = redirect.try_clone()?
+    assert (try copy.headers.delete("location")) is .Err(.Immutable)
+    assert (try copy.headers.set("", "x")) is .Err(.InvalidName)
+}
+
+priv fn scalar_http_token_byte(b: u8) -> bool {
+    if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | 39 | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+test "header token validation matches scalar HTTP grammar at every block and tail position" {
+    let base = repeat_pattern_to("aZ0!#$%&'*+-.^_`|~", 65)
+    for code in 0u64..256 {
+        let b = code.to_u8()
+        let expected = scalar_http_token_byte(b)
+        assert is_token_char(b) == expected
+        let single = if code < 128 {
+            std.text.from_utf8([b])?
+        } else {
+            std.text.from_utf8([0xC0 | (b >> 6), 0x80 | (b & 0x3F)])?
+        }
+        let h = Headers.new()?
+        assert (try h.append(single, "v")).is_ok() == expected
+        for i in 0..base.len() {
+            let name = "${base[0..i]}$single${base[i + 1..base.len()]}"
+            assert (try h.has(name)).is_ok() == expected
+        }
+    }
+}
+
+test "header and method tokens keep case rules across scan boundaries" {
+    let h = Headers.new()?
+    assert (try h.append("", "v")) is .Err(.InvalidName)
+    for n in [1u64, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+        let upper = repeat_pattern_to("X-A0!#$%&'*+-.^_`|~", n)
+        let lower = repeat_pattern_to("x-a0!#$%&'*+-.^_`|~", n)
+        h.append(upper, "v")?
+        assert h.get(lower)? == .Some("v")
+        for bad in [" ", "☃"] {
+            assert (try h.append("$upper$bad", "v")) is .Err(.InvalidName)
+        }
+    }
+    let method = repeat_pattern_to("Patch!#", 65)
+    let request = Request.new("https://example.org/", RequestInit { method: .Some(method.clone()) })?
+    assert request.method == method
+    assert (try Request.new("https://example.org/", RequestInit {
+        method: .Some("$method/"),
+    })).err() is .Some(.InvalidMethod)
+}
+
+priv fn server_inherited_request(headers: Headers) -> Request fails { RequestError } {
+    Request.new_server(Request {
+        inherited_credentials: true,
+        url: "https://example.org/", headers: headers.clone(),
+    }, RequestInit { redirect: .Some(.Manual) })?
+}
+
+test "Server credential omission preserves duplicates and tracks edits for both credentials" {
+    let request = server_inherited_request(Headers.new([
+        ("CoOkIe", "inherited=1"), ("cookie", ""), ("AuthoriZation", "inherited=2"),
+    ])?)?
+    assert request.should_omit_credential("cookie")
+    assert request.should_omit_credential("authorization")
+    assert !request.should_omit_credential("x-other")
+    let clone = request.try_clone()?
+    clone.headers.append("COOKIE", "appended")?
+    assert clone.should_omit_credential("cookie")
+    assert clone.headers.get("cookie")? == .Some("inherited=1, , appended")
+    let edited = clone.try_clone()?
+    edited.headers.set("Cookie", "server=1")?
+    assert !edited.should_omit_credential("cookie")
+    assert edited.should_omit_credential("authorization")
+    edited.headers.delete("AUTHORIZATION")?
+    assert !edited.should_omit_credential("authorization")
+    edited.headers.append("authorization", "")?
+    assert edited.headers.raw_entries() == [
+        ("cookie", "server=1"), ("authorization", ""),
+    ]
+}
+
+test "Server credential removed on a Response forwards a fresh append" {
+    let server = server_inherited_request(Headers.new([("Cookie", "inherited=1")])?)?
+    server.headers.append("Cookie", "appended")?
+    assert server.should_omit_credential("cookie")
+    let response = Response.new_server(.Empty, ResponseInit { headers: server.headers.clone() })?
+    response.headers.delete("Cookie")?
+    assert !response.headers.has("cookie")?
+    server.headers = response.headers.clone()
+    let copied = Request.new_server(server, RequestInit { redirect: .Some(.Manual) })?
+    assert !copied.headers.has("cookie")?
+    copied.headers.append("Cookie", "fresh")?
+    assert !copied.should_omit_credential("cookie")
+    assert copied.headers.get("cookie")? == .Some("fresh")
+}
+
+test "Server credential appends avoid quadratic allocations" {
+    let headers = Request.new_server("https://example.org/")?.headers
+    let start_bytes = std.perf.heap_bytes()
+    let start_allocs = std.perf.heap_allocs()
+    for _ in 0..512 { headers.append("X-Long", "0123456789")? }
+    for i in 0..512 { headers.append("X-Unique-$i", "0123456789")? }
+    assert headers.raw_entries().len() == 1024
+    assert std.perf.heap_bytes() - start_bytes < 1_000_000
+    assert std.perf.heap_allocs() - start_allocs < 100
+    let inherited = Headers.new()?
+    for i in 0..256 { inherited.append("X-Pad-$i", "value")? }
+    inherited.append("Authorization", "inherited=1")?
+    inherited.append("CoOkIe", "inherited=2")?
+    let request = server_inherited_request(inherited)?
+    let bytes = std.perf.heap_bytes()
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..512 { request.headers.append("Authorization", "next")? }
+    for _ in 0..512 { request.headers.append("COOKIE", "next")? }
+    assert request.should_omit_credential("authorization")
+    assert request.should_omit_credential("cookie")
+    assert request.headers.raw_entries().len() == 1282
+    assert std.perf.heap_bytes() - bytes < 1_000_000
+    assert std.perf.heap_allocs() - allocs < 100
+}
+
+priv fn header_iter_pattern(pattern: str, len: u64) -> str {
+    let out = ""
+    while out.len() < len {
+        let remain = len - out.len()
+        if remain >= pattern.len() { out.push(pattern) } else { out.push(pattern[0..remain]) }
+    }
+    out
+}
+
+priv fn header_iter_mixed(unsorted: bool) -> (Headers, Vec<(str, str)>) fails { HeaderError } {
+    let name = "x-request-alpha-${header_iter_pattern("abcdefghijklmnop", 18)}"
+    let value = header_iter_pattern("alpha-value-0123456789-", 92)
+    let cookie = "session=one; ${header_iter_pattern("cookie-data-0123456789-", 64)}; Path=/"
+    let pairs: Vec<(str, str)> = if unsorted {
+        [(name.clone(), value.clone()), ("set-cookie", cookie.clone()), (name.clone(), ""), ("set-cookie", "")]
+    } else {
+        [("set-cookie", cookie.clone()), ("set-cookie", ""), (name.clone(), value.clone()), (name.clone(), "")]
+    };
+    let expected: Vec<(str, str)> = [
+        ("set-cookie", cookie), ("set-cookie", ""), (name, "$value, "),
+    ];
+    (Headers.new(pairs)?, expected)
+}
+
+@derive(Copy)
+priv struct HeaderIterStop {
+    at: u64,
+}
+
+priv fn header_iter_failure(h: Headers, stop: u64) -> (Vec<(str, str)>, u64) {
+    let seen: Vec<(str, str)> = []
+    let caught: u64 = 0
+    let _done: () = try {
+        h.for_each(|value: str, name: str| -> () {
+            seen.push((name.clone(), value.clone()))
+            if seen.len() == stop { fail HeaderIterStop { at: seen.len() } }
+        })?
+    } catch {
+        HeaderIterStop { at } => { caught = at },
+    }
+    (seen, caught)
+}
+
+priv fn header_iter_sum(h: Headers) -> u64 {
+    let total: u64 = 0
+    h.for_each(|value: str, name: str| -> () { total += value.len() + name.len() })
+    total
+}
+
+priv fn header_iter_unique_pairs(reverse: bool) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    for i in 0..18u64 {
+        let index = if reverse { 27u64 - i } else { 10u64 + i }
+        pairs.push(("x-request-unique-$index-${header_iter_pattern("abcdefghijklmnopqrstuvwxyz", 16)}",
+            header_iter_pattern("payload-0123456789-abcdefghijklmnopqrstuvwxyz-", 256)))
+    }
+    pairs
+}
+
+priv fn header_iter_collect(h: Headers) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    h.for_each(|value: str, name: str| -> () { out.push((name.clone(), value.clone())) })
+    out
+}
+
+test "for_each sorts mixed duplicate empty cookie fields" {
+    for unsorted in [false, true] {
+        let (h, expected) = header_iter_mixed(unsorted)?
+        assert header_iter_collect(h) == expected
+        assert h.entries() == expected
+        let values: Vec<str> = []
+        for pair in expected { values.push(pair.1.clone()) }
+        assert h.values() == values
+    }
+}
+
+test "for_each propagates early callback failures in sorted order" {
+    let (h, expected) = header_iter_mixed(true)?
+    for stop in [1u64, 2u64, 3u64] {
+        let (seen, caught) = header_iter_failure(h, stop)
+        assert caught == stop && seen.len() == stop
+        for i in 0..stop { assert seen[i] == expected[i] }
+    }
+}
+
+test "for_each propagates failure for singleton headers" {
+    let cases: Vec<Headers> = [
+        Headers.new([("X-Only", "value")])?,
+        Headers.new([("Set-Cookie", "a=1")])?,
+    ]
+    for h in cases {
+        let (seen, caught) = header_iter_failure(h, 1)
+        assert caught == 1u64 && seen.len() == 1u64
+    }
+}
+
+test "for_each allocation ceilings avoid snapshots and long-value copies" {
+    let sorted = Headers.new(header_iter_unique_pairs(false))?
+    let before = std.perf.heap_allocs()
+    assert header_iter_sum(sorted) > 0u64 && std.perf.heap_allocs() - before == 1u64
+    let unsorted = Headers.new(header_iter_unique_pairs(true))?
+    before = std.perf.heap_allocs()
+    assert header_iter_sum(unsorted) > 0u64 && std.perf.heap_allocs() - before == 1u64
+    let empty = Headers.new()?
+    before = std.perf.heap_allocs()
+    assert header_iter_sum(empty) == 0u64 && std.perf.heap_allocs() == before
+    let single = Headers.new([
+        ("x-request-single-long-header-name", header_iter_pattern("single-value-0123456789-", 64)),
+    ])?
+    before = std.perf.heap_allocs()
+    assert header_iter_sum(single) > 0u64 && std.perf.heap_allocs() == before
+    let (mixed, _) = header_iter_mixed(true)?
+    before = std.perf.heap_allocs()
+    assert header_iter_sum(mixed) > 0u64
+    let duplicate_allocs = std.perf.heap_allocs() - before
+    assert duplicate_allocs > 0u64 && duplicate_allocs <= 16u64
+}
+
+test "for_each is read-only reentrant with a live combined value" {
+    let first = header_iter_pattern("first-0123456789-", 48)
+    let second = header_iter_pattern("second-abcdefghijkl-", 50)
+    let expected = "$first, $second, "
+    let h = Headers.new([
+        ("X-Reentrant", first), ("Set-Cookie", "a=1"),
+        ("x-reentrant", second), ("X-Reentrant", ""),
+    ])?
+    let outer: Vec<(str, str)> = []
+    let nested: Vec<(str, str)> = []
+    let reentered = false
+    h.for_each(|value: str, name: str| -> () {
+        outer.push((name.clone(), value.clone()))
+        if !reentered && name == "x-reentrant" {
+            reentered = true
+            nested = header_iter_collect(h)
+            assert value == expected
+        }
+    })
+    assert reentered
+    assert nested == outer
+    assert outer.len() == 2u64
+}
+
+test "for_each preserves interleaved duplicate order above 256 headers" {
+    let pairs: Vec<(str, str)> = Vec.with_capacity(300)
+    let cookies: Vec<str> = []
+    let a: Vec<str> = []
+    let b: Vec<str> = []
+    let c: Vec<str> = []
+    for i in 0..300u64 {
+        if i % 37u64 == 5u64 {
+            let value = "sid-$i=abcdefghijklmnop"
+            cookies.push(value.clone())
+            pairs.push(("set-cookie", value))
+        } else if i % 3u64 == 0u64 {
+            let value = "a-value-$i"
+            a.push(value.clone())
+            pairs.push(("X-Dup-A", value))
+        } else if i % 3u64 == 1u64 {
+            let value = "b-value-$i"
+            b.push(value.clone())
+            pairs.push(("x-dup-b", value))
+        } else {
+            let value = "c-value-$i"
+            c.push(value.clone())
+            pairs.push(("X-Dup-C", value))
+        }
+    }
+    let h = Headers.new(pairs)?
+    let expected: Vec<(str, str)> = []
+    for cookie in cookies { expected.push(("set-cookie", cookie.clone())) }
+    expected.push(("x-dup-a", std.text.join(a, ", ")))
+    expected.push(("x-dup-b", std.text.join(b, ", ")))
+    expected.push(("x-dup-c", std.text.join(c, ", ")))
+    assert h.raw_entries().len() == 300u64
+    assert h.get_set_cookie() == cookies
+    assert h.entries() == expected
+    assert header_iter_collect(h) == expected
+}
+
+test "request guards filter forbidden names, methods and combined no-cors values" {
+    let req = Request.new("https://example.org/")?
+    req.headers.set("Host", "elsewhere")?
+    req.headers.append("Sec-Test", "x")?
+    req.headers.append("X-HTTP-Method-Override", "post, TrAcE")?
+    assert req.headers.entries().is_empty()
+    let limited = Request.new(req, RequestInit { mode: .Some(.NoCors) })?
+    limited.headers.set("content-type", "application/json")?
+    limited.headers.append("x-custom", "value")?
+    limited.headers.append("accept", "text/plain")?
+    limited.headers.append("accept", "a:b")?
+    assert limited.headers.keys() == ["accept"]
+    assert limited.headers.get("Accept")? == .Some("text/plain")
+}
+
+test "keys sorts lowercase tokens, collapses duplicates, and keeps every cookie line" {
+    let h = Headers.new([
+        ("X~TILDE", "1"), ("Set-Cookie", "a=1"), ("x-dash", "1"), ("x_under", "2"),
+        ("x!bang", "3"), ("set-cookie", "b=2"), ("X-Dup", "first"), ("x-dash", "2"),
+        ("x0digit", "4"), ("x.dot", "5"), ("X-Dup", "last"), ("set-cookie", "c=3"),
+        ("x+plus", "6"), ("x#hash", "7"), ("x%pct", "8"), ("x&and", "9"),
+        ("x'quote", "10"), ("x*star", "11"), ("x~tilde", "12"), ("xaz", "13"),
+        ("xzed", "14"),
+    ])?
+    assert h.keys() == [
+        "set-cookie", "set-cookie", "set-cookie",
+        "x!bang", "x#hash", "x%pct", "x&and", "x'quote", "x*star", "x+plus",
+        "x-dash", "x-dup", "x.dot", "x0digit", "x_under", "xaz", "xzed", "x~tilde",
+    ]
+    assert Headers.new()?.keys().is_empty()
+    let expected_raw = h.raw_entries()
+    let keys = h.keys()
+    assert keys.len() == 18u64
+    assert h.raw_entries() == expected_raw
+}
+
+test "keys tracks mutations and respects request and response guards" {
+    let h = Headers.new([
+        ("X-B", "1"), ("a", "2"), ("X-B", "3"),
+        ("Set-Cookie", "a=1"), ("set-cookie", "b=2"),
+    ])?
+    assert h.keys() == ["a", "set-cookie", "set-cookie", "x-b"]
+    h.delete("X-B")?
+    assert h.keys() == ["a", "set-cookie", "set-cookie"]
+    h.append("set-cookie", "c=3")?
+    assert h.keys() == ["a", "set-cookie", "set-cookie", "set-cookie"]
+    h.set("X-A", "4")?
+    assert h.keys() == ["a", "set-cookie", "set-cookie", "set-cookie", "x-a"]
+
+    let req = Request.new("https://example.org/")?
+    req.headers.set("X-Allowed", "1")?
+    req.headers.set("Host", "filtered")?
+    req.headers.set("Sec-Test", "filtered")?
+    req.headers.append("set-cookie", "filtered")?
+    req.headers.append("x-allowed", "2")?
+    assert req.headers.keys() == ["x-allowed"]
+
+    let source = Headers.new([
+        ("Set-Cookie", "a=1"), ("Set-Cookie2", "b=2"), ("X-Trace", ""),
+    ])?
+    let browser = Response.new(.Empty, ResponseInit { headers: source.clone() })?
+    assert browser.headers.keys() == ["x-trace"]
+    let server = Response.new_server(.Empty, ResponseInit { headers: source.clone() })?
+    assert server.headers.keys() == ["set-cookie", "set-cookie2", "x-trace"]
+    let frozen = Response.redirect("https://example.org/")?
+    assert frozen.headers.keys() == ["location"]
+    assert (try frozen.headers.append("x", "y")) is .Err(.Immutable)
+}
+
+test "keys avoids cloning large dynamic values under allocation budget" {
+    let pattern = "session=abcdef0123456789; Path=/; HttpOnly; SameSite=Lax;"
+    let pairs64: Vec<(str, str)> = []
+    let pairs120: Vec<(str, str)> = []
+    let total64 = 0u64
+    let total120 = 0u64
+    for i in 0u64..16u64 {
+        let value = repeat_pattern_to(pattern, 4096u64)
+        total64 += value.len()
+        pairs64.push(("X-Field-${i}", value))
+    }
+    for i in 0u64..30u64 {
+        let value = repeat_pattern_to(pattern, 4096u64)
+        total120 += value.len()
+        pairs120.push(("X-Field-${i}", value))
+    }
+    assert total64 == 65536u64
+    assert total120 == 122880u64
+    let h64 = Headers.new(pairs64)?
+    let h120 = Headers.new(pairs120)?
+    assert keys_within_one_allocation(h64) == 16u64
+    assert keys_within_one_allocation(h120) == 30u64
+    assert h120.keys()[0] == "x-field-0"
+    assert h120.keys()[29] == "x-field-9"
+}
+
+test "keys handles varied field sizes and long repeated names" {
+    let pattern = "field-data-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-"
+    let mixed: Vec<(str, str)> = []
+    let mixed_bytes = 0u64
+    for i in 0u64..48u64 {
+        let pad = i % 5u64 * 6u64
+        let name = if pad == 0u64 { "X-Size-${i}" } else { "X-Size-${i}-${repeat_pattern_to("s", pad)}" }
+        let value_len = (i * 389u64) % 3072u64
+        let value = repeat_pattern_to(pattern, value_len)
+        mixed_bytes += name.len() + value.len()
+        mixed.push((name, value))
+    }
+    assert mixed_bytes < 131072u64
+    let many = Headers.new(mixed)?
+    let many_keys = many.keys()
+    assert many_keys.len() == 48u64
+    for i in 1u64..many_keys.len() {
+        if std.Ord.cmp(many_keys[i - 1u64], many_keys[i]) is .Greater { assert false }
+    }
+
+    let long_name = "x-long-repeated-header-name-0123456789-padding-padding-padding"
+    let repeated = Headers.new([
+        (long_name.clone(), "one"), ("Set-Cookie", "a=1"), (long_name.clone(), "two"),
+        ("set-cookie", "b=2"), (long_name.clone(), "three"),
+    ])?
+    assert repeated.keys() == ["set-cookie", "set-cookie", long_name]
+}

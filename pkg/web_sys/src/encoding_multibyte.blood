@@ -1,0 +1,566 @@
+namespace web_sys
+
+// Multibyte decoders follow the Encoding Standard algorithms and indices:
+// https://encoding.spec.whatwg.org/#encodings
+// The WHATWG copyright and BSD 3-Clause terms are reproduced in
+// encoding_labels.blood and encoding_multibyte_indices.blood.
+
+@derive(Copy)
+priv enum Iso2022JpState {
+    Ascii
+    Roman
+    Katakana
+    LeadingByte
+    TrailingByte
+    EscapeStart
+    Escape
+}
+
+@derive(Copy)
+priv enum MultibyteAction {
+    Continue
+    Finished
+    Emit(u32)
+    EmitPair(u32, u32)
+    Error
+    ErrorRestore1(u8)
+    ErrorRestore2(u8, u8)
+    ErrorRestore3(u8, u8, u8)
+}
+
+@derive(Copy)
+priv struct MultibyteState {
+    priv first: u8 = 0,
+    priv second: u8 = 0,
+    priv third: u8 = 0,
+    priv leading: u8 = 0,
+    priv is_jis0212: bool = false,
+    priv decoder_state: Iso2022JpState = .Ascii,
+    priv output_state: Iso2022JpState = .Ascii,
+    priv output_seen: bool = false,
+}
+
+// The decoder clears the rejected prefix before restoring any bytes. At
+// most three bytes can be restored, and replay is drained before returning.
+@derive(Copy)
+priv struct DecoderReplay {
+    priv replay: [u8; 3] = [0; 3],
+    priv replay_len: u64 = 0,
+}
+
+priv fn pop_replay(mut state: DecoderReplay) -> u8 {
+    let byte = state.replay[0]
+    let next = state.replay_len - 1
+    for i in 0..next { state.replay[i] = state.replay[i + 1] }
+    state.replay_len = next
+    byte
+}
+
+priv fn restore_replay(mut state: DecoderReplay, count: u64, a: u8, b: u8, c: u8) {
+    let old = state.replay_len
+    let i = old
+    while i > 0 {
+        i -= 1
+        state.replay[i + count] = state.replay[i]
+    }
+    if count >= 1 { state.replay[0] = a }
+    if count >= 2 { state.replay[1] = b }
+    if count >= 3 { state.replay[2] = c }
+    state.replay_len = old + count
+}
+
+priv fn gb18030_ranges_code_point(pointer: u32) -> Option<u32> {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1237575 {
+        return .None
+    }
+    if pointer == 7457 { return .Some(0xE7C7) }
+    let target = pointer.to_u64()
+    let low: u64 = 0
+    let high = GB18030_RANGE_POINTERS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if GB18030_RANGE_POINTERS[mid].to_u64() <= target { low = mid + 1 }
+        else { high = mid }
+    }
+    let index = low - 1
+    .Some(GB18030_RANGE_CODE_POINTS[index] + pointer - GB18030_RANGE_POINTERS[index])
+}
+
+priv fn step_gb18030(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    if eos {
+        if state.first == 0 && state.second == 0 && state.third == 0 {
+            return .Finished
+        }
+        state.first = 0
+        state.second = 0
+        state.third = 0
+        return .Error
+    }
+    if state.third != 0 {
+        if byte < 0x30 || byte > 0x39 {
+            let second = state.second
+            let third = state.third
+            state.first = 0
+            state.second = 0
+            state.third = 0
+            return .ErrorRestore3(second, third, byte)
+        }
+        let pointer = (state.first.to_u32() - 0x81) * 12600
+            + (state.second.to_u32() - 0x30) * 1260
+            + (state.third.to_u32() - 0x81) * 10
+            + byte.to_u32() - 0x30
+        state.first = 0
+        state.second = 0
+        state.third = 0
+        return match gb18030_ranges_code_point(pointer) {
+            .Some(scalar) => .Emit(scalar),
+            .None => .Error,
+        }
+    }
+    if state.second != 0 {
+        if byte >= 0x81 && byte <= 0xFE {
+            state.third = byte
+            return .Continue
+        }
+        let second = state.second
+        state.first = 0
+        state.second = 0
+        return .ErrorRestore2(second, byte)
+    }
+    if state.first != 0 {
+        if byte >= 0x30 && byte <= 0x39 {
+            state.second = byte
+            return .Continue
+        }
+        let leading = state.first
+        state.first = 0
+        let pointer: Option<u64> = .None
+        let offset: u8 = if byte < 0x7F { 0x40 } else { 0x41 }
+        if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFE) {
+            pointer = .Some((leading.to_u64() - 0x81) * 190 + byte.to_u64() - offset.to_u64())
+        }
+        if pointer is .Some(at) {
+            let scalar = GB18030_INDEX[at]
+            if scalar != 0 { return .Emit(scalar.to_u32()) }
+        }
+        if byte <= 0x7F { return .ErrorRestore1(byte) }
+        return .Error
+    }
+    if byte <= 0x7F { return .Emit(byte.to_u32()) }
+    if byte == 0x80 { return .Emit(0x20AC) }
+    if byte >= 0x81 && byte <= 0xFE {
+        state.first = byte
+        return .Continue
+    }
+    .Error
+}
+
+priv fn step_big5(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    if eos {
+        if state.leading != 0 {
+            state.leading = 0
+            return .Error
+        }
+        return .Finished
+    }
+    if state.leading != 0 {
+        let leading = state.leading
+        state.leading = 0
+        let pointer: Option<u64> = .None
+        let offset: u8 = if byte < 0x7F { 0x40 } else { 0x62 }
+        if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0xA1 && byte <= 0xFE) {
+            pointer = .Some((leading.to_u64() - 0x81) * 157 + byte.to_u64() - offset.to_u64())
+        }
+        if pointer is .Some(at) {
+            if at == 1133 { return .EmitPair(0x00CA, 0x0304) }
+            if at == 1135 { return .EmitPair(0x00CA, 0x030C) }
+            if at == 1164 { return .EmitPair(0x00EA, 0x0304) }
+            if at == 1166 { return .EmitPair(0x00EA, 0x030C) }
+            let high = (BIG5_PLANE_TWO[at / 8].to_u32() >> (at % 8).to_u32()) & 1
+            let scalar = BIG5_INDEX_LOW[at].to_u32() | (high << 17)
+            if scalar != 0 { return .Emit(scalar) }
+        }
+        if byte <= 0x7F { return .ErrorRestore1(byte) }
+        return .Error
+    }
+    if byte <= 0x7F { return .Emit(byte.to_u32()) }
+    if byte >= 0x81 && byte <= 0xFE {
+        state.leading = byte
+        return .Continue
+    }
+    .Error
+}
+
+priv fn step_euc_jp(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    if eos {
+        if state.leading != 0 {
+            state.leading = 0
+            return .Error
+        }
+        return .Finished
+    }
+    if state.leading == 0x8E && byte >= 0xA1 && byte <= 0xDF {
+        state.leading = 0
+        return .Emit(0xFF61 - 0xA1 + byte.to_u32())
+    }
+    if state.leading == 0x8F && byte >= 0xA1 && byte <= 0xFE {
+        state.is_jis0212 = true
+        state.leading = byte
+        return .Continue
+    }
+    if state.leading != 0 {
+        let leading = state.leading
+        state.leading = 0
+        let scalar: u32 = 0
+        if leading >= 0xA1 && leading <= 0xFE && byte >= 0xA1 && byte <= 0xFE {
+            let pointer = (leading.to_u64() - 0xA1) * 94 + byte.to_u64() - 0xA1
+            scalar = if state.is_jis0212 {
+                JIS0212_INDEX[pointer].to_u32()
+            } else {
+                JIS0208_INDEX[pointer].to_u32()
+            }
+        }
+        state.is_jis0212 = false
+        if scalar != 0 { return .Emit(scalar) }
+        if byte <= 0x7F { return .ErrorRestore1(byte) }
+        return .Error
+    }
+    if byte <= 0x7F { return .Emit(byte.to_u32()) }
+    if byte == 0x8E || byte == 0x8F || (byte >= 0xA1 && byte <= 0xFE) {
+        state.leading = byte
+        return .Continue
+    }
+    .Error
+}
+
+priv fn step_iso_2022_jp(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    match state.decoder_state {
+        .Ascii => {
+            if !eos && byte == 0x1B {
+                state.decoder_state = .EscapeStart
+                return .Continue
+            }
+            if eos { return .Finished }
+            if byte <= 0x7F && byte != 0x0E && byte != 0x0F {
+                state.output_seen = false
+                return .Emit(byte.to_u32())
+            }
+            state.output_seen = false
+            .Error
+        },
+        .Roman => {
+            if !eos && byte == 0x1B {
+                state.decoder_state = .EscapeStart
+                return .Continue
+            }
+            if byte == 0x5C && !eos {
+                state.output_seen = false
+                return .Emit(0x00A5)
+            }
+            if byte == 0x7E && !eos {
+                state.output_seen = false
+                return .Emit(0x203E)
+            }
+            if eos { return .Finished }
+            if byte <= 0x7F && byte != 0x0E && byte != 0x0F {
+                state.output_seen = false
+                return .Emit(byte.to_u32())
+            }
+            state.output_seen = false
+            .Error
+        },
+        .Katakana => {
+            if !eos && byte == 0x1B {
+                state.decoder_state = .EscapeStart
+                return .Continue
+            }
+            if eos { return .Finished }
+            if byte >= 0x21 && byte <= 0x5F {
+                state.output_seen = false
+                return .Emit(0xFF61 - 0x21 + byte.to_u32())
+            }
+            state.output_seen = false
+            .Error
+        },
+        .LeadingByte => {
+            if !eos && byte == 0x1B {
+                state.decoder_state = .EscapeStart
+                return .Continue
+            }
+            if eos { return .Finished }
+            if byte >= 0x21 && byte <= 0x7E {
+                state.output_seen = false
+                state.leading = byte
+                state.decoder_state = .TrailingByte
+                return .Continue
+            }
+            state.output_seen = false
+            .Error
+        },
+        .TrailingByte => {
+            if !eos && byte == 0x1B {
+                state.decoder_state = .EscapeStart
+                return .Error
+            }
+            state.decoder_state = .LeadingByte
+            if eos { return .Error }
+            if byte >= 0x21 && byte <= 0x7E {
+                let pointer = (state.leading.to_u64() - 0x21) * 94 + byte.to_u64() - 0x21
+                let scalar = JIS0208_INDEX[pointer].to_u32()
+                if scalar != 0 { return .Emit(scalar) }
+            }
+            .Error
+        },
+        .EscapeStart => {
+            if !eos && (byte == 0x24 || byte == 0x28) {
+                state.leading = byte
+                state.decoder_state = .Escape
+                return .Continue
+            }
+            state.output_seen = false
+            state.decoder_state = state.output_state
+            if eos { return .Error }
+            .ErrorRestore1(byte)
+        },
+        .Escape => {
+            let leading = state.leading
+            state.leading = 0
+            let next: Option<Iso2022JpState> = .None
+            if !eos {
+                if leading == 0x28 && byte == 0x42 { next = .Some(.Ascii) }
+                else if leading == 0x28 && byte == 0x4A { next = .Some(.Roman) }
+                else if leading == 0x28 && byte == 0x49 { next = .Some(.Katakana) }
+                else if leading == 0x24 && (byte == 0x40 || byte == 0x42) {
+                    next = .Some(.LeadingByte)
+                }
+            }
+            if next is .Some(decoded_state) {
+                state.decoder_state = decoded_state
+                state.output_state = decoded_state
+                let repeated = state.output_seen
+                state.output_seen = true
+                if repeated { return .Error }
+                return .Continue
+            }
+            state.output_seen = false
+            state.decoder_state = state.output_state
+            if eos { return .ErrorRestore1(leading) }
+            .ErrorRestore2(leading, byte)
+        },
+    }
+}
+
+priv fn step_shift_jis(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    if eos {
+        if state.leading != 0 {
+            state.leading = 0
+            return .Error
+        }
+        return .Finished
+    }
+    if state.leading != 0 {
+        let leading = state.leading
+        state.leading = 0
+        let pointer: Option<u64> = .None
+        let offset: u8 = if byte < 0x7F { 0x40 } else { 0x41 }
+        let leading_offset: u8 = if leading < 0xA0 { 0x81 } else { 0xC1 }
+        if (byte >= 0x40 && byte <= 0x7E) || (byte >= 0x80 && byte <= 0xFC) {
+            pointer = .Some(
+                (leading.to_u64() - leading_offset.to_u64()) * 188
+                + byte.to_u64() - offset.to_u64()
+            )
+        }
+        if pointer is .Some(at) {
+            if at >= 8836 && at <= 10715 {
+                return .Emit((0xE000 - 8836 + at).to_u32())
+            }
+            let scalar = JIS0208_INDEX[at]
+            if scalar != 0 { return .Emit(scalar.to_u32()) }
+        }
+        if byte <= 0x7F { return .ErrorRestore1(byte) }
+        return .Error
+    }
+    if byte <= 0x7F || byte == 0x80 { return .Emit(byte.to_u32()) }
+    if byte >= 0xA1 && byte <= 0xDF {
+        return .Emit(0xFF61 - 0xA1 + byte.to_u32())
+    }
+    if (byte >= 0x81 && byte <= 0x9F) || (byte >= 0xE0 && byte <= 0xFC) {
+        state.leading = byte
+        return .Continue
+    }
+    .Error
+}
+
+priv fn step_euc_kr(mut state: MultibyteState, byte: u8, eos: bool) -> MultibyteAction {
+    if eos {
+        if state.leading != 0 {
+            state.leading = 0
+            return .Error
+        }
+        return .Finished
+    }
+    if state.leading != 0 {
+        let leading = state.leading
+        state.leading = 0
+        if byte >= 0x41 && byte <= 0xFE {
+            let pointer = (leading.to_u64() - 0x81) * 190 + byte.to_u64() - 0x41
+            let scalar = EUC_KR_INDEX[pointer]
+            if scalar != 0 { return .Emit(scalar.to_u32()) }
+        }
+        if byte <= 0x7F { return .ErrorRestore1(byte) }
+        return .Error
+    }
+    if byte <= 0x7F { return .Emit(byte.to_u32()) }
+    if byte >= 0x81 && byte <= 0xFE {
+        state.leading = byte
+        return .Continue
+    }
+    .Error
+}
+
+priv fn decode_multibyte(
+    mut decoder: TextDecoder, input: [u8], stream: bool, ascii_runs: bool = false,
+) -> str fails { TextDecoderError } {
+    let output = std.text.with_capacity(input.len())
+    let fatal = decoder.fatal()
+    let replay = DecoderReplay {}
+    let at: u64 = 0
+    loop {
+        let eos = false
+        let byte: u8 = 0
+        if replay.replay_len > 0 {
+            byte = pop_replay(mut replay)
+        } else if at < input.len() {
+            byte = input[at]
+            at += 1
+        } else if stream {
+            break
+        } else {
+            eos = true
+        }
+        let action = match decoder.encoding_id {
+            // Both labels use the gb18030 decoder, including four-byte input.
+            .Gbk | .Gb18030 => step_gb18030(mut decoder.multibyte, byte, eos),
+            .Big5 => step_big5(mut decoder.multibyte, byte, eos),
+            .EucJp => step_euc_jp(mut decoder.multibyte, byte, eos),
+            .Iso2022Jp => step_iso_2022_jp(mut decoder.multibyte, byte, eos),
+            .ShiftJis => step_shift_jis(mut decoder.multibyte, byte, eos),
+            .EucKr => step_euc_kr(mut decoder.multibyte, byte, eos),
+            _ => fail .UnsupportedEncoding,
+        }
+        match action {
+            .Continue => {}
+            .Finished => break,
+            .Emit(scalar) => {
+                if scalar < 0x80 {
+                    output.push_byte(scalar.to_u8())
+                    // In the stateless encodings, emitting a scalar leaves no
+                    // pending prefix. Restored bytes still take precedence.
+                    // Skip the scan unless the next word is entirely ASCII.
+                    if ascii_runs && replay.replay_len == 0 && input.len() - at >= 8
+                        && (std.bytes.load_u64_le(input, at) & 0x8080808080808080) == 0 {
+                        at = append_ascii_run(mut output, input, at)?
+                    }
+                } else {
+                    output.push(std.text.from_scalar(scalar))
+                }
+            },
+            .EmitPair(first, second) => {
+                std.text.push_scalar(mut output, first)
+                std.text.push_scalar(mut output, second)
+            },
+            .Error => append_decode_error(mut output, fatal)?,
+            .ErrorRestore1(a) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 1, a, 0, 0)
+            },
+            .ErrorRestore2(a, b) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 2, a, b, 0)
+            },
+            .ErrorRestore3(a, b, c) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 3, a, b, c)
+            },
+        }
+    }
+    output
+}
+
+priv fn append_ascii_run(mut output: str, input: [u8], start: u64) -> u64 fails { TextDecoderError } {
+    let at = start
+    let end = std.bytes.find_non_ascii(input, start + 8, input.len())
+    // push_utf8 appends up to two 23-byte inline strings without allocating
+    // a temporary string. Keep larger runs in those allocation-free chunks.
+    while at < end {
+        let next = if end - at <= 46 { end } else { at + 46 }
+        output.push_utf8(input[at..next]) catch { _ => fail .InvalidData }
+        at = next
+    }
+    at
+}
+
+priv fn decode_shift_jis(
+    mut decoder: TextDecoder, input: [u8], stream: bool,
+) -> str fails { TextDecoderError } {
+    let output = std.text.with_capacity(input.len())
+    let fatal = decoder.fatal()
+    let replay = DecoderReplay {}
+    let at: u64 = 0
+    loop {
+        if replay.replay_len == 0
+            && decoder.multibyte.leading == 0
+            && at < input.len()
+            && input[at] < 0x80 {
+            // Find the next non-ASCII byte with the std byte primitive rather
+            // than scanning each scalar in Blood. Keep short runs in the
+            // decoder loop to avoid a temporary string for tiny fragments.
+            let end = std.bytes.find_non_ascii(input, at, input.len())
+            if end - at >= 8 {
+                let ascii = match try std.bytes.to_str_ascii(input[at..end]) {
+                    .Ok(value) => value,
+                    .Err(_) => fail .InvalidData,
+                }
+                output.push(ascii)
+                at = end
+                continue
+            }
+        }
+        let eos = false
+        let byte: u8 = 0
+        if replay.replay_len > 0 {
+            byte = pop_replay(mut replay)
+        } else if at < input.len() {
+            byte = input[at]
+            at += 1
+        } else if stream {
+            break
+        } else {
+            eos = true
+        }
+        let action = step_shift_jis(mut decoder.multibyte, byte, eos)
+        match action {
+            .Continue => {}
+            .Finished => break,
+            .Emit(scalar) => std.text.push_scalar(mut output, scalar),
+            .EmitPair(first, second) => {
+                std.text.push_scalar(mut output, first)
+                std.text.push_scalar(mut output, second)
+            },
+            .Error => append_decode_error(mut output, fatal)?,
+            .ErrorRestore1(a) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 1, a, 0, 0)
+            },
+            .ErrorRestore2(a, b) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 2, a, b, 0)
+            },
+            .ErrorRestore3(a, b, c) => {
+                append_decode_error(mut output, fatal)?
+                restore_replay(mut replay, 3, a, b, c)
+            },
+        }
+    }
+    output
+}

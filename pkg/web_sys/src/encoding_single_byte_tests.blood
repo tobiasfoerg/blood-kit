@@ -1,0 +1,87 @@
+namespace web_sys
+
+test "table-based decoders match scalar streaming for every byte in dense and sparse input" {
+    let dense = Vec.zeroed_u8(128)
+    let mixed = Vec.zeroed_u8(128 * 129 + 7)
+    for i in 0..dense.len() {
+        dense[i] = (0x80 + i).to_u8()
+    }
+    for i in 0..mixed.len() {
+        mixed[i] = (i % 128).to_u8()
+    }
+    // Rotate the high bytes through each offset modulo eight while leaving
+    // long ASCII runs, including NUL and DEL, between them.
+    for i in 0..128 {
+        mixed[7 + i * 129] = (0x80 + i).to_u8()
+    }
+    for label in [
+        "ibm866", "iso-8859-2", "iso-8859-3", "iso-8859-4", "iso-8859-5", "iso-8859-6",
+        "iso-8859-7", "iso-8859-8", "iso-8859-8-i", "iso-8859-10", "iso-8859-13",
+        "iso-8859-14", "iso-8859-15", "iso-8859-16", "koi8-r", "koi8-u", "macintosh",
+        "windows-874", "windows-1250", "windows-1251", "windows-1252", "windows-1253",
+        "windows-1254", "windows-1255", "windows-1256", "windows-1257", "windows-1258",
+        "x-mac-cyrillic",
+    ] {
+        let decoder = TextDecoder.new(label)?
+        let strict = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        for input in [dense.view_of(), mixed.view_of()] {
+            let expected = ""
+            let invalid = false
+            for i in 0..input.len() {
+                let byte = input[i..i + 1]
+                expected.push(decoder.decode(byte, true)?)
+                if (try strict.decode(byte, true)).err() is .Some(.InvalidData) { invalid = true }
+            }
+            assert decoder.decode()? == ""
+            assert strict.decode()? == ""
+            assert decoder.decode(input)? == expected
+            if invalid {
+                assert (try strict.decode(input, true)).err() is .Some(.InvalidData)
+                assert strict.decode()? == ""
+            } else {
+                assert strict.decode(input)? == expected
+            }
+        }
+    }
+}
+
+test "single-byte ASCII runs preserve controls and mapped bytes across chunk boundaries" {
+    let decoder = TextDecoder.new("windows-1252")?
+    let input = b"\xe9\0abc\x7fdefghijklmnopqrstuvwxyz\x80A\xe9B\x80\0trailing ASCII\x7f"
+    let expected = "é\u{0}abc\u{7F}defghijklmnopqrstuvwxyz€AéB€\u{0}trailing ASCII\u{7F}"
+    assert decoder.decode(input)? == expected
+    for split in 0..=input.len() {
+        let output = decoder.decode(input[0..split], true)?
+        output.push(decoder.decode(input[split..input.len()], true)?)
+        assert decoder.decode()? == ""
+        assert output == expected
+    }
+}
+
+test "unmapped single-byte values interrupt ASCII runs and fatal decoders can be reused" {
+    let decoder = TextDecoder.new("iso-8859-3")?
+    let input = b"ASCII before the gap, at the end of the field:\xa5ASCII after the gap\xa5"
+    assert decoder.decode(input)? == "ASCII before the gap, at the end of the field:�ASCII after the gap�"
+
+    let strict = TextDecoder.new("iso-8859-3", TextDecoderOptions { fatal: true })?
+    assert strict.decode(b"\xe9initial stream", true)? == "éinitial stream"
+    assert (try strict.decode(input, true)).err() is .Some(.InvalidData)
+    assert strict.decode(b"\0a recovered stream\xe9", true)? == "\u{0}a recovered streamé"
+    assert strict.decode()? == ""
+}
+
+test "sparse single-byte UTF-8 expansion keeps one output allocation" {
+    let decoder = TextDecoder.new("windows-1252")?
+    for len in [16384u64, 16899, 24576] {
+        let input = Vec.zeroed_u8(len)
+        input[0] = 0xe9
+        input[len - 1] = 0x80
+
+        let allocs = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let output = decoder.decode(input)?
+        assert std.perf.heap_allocs() - allocs <= 1
+        assert std.perf.heap_bytes() - bytes <= len + len / 32 + 64
+        assert output.len() == len + 3 && output.starts_with("é") && output.ends_with("€")
+    }
+}

@@ -1,0 +1,314 @@
+namespace showcase
+
+@derive(std.Json)
+struct Observation {
+    area: str,
+    id: str,
+    value: str,
+}
+
+@derive(std.Json)
+struct Report {
+    name: str,
+    observations: Vec<Observation>,
+}
+
+priv fn observation(area: str, id: str, value: str) -> Observation {
+    Observation { area: area.clone(), id: id.clone(), value: value.clone() }
+}
+
+priv fn quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+priv fn url_snapshot(url: web_sys.URL) -> str {
+    "href=${url.href()}|origin=${url.origin()}|protocol=${url.protocol()}|hostname=${url.hostname()}|host=${url.host()}|port=${url.port()}|pathname=${url.pathname()}|search=${url.search()}|hash=${url.hash()}"
+}
+
+priv fn params_entries(params: web_sys.URLSearchParams) -> str {
+    let out = ""
+    let pairs = params.entries()
+    for i in 0..pairs.len() {
+        if i > 0 { out.push(" ; ") }
+        out.push("${pairs[i].0}=${pairs[i].1}")
+    }
+    out
+}
+
+priv fn header_entries(headers: web_sys.Headers) -> str {
+    let out = ""
+    let first = true
+    for pair in headers.entries() {
+        if !first { out.push("|") }
+        first = false
+        out.push("${pair.0}: ${pair.1}")
+    }
+    out
+}
+
+priv fn case_url_resolve() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("../search?q=one+two&lang=en#top", .Some("https://Example.COM:443/a/b/"))?
+    url_snapshot(url)
+}
+
+priv fn case_url_canonical() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://us%20er:p%40ss@[2001:DB8:0:0:0:0:0:1]:8443/root?q=a#top")?
+    "username=${url.username()}|password=${url.password()}|${url_snapshot(url)}"
+}
+
+priv fn case_url_idna() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://bücher.example/café?q=it's#frag")?
+    url_snapshot(url)
+}
+
+priv fn case_url_setters() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://example.org/a/b?x=1#old")?
+    url.set_protocol("http:")
+    url.set_hostname("example.com")
+    url.set_port("8080")
+    url.set_pathname("/v2/items")
+    url.set_search("?a=1&b=two+words")
+    url.set_hash("#new")
+    url_snapshot(url)
+}
+
+priv fn case_url_can_parse() -> str {
+    let absolute_ok = web_sys.URL.can_parse("https://example.org/x")
+    let relative_ok = web_sys.URL.can_parse("../x", .Some("https://example.org/a/b/"))
+    let invalid_ok = web_sys.URL.can_parse("relative/path")
+    let parsed = web_sys.URL.parse("https://example.org/x")
+    let missing = web_sys.URL.parse("relative/path")
+    "absolute=${absolute_ok}|relative=${relative_ok}|invalid=${invalid_ok}|parsed=${parsed.is_some()}|missing=${missing.is_some()}"
+}
+
+priv fn case_url_parse_error() -> str {
+    match (try web_sys.URL.new("relative/path")) {
+        .Ok(_) => "none",
+        .Err(_) => "Malformed",
+    }
+}
+
+priv fn case_url_set_href_error_preserves() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://example.org/keep?x=1#frag")?
+    let error = match (try url.set_href("not a url")) {
+        .Ok(_) => "none",
+        .Err(_) => "Malformed",
+    }
+    "${error}|href=${url.href()}"
+}
+
+priv fn case_params_parse() -> str {
+    let params = web_sys.URLSearchParams.new("?a=1&a=2&b=hello+world&empty=&flag&bad=%ZZ&utf=%C3%A9")
+    let all_a = std.text.join(params.get_all("a"), ",")
+    let b = params.get("b") ?? "missing"
+    "size=${params.size()}|b=${b}|all_a=${all_a}|string=${params.to_string()}|entries=${params_entries(params)}"
+}
+
+priv fn case_params_live_url() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://example.org/p?b=2&a=1&b=1#frag")?
+    let out = "initial=${url.href()}"
+    url.params.append("a", "3")
+    out.push(" -> append=${url.href()}")
+    url.params.delete("b", .Some("1"))
+    out.push(" -> delete_value=${url.href()}")
+    url.params.sort()
+    out.push(" -> sort=${url.href()}")
+    url.params.set("a", "9")
+    out.push(" -> set=${url.href()}")
+    url.params.delete("a")
+    out.push(" -> delete_all=${url.href()}")
+    url.params.append("x", "a b&c=d")
+    out.push(" -> encoded=${url.href()}")
+    out
+}
+
+priv fn case_params_set_search() -> str fails { std.Malformed } {
+    let url = web_sys.URL.new("https://example.org/p?keep=1#frag")?
+    url.set_search("?q=it's&z=%2f&sp=a b")
+    let first = "href=${url.href()}|search=${url.search()}|q=${url.params.get("q") ?? "missing"}"
+    url.set_search("")
+    "${first} -> cleared=${url.href()}"
+}
+
+priv fn case_params_from_entries() -> str {
+    let params = web_sys.URLSearchParams.from_entries([("b", "2"), ("a", "x y"), ("a", "1")])
+    let before = "entries=${params_entries(params)}|string=${params.to_string()}"
+    params.sort()
+    "${before} -> sorted=${params.to_string()}"
+}
+
+priv fn case_params_from_record() -> str {
+    let record: Map<str, str> = Map.new()
+    record.insert("q", "search")
+    record.insert("10", "ten")
+    record.insert("a", "a")
+    record.insert("2", "two")
+    let params = web_sys.URLSearchParams.from_record(record)
+    "string=${params.to_string()}|entries=${params_entries(params)}"
+}
+
+priv fn case_headers_new() -> str fails { web_sys.HeaderError } {
+    let headers = web_sys.Headers.new([
+        ("Set-Cookie", "a=1"), ("set-cookie", "b=2"), ("X-Trace", "  req-42  "),
+        ("Accept", "text/plain"), ("accept", "application/json"),
+    ])?
+    let accept = headers.get("ACCEPT")? ?? "missing"
+    "entries=${header_entries(headers)}|keys=${std.text.join(headers.keys(), ",")}|get=${accept}|set_cookie=${std.text.join(headers.get_set_cookie(), ",")}"
+}
+
+priv fn case_headers_mutations() -> str fails { web_sys.HeaderError } {
+    let headers = web_sys.Headers.new([("X-A", " 1 "), ("x-a", "2"), ("X-B", "b")])?
+    let out = "initial=${header_entries(headers)}"
+    headers.append("x-a", " 3 ")?
+    out.push(" -> append=${header_entries(headers)}")
+    headers.set("X-A", "final")?
+    out.push(" -> set=${header_entries(headers)}")
+    headers.delete("x-b")?
+    out.push(" -> delete=${header_entries(headers)}|has_missing=${headers.has("x-b")?}")
+    out
+}
+
+priv fn case_headers_invalid_name() -> str {
+    match (try web_sys.Headers.new([("bad name", "x")])) {
+        .Ok(_) => "none",
+        .Err(.InvalidName) => "InvalidName",
+        .Err(.InvalidValue) => "InvalidValue",
+        .Err(.Immutable) => "Immutable",
+    }
+}
+
+priv fn case_headers_invalid_value() -> str {
+    match (try web_sys.Headers.new([("x-test", "a\nb")])) {
+        .Ok(_) => "none",
+        .Err(.InvalidName) => "InvalidName",
+        .Err(.InvalidValue) => "InvalidValue",
+        .Err(.Immutable) => "Immutable",
+    }
+}
+
+priv fn case_encoder_encode() -> str {
+    let encoder = web_sys.TextEncoder.new()
+    let bytes = encoder.encode("café 🌍\n")
+    "encoding=${encoder.encoding()}|bytes=${std.enc.hex_str(bytes)}"
+}
+
+priv fn case_encoder_encode_into() -> str {
+    let encoder = web_sys.TextEncoder.new()
+    let dest: [u8; 4] = [46, 46, 46, 46]
+    let result = encoder.encode_into("café 🌍", mut dest)
+    "read=${result.read}|written=${result.written}|bytes=${std.enc.hex_str(dest)}"
+}
+
+priv fn case_decoder_stream() -> str fails { web_sys.TextDecoderError } {
+    let decoder = web_sys.TextDecoder.new()?
+    let first = decoder.decode([0xf0, 0x9f], true)?
+    let first_len = first.len()
+    first.push(decoder.decode([0x8c, 0x8d])?)
+    let pending = web_sys.TextDecoder.new()?
+    let before = pending.decode([0xf0, 0x9f], true)?
+    let flushed = pending.decode()?
+    "first_len=${first_len}|joined=${first}|pending_len=${before.len()}|flushed=${flushed}"
+}
+
+priv fn case_decoder_bom_and_legacy() -> str fails { web_sys.TextDecoderError } {
+    let bom: [u8] = [0xef, 0xbb, 0xbf, 0x68, 0x69]
+    let default_decoder = web_sys.TextDecoder.new()?
+    let stripped = default_decoder.decode(bom)?
+    let keep = web_sys.TextDecoder.new("utf-8", web_sys.TextDecoderOptions { ignore_bom: true })?
+    let kept = keep.decode(bom)?
+    let has_prefix = kept.starts_with("\u{FEFF}")
+    let body = kept.replace("\u{FEFF}", "")
+    let windows = web_sys.TextDecoder.new("windows-1252")?
+    let latin = windows.decode([0x80, 0xe9])?
+    let utf16 = web_sys.TextDecoder.new("utf-16le")?
+    let units = utf16.decode([0x68, 0x00, 0x69, 0x00])?
+    "bom=${stripped}|keep_bom_prefix=${has_prefix}|keep_bom_body=${body}|win1252=${latin}|utf16le=${units}"
+}
+
+priv fn case_decoder_fatal_and_unsupported() -> str {
+    let fatal = match (try web_sys.TextDecoder.new("utf-8", web_sys.TextDecoderOptions { fatal: true })) {
+        .Ok(decoder) => decoder,
+        .Err(_) => return "new=UnsupportedEncoding",
+    }
+    let first = match (try fatal.decode([0xff])) {
+        .Ok(_) => "none",
+        .Err(.InvalidData) => "InvalidData",
+        .Err(.UnsupportedEncoding) => "UnsupportedEncoding",
+    }
+    let after = match (try fatal.decode([0x6f, 0x6b])) {
+        .Ok(text) => text,
+        .Err(_) => "error",
+    }
+    let unsupported = match (try web_sys.TextDecoder.new("bogus")) {
+        .Ok(_) => "none",
+        .Err(.UnsupportedEncoding) => "UnsupportedEncoding",
+        .Err(.InvalidData) => "InvalidData",
+    }
+    "fatal=${first}|after=${after}|unsupported=${unsupported}"
+}
+
+priv fn case_blob() -> str {
+    let data = std.bytes.of_str("café\r\nline 2")
+    let blob = web_sys.Blob.new(move data, "TEXT/PLAIN; charset=UTF-8")
+    let parts: Vec<web_sys.BlobPart> = [.Text("café\r\n"), .Text("line 2"), .Bytes([33])]
+    let joined = web_sys.Blob.from_parts(parts, "Text/Plain")
+    let sliced = joined.slice(-5, -1, "TEXT/HTML; CHARSET=UTF-8")
+    let bom_bytes: Vec<u8> = [0xef, 0xbb, 0xbf, 0x68, 0x69]
+    let bom = web_sys.Blob.new(move bom_bytes)
+    "basic=size:${blob.size()},type:${blob.type_()},text:${quote(blob.text())}|parts=size:${joined.size()},type:${joined.type_()},text:${quote(joined.text())}|slice=size:${sliced.size()},type:${sliced.type_()},text:${quote(sliced.text())}|bom=size:${bom.size()},text:${quote(bom.text())}"
+}
+
+priv fn run_cases() -> Vec<Observation> fails { std.Malformed, web_sys.HeaderError, web_sys.TextDecoderError } {
+    let cases: Vec<Observation> = []
+    cases.push(observation("URL", "url_resolve", case_url_resolve()?))
+    cases.push(observation("URL", "url_canonical", case_url_canonical()?))
+    cases.push(observation("URL", "url_idna", case_url_idna()?))
+    cases.push(observation("URL", "url_setters", case_url_setters()?))
+    cases.push(observation("URL", "url_can_parse", case_url_can_parse()))
+    cases.push(observation("URL", "url_parse_error", case_url_parse_error()))
+    cases.push(observation("URL", "url_set_href_error_preserves", case_url_set_href_error_preserves()?))
+    cases.push(observation("URLSearchParams", "params_parse", case_params_parse()))
+    cases.push(observation("URLSearchParams", "params_live_url", case_params_live_url()?))
+    cases.push(observation("URLSearchParams", "params_set_search", case_params_set_search()?))
+    cases.push(observation("URLSearchParams", "params_from_entries", case_params_from_entries()))
+    cases.push(observation("URLSearchParams", "params_from_record", case_params_from_record()))
+    cases.push(observation("Headers", "headers_new", case_headers_new()?))
+    cases.push(observation("Headers", "headers_mutations", case_headers_mutations()?))
+    cases.push(observation("Headers", "headers_invalid_name", case_headers_invalid_name()))
+    cases.push(observation("Headers", "headers_invalid_value", case_headers_invalid_value()))
+    cases.push(observation("TextEncoder", "encoder_encode", case_encoder_encode()))
+    cases.push(observation("TextEncoder", "encoder_encode_into", case_encoder_encode_into()))
+    cases.push(observation("TextDecoder", "decoder_stream", case_decoder_stream()?))
+    cases.push(observation("TextDecoder", "decoder_bom_and_legacy", case_decoder_bom_and_legacy()?))
+    cases.push(observation("TextDecoder", "decoder_fatal_and_unsupported", case_decoder_fatal_and_unsupported()))
+    cases.push(observation("Blob", "blob", case_blob()))
+    cases
+}
+
+pub fn report_json() -> str fails { std.Malformed, web_sys.HeaderError, web_sys.TextDecoderError } {
+    let report = Report { name: "web_sys portable showcase", observations: run_cases()? }
+    let encoded = std.json.encode(report)
+    encoded.push("\n")
+    encoded
+}
+
+pub fn report_text() -> str fails { std.Malformed, web_sys.HeaderError, web_sys.TextDecoderError } {
+    render_text(run_cases()?)
+}
+
+priv fn render_text(observations: Vec<Observation>) -> str {
+    let count = observations.len()
+    let out = "web_sys portable showcase (Blood 0.0.30)\n"
+    out.push("Portable WHATWG helpers from package web_sys, no FFI or host SDK.\n")
+    out.push("Every observation below is diffed against Node's built-ins by tests/compare.mjs.\n")
+    let last_area = ""
+    for obs in observations {
+        if obs.area != last_area {
+            out.push("\n${obs.area}\n")
+            last_area = obs.area.clone()
+        }
+        out.push("  ${obs.id} = ${obs.value}\n")
+    }
+    out.push("\n${count} observations. Run `node tests/compare.mjs` to verify against Node.\n")
+    out
+}

@@ -1,0 +1,430 @@
+namespace web_sys
+
+// Fixture constants below were generated independently from the official
+// WHATWG index-*.txt resources and Encoding Standard decoder algorithms.
+// See encoding_multibyte_indices.blood and encoding_labels.blood for provenance
+// and the WHATWG copyright and BSD 3-Clause terms.
+
+// Expected fingerprints for the multibyte fixture tests.
+// Generated independently from the official WHATWG index-*.txt files at
+// https://encoding.spec.whatwg.org/ and the Encoding Standard decoders.
+priv const BIG5_ALL_FP: u64 = 0x67613fea
+priv const SHIFT_JIS_ALL_FP: u64 = 0x5032633f
+priv const SHIFT_JIS_SINGLE_FP: u64 = 0x15c60e71
+priv const EUC_KR_ALL_FP: u64 = 0x7c4ff240
+priv const EUC_JP_ALL_FP: u64 = 0x5af036d6
+priv const ISO_2022_JP_ALL_FP: u64 = 0x3d8f6937
+priv const GB18030_TWO_FP: u64 = 0x05cb4652
+priv const GB18030_BMP_FP: u64 = 0x7dd4ef82
+priv const GB18030_BOUNDARY_FP: u64 = 0xa11da236
+
+priv const GB18030_BOUNDARY_POINTERS: [u32; 538] = [
+    0, 1, 35, 36, 37, 38, 39, 44, 45, 46, 49, 50,
+    51, 80, 81, 82, 88, 89, 90, 94, 95, 96, 97, 99,
+    100, 101, 102, 103, 104, 105, 106, 108, 109, 110, 125, 126,
+    127, 132, 133, 134, 147, 148, 149, 171, 172, 173, 174, 175,
+    176, 178, 179, 180, 207, 208, 209, 305, 306, 307, 308, 309,
+    310, 311, 312, 313, 314, 340, 341, 342, 427, 428, 429, 442,
+    443, 444, 543, 544, 545, 546, 557, 558, 559, 740, 741, 742,
+    743, 748, 749, 750, 751, 804, 805, 806, 818, 819, 820, 821,
+    7456, 7457, 7458, 7921, 7922, 7923, 7924, 7925, 7926, 7927, 7928, 7933,
+    7934, 7935, 7942, 7943, 7944, 7945, 7946, 7949, 7950, 7951, 8061, 8062,
+    8063, 8147, 8148, 8149, 8150, 8151, 8152, 8153, 8163, 8164, 8165, 8173,
+    8174, 8175, 8235, 8236, 8237, 8239, 8240, 8241, 8261, 8262, 8263, 8264,
+    8265, 8373, 8374, 8375, 8379, 8380, 8381, 8382, 8383, 8384, 8385, 8387,
+    8388, 8389, 8390, 8391, 8392, 8393, 8394, 8395, 8396, 8397, 8400, 8401,
+    8402, 8405, 8406, 8407, 8415, 8416, 8417, 8418, 8419, 8420, 8423, 8424,
+    8425, 8436, 8437, 8438, 8439, 8440, 8444, 8445, 8446, 8481, 8482, 8483,
+    8484, 8485, 8486, 8495, 8496, 8497, 8520, 8521, 8522, 8602, 8603, 8604,
+    8935, 8936, 8937, 8945, 8946, 8947, 9045, 9046, 9047, 9049, 9050, 9051,
+    9062, 9063, 9064, 9065, 9066, 9067, 9075, 9076, 9077, 9091, 9092, 9093,
+    9099, 9100, 9101, 9107, 9108, 9109, 9110, 9111, 9112, 9113, 9114, 9130,
+    9131, 9132, 9161, 9162, 9163, 9164, 9165, 9217, 9218, 9219, 9220, 11328,
+    11329, 11330, 11331, 11332, 11333, 11334, 11335, 11336, 11337, 11345, 11346, 11347,
+    11360, 11361, 11362, 11363, 11364, 11365, 11366, 11367, 11369, 11370, 11371, 11372,
+    11373, 11374, 11375, 11376, 11388, 11389, 11390, 11681, 11682, 11683, 11685, 11686,
+    11687, 11688, 11691, 11692, 11693, 11694, 11695, 11713, 11714, 11715, 11716, 11717,
+    11722, 11723, 11724, 11725, 11726, 11729, 11730, 11731, 11735, 11736, 11737, 11981,
+    11982, 11983, 11988, 11989, 11990, 12101, 12102, 12103, 12335, 12336, 12337, 12347,
+    12348, 12349, 12350, 12351, 12383, 12384, 12385, 12392, 12393, 12394, 12395, 12396,
+    12397, 12398, 12509, 12510, 12511, 12552, 12553, 12554, 12850, 12851, 12852, 12961,
+    12962, 12963, 12972, 12973, 12974, 13737, 13738, 13739, 13822, 13823, 13824, 13918,
+    13919, 13920, 13932, 13933, 13934, 14079, 14080, 14081, 14297, 14298, 14299, 14584,
+    14585, 14586, 14697, 14698, 14699, 15582, 15583, 15584, 15846, 15847, 15848, 16317,
+    16318, 16319, 16433, 16434, 16435, 16437, 16438, 16439, 16480, 16481, 16482, 16728,
+    16729, 16730, 17101, 17102, 17103, 17121, 17122, 17123, 17314, 17315, 17316, 17319,
+    17320, 17321, 17401, 17402, 17403, 17417, 17418, 17419, 17858, 17859, 17860, 17908,
+    17909, 17910, 17911, 17912, 17914, 17915, 17916, 17917, 17935, 17936, 17937, 17938,
+    17939, 17940, 17960, 17961, 17962, 18663, 18664, 18665, 18702, 18703, 18704, 18813,
+    18814, 18815, 18961, 18962, 18963, 19042, 19043, 19044, 33468, 33469, 33470, 33471,
+    33472, 33483, 33484, 33485, 33486, 33489, 33490, 33491, 33496, 33497, 33498, 33500,
+    33501, 33502, 33504, 33505, 33506, 33512, 33513, 33514, 33519, 33520, 33521, 33535,
+    33536, 33537, 33549, 33550, 33551, 37844, 37845, 37846, 37920, 37921, 37922, 37947,
+    37948, 37949, 38028, 38029, 38030, 38037, 38038, 38039, 38063, 38064, 38065, 38066,
+    38067, 38068, 38069, 38070, 38074, 38075, 38076, 38077, 38078, 38079, 39107, 39108,
+    39109, 39110, 39112, 39113, 39114, 39115, 39116, 39117, 39264, 39265, 39266, 39393,
+    39394, 39395, 39419, 39420, 188999, 189000, 189001, 1237575, 1237576, 1587599,
+]
+
+priv fn multibyte_fingerprint(text: str) -> u64 {
+    let value: u64 = 2166136261
+    for byte in std.bytes.of_str(text) {
+        value = ((value ^ byte.to_u64()) * 16777619) & 0xffffffff
+    }
+    value
+}
+
+priv fn check_multibyte_bulk(label: str, bytes: Vec<u8>, expected: u64) fails { TextDecoderError } {
+    let decoder = TextDecoder.new(label)?
+    let one_shot = decoder.decode(bytes)?
+    assert multibyte_fingerprint(one_shot) == expected
+    let streamed = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(bytes.len(), at + 7)
+        streamed.push(decoder.decode(bytes[at..end], true)?)
+        at = end
+    }
+    streamed.push(decoder.decode()?)
+    assert multibyte_fingerprint(streamed) == expected
+    assert decoder.encoding() == label
+}
+
+priv fn check_multibyte_splits(label: str, input: [u8], expected: str) fails { TextDecoderError } {
+    let decoder = TextDecoder.new(label)?
+    assert decoder.decode(input)? == expected
+    for first in 0..=input.len() {
+        for second in first..=input.len() {
+            let result = decoder.decode(input[0..first], true)?
+            result.push(decoder.decode(input[first..second], true)?)
+            result.push(decoder.decode(input[second..input.len()])?)
+            assert result == expected
+        }
+    }
+}
+
+priv fn push_gb18030_pointer(mut bytes: Vec<u8>, pointer: u32) {
+    let value = pointer.to_u64()
+    bytes.push((0x81 + value / 12600).to_u8())
+    let first = value % 12600
+    bytes.push((0x30 + first / 1260).to_u8())
+    let second = first % 1260
+    bytes.push((0x81 + second / 10).to_u8())
+    bytes.push((0x30 + second % 10).to_u8())
+}
+
+test "GBK and gb18030 decode every two-byte pointer and every BMP four-byte pointer" {
+    let two: Vec<u8> = []
+    for lead in 0x81..=0xFE {
+        for trail in 0x40..=0x7E { two.push(lead.to_u8()); two.push(trail.to_u8()) }
+        for trail in 0x80..=0xFE { two.push(lead.to_u8()); two.push(trail.to_u8()) }
+    }
+    check_multibyte_bulk("gb18030", two, GB18030_TWO_FP)?
+    check_multibyte_bulk("gbk", two, GB18030_TWO_FP)?
+
+    let bmp: Vec<u8> = []
+    for pointer in 0..39420 {
+        push_gb18030_pointer(mut bmp, pointer.to_u32())
+    }
+    check_multibyte_bulk("gb18030", bmp, GB18030_BMP_FP)?
+
+    let boundaries: Vec<u8> = []
+    for pointer in GB18030_BOUNDARY_POINTERS {
+        push_gb18030_pointer(mut boundaries, pointer)
+    }
+    check_multibyte_bulk("gb18030", boundaries, GB18030_BOUNDARY_FP)?
+}
+
+test "Big5 decodes every two-byte pointer including special pairs and supplementary scalars" {
+    let bytes: Vec<u8> = []
+    for lead in 0x81..=0xFE {
+        for trail in 0x40..=0x7E { bytes.push(lead.to_u8()); bytes.push(trail.to_u8()) }
+        for trail in 0xA1..=0xFE { bytes.push(lead.to_u8()); bytes.push(trail.to_u8()) }
+    }
+    check_multibyte_bulk("big5", bytes, BIG5_ALL_FP)?
+}
+
+test "Shift_JIS decodes every lead/trail pair, EUDC and single byte" {
+    let pairs: Vec<u8> = []
+    for lead in 0x81..=0x9F {
+        for trail in 0x40..=0x7E { pairs.push(lead.to_u8()); pairs.push(trail.to_u8()) }
+        for trail in 0x80..=0xFC { pairs.push(lead.to_u8()); pairs.push(trail.to_u8()) }
+    }
+    for lead in 0xE0..=0xFC {
+        for trail in 0x40..=0x7E { pairs.push(lead.to_u8()); pairs.push(trail.to_u8()) }
+        for trail in 0x80..=0xFC { pairs.push(lead.to_u8()); pairs.push(trail.to_u8()) }
+    }
+    check_multibyte_bulk("shift_jis", pairs, SHIFT_JIS_ALL_FP)?
+
+    let single: Vec<u8> = []
+    for byte in 0..=0x80 { single.push(byte.to_u8()) }
+    for byte in 0xA1..=0xDF { single.push(byte.to_u8()) }
+    check_multibyte_bulk("shift_jis", single, SHIFT_JIS_SINGLE_FP)?
+}
+
+test "EUC-KR decodes every two-byte pointer" {
+    let bytes: Vec<u8> = []
+    for lead in 0x81..=0xFE {
+        for trail in 0x41..=0xFE { bytes.push(lead.to_u8()); bytes.push(trail.to_u8()) }
+    }
+    check_multibyte_bulk("euc-kr", bytes, EUC_KR_ALL_FP)?
+}
+
+test "EUC-JP decodes every JIS X 0208 and 0212 pointer, ASCII and half-width katakana" {
+    let bytes: Vec<u8> = []
+    for byte in 0..=0x7F { bytes.push(byte.to_u8()) }
+    for lead in 0xA1..=0xFE {
+        for trail in 0xA1..=0xFE { bytes.push(lead.to_u8()); bytes.push(trail.to_u8()) }
+    }
+    for lead in 0xA1..=0xFE {
+        for trail in 0xA1..=0xFE { bytes.push(0x8F); bytes.push(lead.to_u8()); bytes.push(trail.to_u8()) }
+    }
+    for byte in 0xA1..=0xDF { bytes.push(0x8E); bytes.push(byte.to_u8()) }
+    check_multibyte_bulk("euc-jp", bytes, EUC_JP_ALL_FP)?
+}
+
+test "ISO-2022-JP decodes ASCII, Roman, katakana and every JIS X 0208 pointer" {
+    let bytes: Vec<u8> = []
+    for byte in 0..=0x7F {
+        if byte != 0x0E && byte != 0x0F && byte != 0x1B { bytes.push(byte.to_u8()) }
+    }
+    bytes.push(0x1B)
+    bytes.push(0x28)
+    bytes.push(0x4A)
+    for byte in 0..=0x7F {
+        if byte != 0x1B { bytes.push(byte.to_u8()) }
+    }
+    bytes.push(0x1B)
+    bytes.push(0x28)
+    bytes.push(0x49)
+    for byte in 0x21..=0x5F { bytes.push(byte.to_u8()) }
+    bytes.push(0x1B)
+    bytes.push(0x24)
+    bytes.push(0x42)
+    for pointer in 0..8836 {
+        bytes.push((0x21 + pointer / 94).to_u8())
+        bytes.push((0x21 + pointer % 94).to_u8())
+    }
+    check_multibyte_bulk("iso-2022-jp", bytes, ISO_2022_JP_ALL_FP)?
+}
+
+test "East Asian decoder error recovery and supplementary output at every split" {
+    check_multibyte_splits("gbk", [0xc4, 0xe3, 0x80, 0x81, 0x30, 0x81, 0x30], "你€\u{80}")?
+    check_multibyte_splits("gb18030", [0x81, 0x35, 0xf4, 0x37, 0x90, 0x30, 0x81, 0x30], "\u{e7c7}\u{10000}")?
+    check_multibyte_splits("gb18030", [0x81, 0x30, 0x81, 0x41, 0x81, 0x30, 0x40], "�0丄�0@")?
+    check_multibyte_splits("gb18030", [0x81, 0x30, 0x81, 0x81, 0x30, 0x40], "�0亖0@")?
+    check_multibyte_splits("gb18030", [0x81, 0x30, 0x81], "�")?
+    check_multibyte_splits("gb18030", [0x84, 0x31, 0x95, 0x33], "\u{feff}")?
+    check_multibyte_splits("gb18030", [0x84, 0x31, 0xa5, 0x30, 0xe3, 0x32, 0x9a, 0x35], "�\u{10ffff}")?
+    check_multibyte_splits("big5", [0x87, 0x45, 0x88, 0x62, 0x88, 0xa5], "\u{27267}Ê\u{304}ê\u{30c}")?
+    check_multibyte_splits("euc-jp", [0x8e, 0xa1, 0x8f, 0xa2, 0xaf, 0x8f, 0xa1, 0x20], "｡˘� ")?
+    check_multibyte_splits("shift_jis", [0x80, 0xf0, 0x40, 0x81, 0x22, 0x81], "\u{80}\u{e000}�\"�")?
+    check_multibyte_splits("euc-kr", [0x81, 0x41, 0x81, 0x40, 0x81], "갂�@�")?
+}
+
+test "legacy multibyte decoders keep dense text intact across ASCII and split trails" {
+    for (label, pair, expected) in [
+        ("gbk", b"\x81\x40", "丂"),
+        ("gb18030", b"\x81\x40", "丂"),
+        ("big5", b"\xa4\x40", "一"),
+        ("euc-jp", b"\xa4\xa2", "あ"),
+        ("shift_jis", b"\x81\x40", "\u{3000}"),
+        ("euc-kr", b"\x81\x41", "갂"),
+    ] {
+        let input = std.bytes.Bytes.with_capacity(1024)
+        let output = std.text.with_capacity(1536)
+        for _ in 0..512 {
+            input.push_bytes(pair)
+            output.push(expected)
+        }
+        let decoder = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        assert decoder.decode(input)? == output
+        assert decoder.decode(input.view_of()[0..1023], true)? == output[0..1533]
+
+        let tail = std.bytes.Bytes.new()
+        tail.push_byte(pair[1])
+        tail.push_str("abc")
+        assert decoder.decode(tail, true)? == "${expected}abc"
+        assert decoder.decode(b"def")? == "def"
+    }
+}
+
+test "Shift_JIS ASCII runs preserve mixed, malformed, and streamed decoding" {
+    let decoder = TextDecoder.new("shift_jis")?
+    let sparse = std.bytes.Bytes.with_capacity(128)
+    let expected = std.text.with_capacity(256)
+    sparse.push_str("prefix-")
+    expected.push("prefix-")
+    for _ in 0..24 {
+        sparse.push_str("ascii-run-")
+        expected.push("ascii-run-")
+    }
+    sparse.push_byte(0x82)
+    sparse.push_byte(0xa0)
+    sparse.push_str("-suffix")
+    expected.push("あ-suffix")
+    assert decoder.decode(sparse)? == expected
+
+    assert decoder.decode(b"left\x82", true)? == "left"
+    assert decoder.decode(b"\xa0right", true)? == "あright"
+    assert decoder.decode()? == ""
+
+    assert decoder.decode(b"before\x81\x20after")? == "before� after"
+    assert decoder.decode(b"\x82\xa0\x81\x20tail")? == "あ� tail"
+
+    let fatal = TextDecoder.new("shift_jis", TextDecoderOptions { fatal: true })?
+    assert (try fatal.decode(b"before\x81\x20after")).err() is .Some(.InvalidData)
+    assert fatal.decode(b"reset")? == "reset"
+}
+
+priv fn decode_multibyte_scalar(
+    mut decoder: TextDecoder, input: [u8], stream: bool,
+) -> str fails { TextDecoderError } {
+    errdefer { reset_text_decoder(mut decoder) }
+    let output = decode_multibyte(mut decoder, input, stream)?
+    if !stream { reset_text_decoder(mut decoder) }
+    output
+}
+
+priv fn check_shift_jis_generic(input: [u8]) fails { TextDecoderError } {
+    let fast = TextDecoder.new("shift_jis")?
+    let generic = TextDecoder.new("shift_jis")?
+    assert fast.decode(input)? == decode_multibyte_scalar(mut generic, input, false)?
+}
+
+priv fn check_shift_jis_generic_splits(input: [u8]) fails { TextDecoderError } {
+    for split in 0..=input.len() {
+        let fast = TextDecoder.new("shift_jis")?
+        let generic = TextDecoder.new("shift_jis")?
+        assert fast.decode(input[0..split], true)? ==
+            decode_multibyte_scalar(mut generic, input[0..split], true)?
+        assert fast.decode(input[split..input.len()])? ==
+            decode_multibyte_scalar(mut generic, input[split..input.len()], false)?
+    }
+}
+
+priv fn check_shift_jis_generic_fatal(input: [u8]) fails { TextDecoderError } {
+    let fast = TextDecoder.new("shift_jis", TextDecoderOptions { fatal: true })?
+    let generic = TextDecoder.new("shift_jis", TextDecoderOptions { fatal: true })?
+    assert (try fast.decode(input)).err() ==
+        (try decode_multibyte_scalar(mut generic, input, false)).err()
+    assert fast.decode(b"reset")? == decode_multibyte_scalar(mut generic, b"reset", false)?
+}
+
+test "Shift_JIS ASCII fast path matches generic decoder at run thresholds and splits" {
+    for len in 0..=32 {
+        let input = std.bytes.Bytes.with_capacity(len * 2 + 2)
+        for _ in 0..len { input.push_byte(0x61) }
+        input.push_byte(0x82)
+        input.push_byte(0xa0)
+        for _ in 0..len { input.push_byte(0x7a) }
+        check_shift_jis_generic(input.view_of())?
+    }
+
+    check_shift_jis_generic_splits(b"\x82\xa0")?
+    check_shift_jis_generic_splits(b"prefix\x82\xa0suffix")?
+    check_shift_jis_generic_splits(b"prefix\x82\x20suffix")?
+    check_shift_jis_generic_splits(b"prefix\x82\xffsuffix")?
+    check_shift_jis_generic_splits(b"prefix\x82")?
+}
+
+test "Shift_JIS fatal fast path matches generic error and reset behavior" {
+    check_shift_jis_generic_fatal(b"ascii\x82\x20tail")?
+    check_shift_jis_generic_fatal(b"ascii\x82\xfftail")?
+    check_shift_jis_generic_fatal(b"ascii\x82")?
+
+    let fast = TextDecoder.new("shift_jis", TextDecoderOptions { fatal: true })?
+    let generic = TextDecoder.new("shift_jis", TextDecoderOptions { fatal: true })?
+    assert fast.decode(b"prefix\x82", true)? ==
+        decode_multibyte_scalar(mut generic, b"prefix\x82", true)?
+    assert (try fast.decode(b"\xff")).err() ==
+        (try decode_multibyte_scalar(mut generic, b"\xff", false)).err()
+    assert fast.decode(b"reset")? == decode_multibyte_scalar(mut generic, b"reset", false)?
+}
+
+priv fn check_multibyte_chunk(
+    mut fast: TextDecoder, mut scalar: TextDecoder, input: [u8], stream: bool,
+) {
+    let expected = try decode_multibyte_scalar(mut scalar, input, stream)
+    match try fast.decode(input, stream) {
+        .Ok(text) => assert expected.ok() == .Some(text),
+        .Err(error) => assert expected.err() == .Some(error),
+    }
+}
+
+priv fn check_cjk_ascii_runs(
+    label: str, valid: [u8], malformed: [u8], pending: [u8],
+) fails { TextDecoderError } {
+    for len in [0u64, 3, 4, 8, 9, 46, 47, 48, 94] {
+        let ascii = std.bytes.Bytes.with_capacity(len)
+        for i in 0..len { ascii.push_byte((i * 13 % 128).to_u8()) }
+        for middle in [valid, malformed] {
+            let input = std.bytes.Bytes.with_capacity(len * 2 + middle.len() + pending.len())
+            input.push_bytes(ascii.view_of())
+            input.push_bytes(middle)
+            input.push_bytes(ascii.view_of())
+            let complete = input.len()
+            input.push_bytes(pending)
+            for fatal in [false, true] {
+                let decoder = TextDecoder.new(label, TextDecoderOptions { fatal })?
+                let fast = decoder
+                let scalar = decoder
+                check_multibyte_chunk(mut fast, mut scalar, input.view_of()[0..complete], false)
+                check_multibyte_chunk(mut fast, mut scalar, input.view_of(), false)
+                for split in 0..=input.len() {
+                    let fast = decoder
+                    let scalar = decoder
+                    check_multibyte_chunk(mut fast, mut scalar, input.view_of()[0..split], true)
+                    check_multibyte_chunk(mut fast, mut scalar, input.view_of()[split..input.len()], true)
+                    check_multibyte_chunk(mut fast, mut scalar, b"", false)
+                    check_multibyte_chunk(mut fast, mut scalar, b"0123456789abcdef", false)
+                }
+            }
+        }
+    }
+}
+
+test "CJK ASCII runs match scalar output across replay, every split, and fatal flush" {
+    for label in ["gbk", "gb18030"] {
+        check_cjk_ascii_runs(label, b"\x81\x40\x81\x30\x81\x30", b"\x81\x30!\x81\x30\x81A", b"\x81\x30\x81")?
+        check_multibyte_splits(label, b"\x81\x30!0123456789abcdef", "�0!0123456789abcdef")?
+    }
+    check_cjk_ascii_runs("big5", b"\x88\x62\xa4\x40", b"\xa4\x20\xff", b"\xa4")?
+    check_cjk_ascii_runs("euc-jp", b"\x8e\xa1\x8f\xa2\xaf", b"\x8f\xa1\x20\xff", b"\x8f\xa1")?
+    check_cjk_ascii_runs("euc-kr", b"\x81\x41\xb0\xa1", b"\x81\x20\xff", b"\x81")?
+}
+
+priv fn check_fatal_multibyte_reset(label: str, pending: [u8]) fails { TextDecoderError } {
+    let decoder = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+    assert decoder.decode(pending, true)? == ""
+    assert (try decoder.decode()).err() is .Some(.InvalidData)
+    assert decoder.decode(b"@")? == "@"
+    assert decoder.decode(pending, true)? == ""
+    assert (try decoder.decode(b"\x20A", true)).err() is .Some(.InvalidData)
+    assert decoder.decode(b"A")? == "A"
+}
+
+test "fatal multibyte decoding discards pending bytes and resets ISO-2022-JP mode" {
+    check_fatal_multibyte_reset("gbk", b"\x81")?
+    check_fatal_multibyte_reset("gb18030", b"\x81\x30\x81")?
+    check_fatal_multibyte_reset("big5", b"\xa4")?
+    check_fatal_multibyte_reset("euc-jp", b"\x8f\xa1")?
+    check_fatal_multibyte_reset("iso-2022-jp", b"\x1b\x24\x40\x50")?
+    check_fatal_multibyte_reset("shift_jis", b"\x81")?
+    check_fatal_multibyte_reset("euc-kr", b"\x81")?
+}
+
+test "copies keep independent GB18030 prefixes and ISO-2022-JP modes" {
+    let gb = TextDecoder.new("gb18030")?
+    assert gb.decode([0x81, 0x30, 0x81], true)? == ""
+    let gb_copy = gb
+    assert gb.decode([0x30])? == "\u{80}"
+    assert gb_copy.decode([0x41])? == "�0丄"
+
+    let iso = TextDecoder.new("iso-2022-jp")?
+    assert iso.decode([0x1b, 0x28], true)? == ""
+    let iso_copy = iso
+    assert iso.decode([0x4a, 0x5c])? == "¥"
+    assert iso_copy.decode([0x49, 0x5c])? == "ﾜ"
+    assert iso.decode([0x5c])? == "\\"
+}

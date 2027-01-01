@@ -1,0 +1,269 @@
+namespace web_sys
+
+@derive(Copy)
+pub enum RequestError {
+    InvalidUrl, InvalidMethod, InvalidHeader, InvalidMode, InvalidCache,
+    InvalidReferrer, BodyNotAllowed, BodyUsed,
+}
+
+@derive(Copy, std.Eq)
+pub enum RequestMode { Navigate, SameOrigin, NoCors, Cors }
+@derive(Copy, std.Eq)
+pub enum RequestCredentials { Omit, SameOrigin, Include }
+@derive(Copy, std.Eq)
+pub enum RequestCache { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+@derive(Copy, std.Eq)
+pub enum RequestRedirect { Follow, Error, Manual }
+@derive(Copy, std.Eq)
+pub enum RequestPriority { High, Low, Auto }
+@derive(Copy, std.Eq)
+pub enum RequestDuplex { Half }
+@derive(Copy, std.Eq)
+pub enum ReferrerPolicy {
+    Default, NoReferrer, NoReferrerWhenDowngrade, SameOrigin, Origin, StrictOrigin,
+    OriginWhenCrossOrigin, StrictOriginWhenCrossOrigin, UnsafeUrl,
+}
+
+/// Omitted options inherit from a Request input. An empty Headers replaces
+/// inherited headers, whereas an absent Headers preserves them.
+pub struct RequestInit {
+    pub method: Option<str> = .None,
+    pub headers: Option<Headers> = .None,
+    pub body: BodyInit = .Empty,
+    pub referrer: Option<str> = .None,
+    pub referrer_policy: Option<ReferrerPolicy> = .None,
+    pub mode: Option<RequestMode> = .None,
+    pub credentials: Option<RequestCredentials> = .None,
+    pub cache: Option<RequestCache> = .None,
+    pub redirect: Option<RequestRedirect> = .None,
+    pub integrity: Option<str> = .None,
+    pub keepalive: Option<bool> = .None,
+    pub priority: Option<RequestPriority> = .None,
+    pub duplex: Option<RequestDuplex> = .None,
+    pub signal: Option<AbortSignal> = .None,
+}
+
+pub struct Request {
+    priv inherited_credentials: bool = false,
+    pub method: str = "GET",
+    pub url: str,
+    pub headers: Headers = Headers {},
+    pub body: BufferedBody = BufferedBody {},
+    pub destination: str = "",
+    pub referrer: str = "about:client",
+    pub referrer_policy: ReferrerPolicy = .Default,
+    pub mode: RequestMode = .Cors,
+    pub credentials: RequestCredentials = .SameOrigin,
+    pub cache: RequestCache = .Default,
+    pub redirect: RequestRedirect = .Follow,
+    pub integrity: str = "",
+    pub keepalive: bool = false,
+    pub priority: RequestPriority = .Auto,
+    pub duplex: RequestDuplex = .Half,
+    pub is_reload_navigation: bool = false,
+    pub is_history_navigation: bool = false,
+    pub signal: AbortSignal = AbortSignal {},
+}
+
+impl Body for Request {
+    fn body(value: Self) -> view BufferedBody { value.body }
+    fn headers(value: Self) -> view Headers { value.headers }
+}
+
+// Called by the staged adapter for every stored header name. Only credential
+// names can be omitted; appending to an existing inherited value does not
+// replace it.
+pub fn Request.should_omit_credential(req: Request, name: str) -> bool {
+    req.inherited_credentials && is_credential_header_name(name) &&
+        !req.headers.replaced.contains(name)
+}
+
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { BodyError } {
+    let text = r.text()?
+    std.json.decode<T>(text) catch { _ => fail .InvalidJson }
+}
+
+priv fn copy_head(r: Request, inherit_headers: bool = true) -> Request {
+    Request {
+        inherited_credentials: r.inherited_credentials,
+        method: r.method.clone(), url: r.url.clone(),
+        headers: if inherit_headers { r.headers.clone() } else { Headers {} },
+        destination: r.destination.clone(), referrer: r.referrer.clone(), referrer_policy: r.referrer_policy,
+        mode: r.mode, credentials: r.credentials, cache: r.cache, redirect: r.redirect,
+        integrity: r.integrity.clone(), keepalive: r.keepalive, priority: r.priority, duplex: r.duplex,
+        is_reload_navigation: r.is_reload_navigation, is_history_navigation: r.is_history_navigation,
+        signal: r.signal.dependent(),
+    }
+}
+
+/// Clone head metadata and guards, with an independent body cursor.
+pub fn Request.try_clone(r: Request) -> Request fails { BodyError } {
+    let body = r.body.try_clone()?
+    let result = copy_head(r)
+    result.body = move body
+    result
+}
+
+/// Fetch "normalize a method" preserves the spelling of extension methods.
+/// Validation (including the forbidden method check) belongs to Request.
+pub fn normalize_method(method: str) -> str {
+    let upper = std.text.ascii_upper_str(method)
+    match upper {
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" => upper,
+        _ => method.clone(),
+    }
+}
+
+// The constructor selects the guard. Privilege must not follow the input
+// into a portable Request.
+priv fn configure(move req: Request, move init: RequestInit, input: BufferedBody, server: bool) -> Request fails { RequestError } {
+    if init.headers.is_some() { req.inherited_credentials = false }
+    let changed = init.method.is_some() || init.headers.is_some() || !(init.body is .Empty) ||
+        init.mode.is_some() || init.credentials.is_some() || init.cache.is_some() ||
+        init.redirect.is_some() || init.referrer.is_some() || init.referrer_policy.is_some() ||
+        init.integrity.is_some() || init.keepalive.is_some() || init.priority.is_some() ||
+        init.duplex.is_some() || init.signal.is_some()
+    if changed {
+        if req.mode == .Navigate { req.mode = .SameOrigin }
+        req.referrer = "about:client"
+        req.referrer_policy = .Default
+        req.is_reload_navigation = false
+        req.is_history_navigation = false
+    }
+    // Validate in the Request constructor's order: referrer, policy, mode,
+    // credentials, cache, redirect, integrity, keepalive, method, signal and
+    // priority. The mode and cache checks precede method validation.
+    if init.referrer is .Some(referrer) {
+        if referrer.is_empty() { req.referrer = "" }
+        else {
+            let parsed = parse_url(referrer) catch { _ => fail .InvalidReferrer }
+            // A newly parsed opaque origin cannot match the client's origin.
+            req.referrer = if parsed.origin() == "null" {
+                "about:client"
+            } else {
+                // The parser already serialized the URL. No live query list is needed.
+                let std.url.Url { text, .. } = move parsed
+                text
+            }
+        }
+    }
+    if init.referrer_policy is .Some(policy) { req.referrer_policy = policy }
+    if init.mode is .Some(mode) {
+        if !server && mode == .Navigate { fail .InvalidMode }
+        req.mode = mode
+    }
+    if init.credentials is .Some(credentials) { req.credentials = credentials }
+    if init.cache is .Some(cache) { req.cache = cache }
+    if !server && req.cache == .OnlyIfCached && req.mode != .SameOrigin { fail .InvalidCache }
+    if init.redirect is .Some(redirect) { req.redirect = redirect }
+    if init.integrity is .Some(integrity) { req.integrity = integrity.clone() }
+    if init.keepalive is .Some(keepalive) { req.keepalive = keepalive }
+    if init.method is .Some(method) {
+        if !valid_name(method) || forbidden_method(method) { fail .InvalidMethod }
+        req.method = normalize_method(method)
+    }
+    if init.signal is .Some(signal) { req.signal = signal.dependent() }
+    if init.priority is .Some(priority) { req.priority = priority }
+    if init.duplex is .Some(duplex) { req.duplex = duplex }
+    if !server && req.mode == .NoCors && req.method != "GET" && req.method != "HEAD" && req.method != "POST" {
+        fail .InvalidMethod
+    }
+    let guard: HeaderGuard = if server { .Server } else if req.mode == .NoCors { .RequestNoCors } else { .Request }
+    if server {
+        // Both explicit headers and the copy made by copy_head are owned.
+        // The Server guard can reuse all stored lines and replacement markers.
+        if init.headers.is_some() {
+            req.headers = init.headers.take().unwrap_or(Headers {})
+            req.headers.compact_pairs()
+        }
+        req.headers.guard = guard
+    } else if changed {
+        req.headers = try {
+            match init.headers {
+                .Some(headers) => headers.for_request(guard)?,
+                .None => req.headers.for_request(guard)?,
+            }
+        } catch { _ => fail .InvalidHeader }
+    } else {
+        req.headers.guard = guard
+    }
+    if (req.method == "GET" || req.method == "HEAD") && (!input.is_null() || !(init.body is .Empty)) {
+        fail .BodyNotAllowed
+    }
+    // Fetch checks duplex and keepalive when extracting a new stream.
+    // The mode restriction also applies to an inherited stream.
+    if init.body is .Stream(_) {
+        if !server && (init.duplex.is_none() || req.keepalive) { fail .BodyNotAllowed }
+    }
+    let inherited_stream = init.body is .Empty && (input.live.active() || input.from_stream)
+    if !server && (init.body is .Stream(_) || inherited_stream) && req.mode != .Cors && req.mode != .SameOrigin {
+        fail .InvalidMode
+    }
+    if !(init.body is .Empty) {
+        let RequestInit { body, .. } = move init
+        let (payload, mime) = extract(move body) catch { _ => fail .BodyUsed }
+        req.body = move payload
+        if !mime.is_empty() && !(req.headers.has("content-type") catch { _ => fail .InvalidHeader }) {
+            req.headers.append("content-type", mime) catch { _ => fail .InvalidHeader }
+        }
+    } else if !input.is_null() {
+        // Defer copying and disturbing the input until all validation succeeds.
+        req.body = input.transfer() catch { _ => fail .BodyUsed }
+    }
+    req
+}
+
+pub trait RequestInfo {
+    fn request(input: Self, move init: RequestInit) -> Request fails { RequestError }
+    fn request_server(input: Self, move init: RequestInit) -> Request fails { RequestError } {
+        input.request(move init)?
+    }
+}
+
+priv fn from_string(input: str, move init: RequestInit, server: bool) -> Request fails { RequestError } {
+    let url = parse_url(input) catch { _ => fail .InvalidUrl }
+    if !url.userinfo.is_empty() { fail .InvalidUrl }
+    configure(Request { url: url.href() }, move init, BufferedBody {}, server)?
+}
+
+priv fn from_url(input: URL, move init: RequestInit, server: bool) -> Request fails { RequestError } {
+    if !input.inner.userinfo.is_empty() { fail .InvalidUrl }
+    configure(Request { url: input.href() }, move init, BufferedBody {}, server)?
+}
+
+priv fn from_request(input: Request, move init: RequestInit, server: bool) -> Request fails { RequestError } {
+    let base = copy_head(input, init.headers.is_none())
+    // Only clone keeps the consumer destination and user-facing priority hint.
+    base.destination = ""
+    base.priority = .Auto
+    configure(move base, move init, input.body, server)?
+}
+
+impl RequestInfo for str {
+    fn request(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_string(input, move init, false)? }
+    fn request_server(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_string(input, move init, true)? }
+}
+
+impl RequestInfo for URL {
+    fn request(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_url(input, move init, false)? }
+    fn request_server(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_url(input, move init, true)? }
+}
+
+impl RequestInfo for Request {
+    fn request(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_request(input, move init, false)? }
+    fn request_server(input: Self, move init: RequestInit) -> Request fails { RequestError } { from_request(input, move init, true)? }
+}
+
+/// Construct a fresh request with empty destination and default priority.
+/// Inheriting a body transfers it; validation completes before transfer so a
+/// failed construction leaves the input body available. A replacement body
+/// leaves the input untouched. An explicit opaque referrer becomes `about:client`.
+pub fn Request.new<T: RequestInfo>(input: T, move init: RequestInit = RequestInit {}) -> Request fails { RequestError } {
+    input.request(move init)?
+}
+
+/// Server request policy: allow `Cookie` edits and ignore browser mode
+/// restrictions while leaving URL and redirect policy unchanged.
+pub fn Request.new_server<T: RequestInfo>(input: T, move init: RequestInit = RequestInit {}) -> Request fails { RequestError } {
+    input.request_server(move init)?
+}

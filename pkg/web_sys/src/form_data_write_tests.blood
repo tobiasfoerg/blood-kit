@@ -1,0 +1,44 @@
+namespace web_sys
+
+test "multipart response escapes names and filenames at scan boundaries" {
+    let boundary = "----BloodFormDataBoundary0000000000000001"
+    for offset in [0u64, 1, 15, 16, 23, 24, 31, 32, 63, 64, 271, 272] {
+        let prefix = ""
+        for _ in 0..offset { prefix.push("x") }
+        let input = "${prefix}\r\n🐈\rλ\n\"%0A\r"
+        let field_name = "${prefix}%0D%0A🐈%0D%0Aλ%0D%0A%22%0A%0D%0A"
+        let file_name = "${prefix}%0D%0A🐈%0Dλ%0A%22%0A%0D"
+        let form = FormData.new()
+        form.append_file(input, file_from_mime([0, 255, 13, 10], input, ""))
+        let response = Response.new(.FormData(move form))?
+        assert response.headers.get("content-type")? == .Some("multipart/form-data; boundary=${boundary}")
+
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${field_name}\"; filename=\"${file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        expected.push_bytes([0, 255, 13, 10])
+        expected.push_str("\r\n--${boundary}--\r\n")
+        assert response.bytes()? == expected.into_vec()
+    }
+}
+
+test "multipart response preserves CRLF and UTF-8 across escape windows and skips colliding boundaries" {
+    let gap = ""
+    for _ in 0..126 { gap.push("x") }
+    let collision = "----BloodFormDataBoundary0000000000000001"
+    let boundary = "----BloodFormDataBoundary0000000000000002"
+    let form = FormData.new()
+    // The CR is the last byte in the scalar window started by the quote.
+    form.append_text("\"${gap}\r\n${collision}🐈", "line\nend")
+    // The UTF-8 character starts at the last byte of the scalar window.
+    form.append_text("\"${gap}🐈", "second")
+    form.append_file("file", file_from_mime([255], "\"${gap}\r\n\r", "text/plain"))
+    let response = Response.new(.FormData(move form))?
+    assert response.headers.get("content-type")? == .Some("multipart/form-data; boundary=${boundary}")
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"%22${gap}%0D%0A${collision}🐈\"\r\n\r\nline\r\nend\r\n")
+    expected.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"%22${gap}🐈\"\r\n\r\nsecond\r\n")
+    expected.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%22${gap}%0D%0A%0D\"\r\nContent-Type: text/plain\r\n\r\n")
+    expected.push_byte(255)
+    expected.push_str("\r\n--${boundary}--\r\n")
+    assert response.bytes()? == expected.into_vec()
+}

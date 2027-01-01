@@ -1,0 +1,115 @@
+namespace web_sys
+
+priv fn reference_valid_value(value: str) -> bool {
+    if value.len() > 0 && (value.byte(0) == '\t' || value.byte(0) == ' ' || value.byte(value.len() - 1) == '\t' || value.byte(value.len() - 1) == ' ') { return false }
+    for c in value.chars() {
+        if c == 0 || c == '\r' || c == '\n' || c > 255 { return false }
+    }
+    true
+}
+
+priv fn check_header_value(value: str, expected: bool) {
+    let actual = valid_value(value)
+    assert actual == reference_valid_value(value) && actual == expected
+}
+
+test "header value scalar reference covers ASCII, Latin-1 and non-Latin-1" {
+    check_header_value("", true)
+    check_header_value("plain ASCII 123 !~", true)
+    for cp in 0..=0x7F {
+        let s = ""
+        std.text.push_scalar(mut s, cp.to_u32())
+        check_header_value(s, cp != 0 && cp != 9 && cp != 10 && cp != 13 && cp != 32)
+    }
+    for cp in 0x80..=0xFF {
+        let s = ""
+        std.text.push_scalar(mut s, cp.to_u32())
+        check_header_value(s, true)
+        check_header_value("a${s}b", true)
+    }
+    let cps: [u32; 7] = [0x100, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x1F600, 0x10FFFF]
+    for cp in cps {
+        let s = ""
+        std.text.push_scalar(mut s, cp)
+        check_header_value(s, false)
+        check_header_value("a${s}b", false)
+    }
+}
+
+test "header value C2/C3 lane splits and bad bytes at prefix boundaries" {
+    let prefixes: [u64; 10] = [0, 1, 30, 31, 32, 33, 62, 63, 64, 65]
+    for n in prefixes {
+        let p = ""
+        let i: u64 = 0
+        while i < n { p.push("a"); i += 1 }
+        check_header_value("${p}\u{80}", true)
+        check_header_value("${p}é", true)
+        check_header_value("${p}\u{100}a", false)
+        check_header_value("${p}\u{0}a", false)
+        check_header_value("${p}\ra", false)
+        check_header_value("${p}\na", false)
+    }
+}
+
+test "header values reject every non-Latin-1 UTF-8 lead across scan boundaries" {
+    for lead in 0xC4..=0xF4 {
+        // Pick a valid scalar for each lead, avoiding overlong encodings.
+        let cp = if lead < 0xE0 {
+            (lead - 0xC0) * 64
+        } else if lead < 0xF0 {
+            std.num.max(0x800, (lead - 0xE0) * 4096)
+        } else {
+            std.num.max(0x10000, (lead - 0xF0) * 262144)
+        }
+        let scalar = ""
+        std.text.push_scalar(mut scalar, cp.to_u32())
+        assert scalar.byte(0) == lead.to_u8()
+        for size in [31u64, 32, 33, 63, 64, 65] {
+            let padding = std.text.repeat("a", size)
+            for at in 0..=size {
+                let before = padding[..at]
+                let after = padding[at..size]
+                check_header_value("${before}${scalar}${after}", false)
+            }
+        }
+    }
+}
+
+test "header values distinguish edge whitespace from interior ASCII across scan boundaries" {
+    let padding = std.text.repeat("a", 64)
+    for at in [0u64, 1, 30, 31, 32, 33, 62, 63, 64] {
+        let before = padding[..at]
+        let after = padding[at..64]
+        for byte in 0..=127 {
+            let scalar = ""
+            std.text.push_scalar(mut scalar, byte.to_u32())
+            let edge_space = (at == 0 || at == 64) && (byte == 9 || byte == 32)
+            check_header_value("${before}${scalar}${after}", byte != 0 && byte != 10 && byte != 13 && !edge_space)
+        }
+    }
+}
+
+test "header value trim, guard and immutable precedence" {
+    let h = Headers.new([("X-Test", " \tvalue\r\n")])?
+    assert h.get("x-test")? == .Some("value")
+    h.set("X-Test", "\r\n\u{A0} spaced \u{A0}\t ")?
+    assert h.get("x-test")? == .Some("\u{A0} spaced \u{A0}")
+    assert (try h.set("x-test", "a\r\nb")) is .Err(.InvalidValue)
+    assert (try h.set("x-test", "a\u{0}b")) is .Err(.InvalidValue)
+    assert (try h.set("x-test", "\u{100}")) is .Err(.InvalidValue)
+    assert h.get("x-test")? == .Some("\u{A0} spaced \u{A0}")
+    assert (try Headers.new([("Bad Name", "a\r\nb")])) is .Err(.InvalidName)
+    let req = Request.new("https://example.org/")?
+    assert (try req.headers.set("Host", "a\r\nb")) is .Err(.InvalidValue)
+    assert (try req.headers.append("Bad Name", "\u{0}")) is .Err(.InvalidName)
+    req.headers.set("Host", "ok")?
+    assert !req.headers.has("host")?
+    let limited = Request.new("https://example.org/", RequestInit { mode: .Some(.NoCors) })?
+    assert (try limited.headers.set("x-custom", "a\r\nb")) is .Err(.InvalidValue)
+    let frozen = Response.redirect("https://example.org/")?
+    assert (try frozen.headers.set("", "a\r\nb")) is .Err(.InvalidName)
+    assert (try frozen.headers.set("x", "a\r\nb")) is .Err(.InvalidValue)
+    assert (try frozen.headers.set("x", "ok")) is .Err(.Immutable)
+    assert (try frozen.headers.set("x", "\t\r\n")) is .Err(.Immutable)
+    assert frozen.headers.get("location")? == .Some("https://example.org/")
+}

@@ -3,6 +3,18 @@
 Glass builds macOS settings windows. Updater is an experimental update client
 with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.30.
 
+[web_sys](pkg/web_sys/README.md) provides portable Web API values and experimental
+Wasm bindings. See the [API matrix and roadmap](pkg/web_sys/SUPPORT.md) and
+[third-party notices](pkg/web_sys/THIRD_PARTY_NOTICES.md).
+
+On Linux or macOS with Blood 0.0.30, Node 24, a Wasm linker and Chrome, run
+`bash ci/portable.sh` from a clean checkout. It tests portable packages in
+an isolated workspace in both native modes, checks binding drift, compares
+Node behavior, exercises Wasm in a headless browser and a dedicated Worker,
+and fetches committed Git dependencies. Set `CHROME_BIN` to the browser
+executable if it is outside the usual locations.
+The full workspace below requires macOS.
+
 ## Build a Settings window
 
 From the repository root, open the [Glass starter](apps/glass-starter/desktop.blood):

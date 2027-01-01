@@ -1,0 +1,33 @@
+namespace web_sys
+
+priv fn mixed_header_padding(n: u64) -> str {
+    let padding = ""
+    for i in 0..n {
+        let at = i % 4
+        padding.push(" \t\r\n"[at..at + 1])
+    }
+    padding
+}
+
+test "header trimming handles empty overlap and mixed padding at block boundaries" {
+    for n in [31u64, 32, 33, 63, 64] {
+        let padding = mixed_header_padding(n)
+        let h = Headers.new([("X-Test", padding.clone())])?
+        assert h.get("X-Test")? == .Some("")
+        h.set("X-Test", "${padding}é\t\u{A0}ÿ$padding")?
+        assert h.get("X-Test")? == .Some("é\t\u{A0}ÿ")
+        h.set("X-Test", "${padding}é")?
+        assert h.get("X-Test")? == .Some("é")
+        h.set("X-Test", "é$padding")?
+        assert h.get("X-Test")? == .Some("é")
+    }
+}
+
+test "header trimming leaves interior CRLF for validation" {
+    let padding = mixed_header_padding(33)
+    let h = Headers.new()?
+    h.append("X-Test", "${padding}before\t after$padding")?
+    assert (try h.append("X-Test", "${padding}before\r\nafter$padding")) is .Err(.InvalidValue)
+    assert (try h.set("X-Test", "before${padding}after")) is .Err(.InvalidValue)
+    assert h.get("X-Test")? == .Some("before\t after")
+}

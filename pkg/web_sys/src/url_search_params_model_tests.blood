@@ -1,0 +1,86 @@
+namespace web_sys
+
+// Rebuild the ordered list without sharing the implementation's in-place
+// compaction, index or lookup logic.
+priv fn reference_set(entries: [(str, str)], name: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let replaced = false
+    for pair in entries {
+        if pair.0 != name {
+            out.push(pair.clone())
+        } else if !replaced {
+            out.push((name.clone(), value.clone()))
+            replaced = true
+        }
+    }
+    if !replaced { out.push((name.clone(), value.clone())) }
+    out
+}
+
+priv fn reference_delete(entries: [(str, str)], name: str, value: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in entries {
+        if pair.0 != name || (value is .Some(want) && pair.1 != want) {
+            out.push(pair.clone())
+        }
+    }
+    out
+}
+
+test "URLSearchParams edits match an ordered list before and after indexed replacements" {
+    let keys = ["tag", "filter-name-that-exceeds-inline-storage", "color", "field_7", "new"]
+    let values = ["camp-a", "a value longer than inline storage", "", "camp-b", "München + 東京"]
+    for size in [96u64, 384] {
+        let model: Vec<(str, str)> = []
+        for i in 0..size {
+            model.push(("field_$i", "initial-$i"))
+            if i % 16 == 0 { model.push(("tag", "camp-a")) }
+            if i % 16 == 8 { model.push(("tag", "camp-b")) }
+        }
+        let params = URLSearchParams.from_entries(model)
+        // Warm the index with distinct replacements while retaining duplicate
+        // tags. The first filtered deletion must then invalidate it.
+        for i in 0..72 {
+            let key = "field_$i"
+            let value = values[i % values.len()]
+            params.set(key, value)
+            let updated = reference_set(model, key, value)
+            model = move updated
+            assert params.entries() == model
+        }
+        assert params.replacements.links.is_empty() == (size == 96)
+        for i in 0..120 {
+            let key = keys[i % keys.len()]
+            let value = values[(i / keys.len()) % values.len()]
+            match i % 7 {
+                0 => {
+                    params.delete(key, .Some(value.clone()))
+                    let updated = reference_delete(model, key, .Some(value.clone()))
+                    model = move updated
+                },
+                1 | 3 | 5 => {
+                    params.set(key, value)
+                    let updated = reference_set(model, key, value)
+                    model = move updated
+                },
+                2 => {
+                    params.delete(key)
+                    let updated = reference_delete(model, key, .None)
+                    model = move updated
+                },
+                _ => {
+                    params.append(key, value)
+                    model.push((key.clone(), value.clone()))
+                },
+            }
+            if i == 0 { assert params.replacements.links.is_empty() }
+            assert params.size() == model.len()
+            assert params.entries() == model
+            let expected: Vec<str> = []
+            for pair in model {
+                if pair.0 == key { expected.push(pair.1.clone()) }
+            }
+            assert params.get_all(key) == expected
+        }
+    }
+}

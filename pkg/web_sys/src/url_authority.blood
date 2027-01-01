@@ -1,0 +1,209 @@
+namespace web_sys
+
+priv fn url_authority_default_port(scheme: str) -> Option<u16> {
+    match scheme {
+        "ftp" => .Some(21),
+        "http" | "ws" => .Some(80),
+        "https" | "wss" => .Some(443),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn url_authority_scheme_extra(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+/// Changes the scheme within the same special/non-special class.
+/// Infallible; impossible changes and malformed schemes are ignored.
+pub fn URL.set_protocol(mut url: URL, value: str) {
+    let end = value.len()
+    // Find a short scheme in a large input without normalizing its ignored suffix.
+    // Leave long schemes and long runs of controls to the bulk normalizer.
+    if end > 64 {
+        let started = false
+        let bytes: [u8] = value
+        for i in 0..16 {
+            let b = bytes[i]
+            if b == ':' {
+                end = i
+                break
+            }
+            if b == '\t' || b == '\n' || b == '\r' { continue }
+            let lower = b | 0x20
+            if (lower < 'a' || lower > 'z') && !(started && url_authority_scheme_extra(b)) { return }
+            started = true
+        }
+    }
+    let input = if end < value.len() { url_strip_tabs(value[0..end].clone()) } else { url_strip_tabs(value) }
+    if input.is_empty() { return }
+    let scheme_bytes = std.bytes.Bytes.new()
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == ':' { break }
+        if b >= 'A' && b <= 'Z' {
+            scheme_bytes.push_byte(b + 32)
+        } else if b >= 'a' && b <= 'z' {
+            scheme_bytes.push_byte(b)
+        } else if i > 0 && url_authority_scheme_extra(b) {
+            scheme_bytes.push_byte(b)
+        } else {
+            return
+        }
+    }
+    if scheme_bytes.is_empty() { return }
+    let scheme = scheme_bytes.into_str_lossy()
+    if url_special(scheme) != url_special(url.inner.scheme) { return }
+    if scheme == "file" && (!url.inner.userinfo.is_empty() || url.inner.port.is_some()) { return }
+    if url.inner.scheme == "file" && url.inner.host.is_empty() { return }
+    if url.inner.port == url_authority_default_port(scheme) { url.inner.port = .None }
+    url.inner.scheme = move scheme
+    url.refresh()
+}
+
+priv fn url_authority_can_have_credentials_or_port(url: URL) -> bool {
+    !url.inner.host.is_empty() && url.inner.scheme != "file"
+}
+
+/// Sets the username, percent-encoding it for URL userinfo.
+pub fn URL.set_username(mut url: URL, value: str) {
+    if !url_authority_can_have_credentials_or_port(url) { return }
+    let username = encode_url_part(value, .Userinfo)
+    let password = url.inner.password()
+    url.inner.userinfo = if password.is_empty() { move username } else { "${username}:${password}" }
+    url.refresh()
+}
+
+/// Sets the password, percent-encoding it for URL userinfo.
+pub fn URL.set_password(mut url: URL, value: str) {
+    if !url_authority_can_have_credentials_or_port(url) { return }
+    let password = encode_url_part(value, .Userinfo)
+    let username = url.username()
+    url.inner.userinfo = if password.is_empty() { move username } else { "${username}:${password}" }
+    url.refresh()
+}
+
+// Parse only the initial run of digits after ignoring ASCII tabs and newlines.
+priv fn url_authority_port_prefix(value: str) -> Option<u16> {
+    let bytes: [u8] = value
+    let end = bytes.len()
+    let i: u64 = 0
+    let port: u64 = 0
+    let has_digits = false
+    while i < end {
+        let b = bytes[i]
+        i += 1
+        if b < '0' || b > '9' {
+            if b != '\t' && b != '\n' && b != '\r' { break }
+            i = url_authority_skip_tabs(bytes, i)
+            continue
+        }
+        has_digits = true
+        port = port * 10 + (b - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    if has_digits { .Some(port.to_u16()) } else { .None }
+}
+
+/// Sets a port from its leading decimal digits; an empty input removes it.
+pub fn URL.set_port(mut url: URL, value: str) {
+    if !url_authority_can_have_credentials_or_port(url) { return }
+    if value.is_empty() {
+        url.inner.port = .None
+    } else {
+        let .Some(port) = url_authority_port_prefix(value) else { return }
+        url.inner.port = if url_authority_default_port(url.inner.scheme) == .Some(port) { .None } else { .Some(port) }
+    }
+    url.refresh()
+}
+
+priv const URL_AUTHORITY_TABS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\t\n\r")
+
+priv fn url_authority_skip_tabs(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    let len = bytes.len()
+    let tab = std.simd.u8x16.splat('\t')
+    let lf = std.simd.u8x16.splat('\n')
+    let cr = std.simd.u8x16.splat('\r')
+    // Locate the end of short runs directly; let the byte set scan the longer runs.
+    while i - from < 64 && len - i >= 16 {
+        let block = std.simd.u8x16.load(bytes, i)
+        let kept = ((block != tab) & (block != lf) & (block != cr)).bitmask()
+        if kept != 0 { return i + kept.trailing_zeros().to_u64() }
+        i += 16
+    }
+    if i == len { return i }
+    let b = bytes[i]
+    if b != '\t' && b != '\n' && b != '\r' { return i }
+    URL_AUTHORITY_TABS.find_first_not(bytes, i + 1) ?? len
+}
+
+priv fn url_authority_set_host(mut url: URL, input: str, hostname_only: bool) {
+    if url.opaque_path() { return }
+    let special = url_special(url.inner.scheme)
+    let file = url.inner.scheme == "file"
+    let bytes: [u8] = input
+    let end = bytes.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let bracketed = false
+    let has_port = false
+    let clean = ""
+    while i < end {
+        match bytes[i] {
+            '/' | '?' | '#' => break,
+            '\\' if special => break,
+            '@' => return,
+            ':' if !bracketed => {
+                if hostname_only || file || i == 0 { return }
+                has_port = true
+                break
+            },
+            '[' => bracketed = true,
+            ']' => bracketed = false,
+            '\t' | '\n' | '\r' => {
+                // Copy only UTF-8 spans between ignored ASCII runs.
+                if start < i { clean.push(input[start..i]) }
+                i = url_authority_skip_tabs(bytes, i + 1)
+                start = i
+                continue
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if !clean.is_empty() { clean.push(input[start..i]) }
+    let host: view str = if clean.is_empty() { input[start..i] } else { clean[..] }
+    if host.is_empty() {
+        if has_port { return }
+        if !file && (special || !url.inner.userinfo.is_empty() || url.inner.port.is_some()) { return }
+        url.inner.host = ""
+    } else {
+        // Isolate the hostname for domain, IP, and opaque host parsing.
+        // Use HTTP for file hosts so that drive letters cannot become paths.
+        let scheme = if special { "http" } else { "x" }
+        let .Ok(parsed) = try parse_url("${scheme}://${host}/") else { return }
+        url.inner.host = if file && parsed.host == "localhost" { "" } else { parsed.host.clone() }
+    }
+    url.authority = true
+    if has_port {
+        // A bad port leaves the old port in place after the host has changed.
+        if url_authority_port_prefix(input[i + 1..end]) is .Some(port) {
+            url.inner.port = if url_authority_default_port(url.inner.scheme) == .Some(port) { .None } else { .Some(port) }
+        }
+    }
+    url.refresh()
+}
+
+/// Sets the host and, if its input includes a valid port, the port.
+/// With no valid port in the input, the existing port is preserved.
+/// Infallible; invalid hosts are ignored, and a bad port after a valid host
+/// can leave the host updated with the old port.
+pub fn URL.set_host(mut url: URL, value: str) {
+    url_authority_set_host(mut url, value, false)
+}
+
+/// Sets the host without changing the existing port. A hostname with a port is ignored.
+pub fn URL.set_hostname(mut url: URL, value: str) {
+    url_authority_set_host(mut url, value, true)
+}

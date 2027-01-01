@@ -1,0 +1,16 @@
+namespace web_sys
+
+// Service Workers, Cache.put: validate the key and response metadata before
+// consuming a response. The host owns stream locking, storage and matching.
+pub fn cache_put_allowed(url: str, method: str, response: Response) -> bool {
+    if method != "GET" || response.status == 206 { return false }
+    let .Ok(parsed) = try parse_url(url) else { return false }
+    if (parsed.scheme != "http" && parsed.scheme != "https") || !parsed.userinfo.is_empty() { return false }
+    let .Ok(vary) = try response.headers.get("vary") else { return false }
+    if vary is .Some(fields) {
+        for field in fields.split(",") {
+            if trim_http(field) == "*" { return false }
+        }
+    }
+    true
+}

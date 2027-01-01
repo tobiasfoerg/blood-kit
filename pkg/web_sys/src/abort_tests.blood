@@ -1,0 +1,188 @@
+namespace web_sys
+
+test "abort is one-shot and throw_if_aborted carries the first reason" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let c = scope.controller()
+    defer c.close()
+    let copy = c.signal.clone()
+    assert !copy.aborted()
+    assert copy.reason().is_none()
+    copy.throw_if_aborted()?
+    c.abort("")
+    c.abort("late")
+    assert copy.aborted()
+    assert copy.reason() == .Some("")
+    let failure = try copy.throw_if_aborted()
+    assert failure.is_err()
+    if failure is .Err(error) { assert error.reason == "" }
+    assert AbortSignal.abort().reason() == .Some("AbortError")
+}
+
+test "any takes the first already aborted input in list order" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let c = scope.controller()
+    c.abort("earlier in time")
+    let linked = c.signal.clone()
+    c.close()
+    let result = AbortSignal.any([AbortSignal.any([]), AbortSignal.abort("first"), linked.clone()])
+    let captured = AbortSignal.any([linked, AbortSignal.abort("last")])
+    assert result.reason() == .Some("first")
+    assert captured.reason() == .Some("earlier in time")
+    assert !AbortSignal.any([]).aborted()
+}
+
+test "nested any observes abort order before first read without cancelling siblings" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let a = scope.controller()
+    let b = scope.controller()
+    let other = scope.controller()
+    let a_signal = a.signal.clone()
+    let other_signal = other.signal.clone()
+    let pair = AbortSignal.any([a.signal.clone(), b.signal.clone()])
+    let combined = AbortSignal.any([other.signal.clone(), pair.clone(), pair.clone()])
+    assert !combined.aborted()
+    b.abort("the first cancellation has a long owned reason")
+    b.close()
+    a.abort("second")
+    a.close()
+    assert combined.reason() == .Some("the first cancellation has a long owned reason")
+    assert pair.aborted()
+    assert a_signal.reason() == .Some("second")
+    assert !other_signal.aborted()
+    other.abort()
+    other.close()
+    assert combined.reason() == pair.reason()
+}
+
+test "closing an un-aborted scoped owner leaves other sources live" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let c = scope.controller()
+    let escaped = c.signal.clone()
+    let active = scope.controller()
+    defer active.close()
+    let combined = AbortSignal.any([escaped.clone(), active.signal.clone()])
+    c.close()
+    let replacement = scope.controller()
+    defer replacement.close()
+    replacement.abort("unrelated")
+    assert !escaped.aborted()
+    assert combined.reason().is_none()
+    assert !active.signal.aborted()
+    active.abort("surviving source")
+    assert combined.reason() == .Some("surviving source")
+}
+
+priv fn settled_requests() -> (Request, Request) fails { RequestError, BodyError } {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let c = scope.controller()
+    defer c.close()
+    let original = Request.new("https://example.org/", RequestInit { signal: .Some(c.signal.clone()) })?
+    let inherited = Request.new(original)?
+    let copy = original.try_clone()?
+    let detached = Request.new(original, RequestInit { signal: .Some(AbortSignal.any([])) })?
+    c.abort("client left")
+    assert inherited.signal.reason() == .Some("client left")
+    assert copy.signal.aborted()
+    assert !detached.signal.aborted()
+    let settled = copy.try_clone()?
+    let override = Request.new(detached, RequestInit { signal: .Some(c.signal.clone()) })?
+    (move settled, move override)
+}
+
+test "requests inherit live cancellation, allow overrides and capture settled reasons" {
+    let (settled, override) = settled_requests()?
+    assert settled.signal.reason() == .Some("client left")
+    assert override.signal.reason() == settled.signal.reason()
+}
+
+test "request-linked signals propagate the first abort reason through any and handoffs" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let first = scope.controller()
+    defer first.close()
+    let second = scope.controller()
+    defer second.close()
+    let first_request = Request.new("https://example.org/", RequestInit { signal: .Some(first.signal.clone()) })?
+    let second_request = Request.new("https://example.org/", RequestInit { signal: .Some(second.signal.clone()) })?
+    let combined = AbortSignal.any([first_request.signal.clone(), second_request.signal.clone()])
+    let inherited = Request.new(second_request)?
+    assert !combined.aborted()
+    second.abort("")
+    first.abort("later")
+    let handed_off = first_request.try_clone()?
+    assert combined.reason() == .Some("")
+    assert inherited.signal.reason() == .Some("")
+    assert handed_off.signal.reason() == .Some("later")
+    assert first_request.signal.reason() == .Some("later")
+}
+
+priv fn linked_request_after_close(mut scope: AbortScope) -> (AbortSignal, Request, AbortSignal, Request)
+    fails { RequestError, BodyError } {
+    let owner = scope.controller()
+    defer owner.close()
+    let live = Request.new("https://example.org/", RequestInit { signal: .Some(owner.signal.clone()) })?
+    let combined = AbortSignal.any([live.signal.clone()])
+    owner.abort("handed off")
+    let settled_signal = AbortSignal.any([combined.clone()])
+    let settled_request = live.try_clone()?
+    (combined, live, settled_signal, settled_request)
+}
+
+test "scoped request handoffs retain the first reason after their controller closes" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let (combined, live, settled_signal, settled_request) = linked_request_after_close(mut scope)?
+    assert combined.aborted()
+    assert combined.reason() == .Some("handed off")
+    assert live.signal.aborted()
+    assert live.signal.reason() == .Some("handed off")
+    assert settled_signal.reason() == .Some("handed off")
+    assert settled_request.signal.reason() == .Some("handed off")
+}
+
+test "settled captures survive scope end and escaped live links cannot follow reused slots" {
+    let scope = AbortScope.new()
+    let controller = scope.controller()
+    let linked = controller.signal.clone()
+    controller.abort("preserve this reason")
+    controller.close()
+    let settled = AbortSignal.any([linked.clone()])
+    scope.close()
+    let next_scope = AbortScope.new()
+    defer next_scope.close()
+    let replacement = next_scope.controller()
+    defer replacement.close()
+    replacement.abort("unrelated")
+    assert linked.reason() == .Some("AbortError")
+    assert settled.reason() == .Some("preserve this reason")
+}
+
+test "throw_if_aborted preserves the first long reason across linked sources" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let later = scope.controller()
+    defer later.close()
+    let earlier = scope.controller()
+    defer earlier.close()
+    let combined = AbortSignal.any([later.signal.clone(), earlier.signal.clone()])
+
+    let reason = std.text.repeat("first", 1024)
+    let immediate = AbortSignal.abort(reason)
+    earlier.abort(reason)
+    later.abort(std.text.repeat("second", 1024))
+
+    assert !immediate.timed_out()
+    assert !earlier.signal.timed_out()
+    assert !combined.timed_out()
+    let .Err(error) = try combined.throw_if_aborted() else {
+        assert false
+        return
+    }
+    assert error.reason == reason
+    assert combined.reason() == .Some(reason.clone())
+}

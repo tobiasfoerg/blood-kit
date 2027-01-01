@@ -1,0 +1,763 @@
+// Adapted from web-platform-tests at 268d47fe0e5c674060fc32e088cf956d754715b0:
+// https://github.com/web-platform-tests/wpt/blob/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-static-json.any.js
+// Copyright © web-platform-tests contributors (BSD 3-Clause License).
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice,
+//    this list of conditions and the following disclaimer.
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+// 3. Neither the name of the copyright holder nor the names of its
+//    contributors may be used to endorse or promote products derived from
+//    this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+namespace web_sys
+
+// fetch/api/response/response-static-json.any.js: init defaults and overrides,
+// null-body statuses, string JSON, object JSON, and astral UTF-8 bytes.
+test "Response.json follows WPT initialization and UTF-8 serialization cases" {
+    let response = Response.json("𝌆")?
+    assert response.type_ == .Default
+    assert response.status == 200
+    assert response.status_text.is_empty()
+    assert response.headers.get("content-type")? == .Some("application/json")
+    assert response.bytes()? == [34, 240, 157, 140, 134, 34]
+
+    let override = Headers.new([("content-type", "foo/bar"), ("x-foo", "bar")])?
+    let object = std.json.Value.parse(r#"{"foo":"bar"}"#)?
+    let custom = Response.json(object, ResponseInit { status: 400, status_text: "foo", headers: move override })?
+    assert custom.status == 400
+    assert custom.status_text == "foo"
+    assert custom.headers.get("content-type")? == .Some("foo/bar")
+    assert custom.headers.get("x-foo")? == .Some("bar")
+    assert custom.text()? == r#"{"foo":"bar"}"#
+
+    let statuses: Vec<u16> = [204, 205, 304]
+    for status in statuses {
+        let result = try Response.json("hello world", ResponseInit { status })
+        assert result.err() is .Some(.BodyNotAllowed(_))
+    }
+}
+
+test "Response.json uses JavaScript number spelling at the decimal boundaries" {
+    let numbers: Vec<f64> = [
+        1.0, -0.0, 1e-6, -1.2e-6, 1e-7, 1e20, 1.2345678901234567e20, 1e21, -1e21,
+        1000000000000000100.0, std.f64.from_bits(1), std.f64.MAX,
+        std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY,
+    ]
+    let response = Response.json(numbers)?
+    assert response.text()? == "[1,0,0.000001,-0.0000012,1e-7,100000000000000000000,123456789012345670000,1e+21,-1e+21,1000000000000000100,5e-324,1.7976931348623157e+308,null,null,null]"
+}
+
+@derive(std.Json)
+priv struct ResponseJsonRecord {
+    values: Vec<std.json.Value>,
+}
+
+test "Response.json normalizes nested values, including object keys and exact number lexemes" {
+    let object = std.json.Value.parse(r#"{"z":true,"4294967295":5,"010":10,"4294967294":4,"2":2,"1":1,"0":0,"z":false,"\u0031":9,"-0":0,"a":[null,{"2":"x","1":"y"}]}"#)?
+    let number = std.json.Value.parse("[9007199254740993,1e999,-1e-999,1.000,1e+0006]")?
+    let response = Response.json(ResponseJsonRecord { values: [move object, move number] })?
+    assert response.text()? == r#"{"values":[{"0":0,"1":9,"2":2,"4294967294":4,"z":false,"4294967295":5,"010":10,"-0":0,"a":[null,{"1":"y","2":"x"}]},[9007199254740992,null,0,1,1000000]]}"#
+}
+
+priv struct ResponseJsonRaw {
+    text: str,
+    invalid_byte: bool = false,
+    invalid_at: u64 = 1,
+}
+
+impl std.Json for ResponseJsonRaw {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, value.text)
+        if value.invalid_byte && out.len() > value.invalid_at { out[value.invalid_at] = 255 }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ResponseJsonRaw { text: std.json.raw_value_at(bytes, mut at, 0)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        ResponseJsonRaw { text: std.json.raw_value_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } { ResponseJsonRaw { text: "null" } }
+}
+
+test "Response.json canonicalizes escapes without losing unpaired UTF-16 code units" {
+    let raw = ResponseJsonRaw { text: r#" ["\uD834\uDF06\u007f\u2028\u2029\u0008\u000c\u000a\u000d\u0009\u001F\\\"\/", "\uDF06\uD834", "\uDEAD"] "# }
+    let response = Response.json(raw)?
+    assert response.bytes()? == [
+        91, 34, 240, 157, 140, 134, 127, 226, 128, 168, 226, 128, 169, 92, 98, 92, 102,
+        92, 110, 92, 114, 92, 116, 92, 117, 48, 48, 49, 102, 92, 92, 92, 34, 47, 34,
+        44, 34, 92, 117, 100, 102, 48, 54, 92, 117, 100, 56, 51, 52, 34,
+        44, 34, 92, 117, 100, 101, 97, 100, 34, 93,
+    ]
+    let keys = ResponseJsonRaw { text: r#"{"\uDFFF":1,"\udfff":2,"�":3}"# }
+    assert Response.json(keys)?.text()? == r#"{"\udfff":2,"�":3}"#
+}
+
+test "Response.json handles numeric edge tokens, escaped keys, and streamed surrogates" {
+    let numbers = ResponseJsonRaw { text: "[1e999,-1e999,-1e-999,-0,5e-324,9007199254740993,1]" }
+    assert Response.json(numbers)?.text()? == "[null,null,0,0,5e-324,9007199254740992,1]"
+    assert Response.json_server(numbers)?.text()? == numbers.text
+    let escaped = ResponseJsonRaw { text: r#"{"\u0062":1,"a":2,"\u0041":"\uDEAD"}"# }
+    assert Response.json(escaped)?.text()? == r#"{"b":1,"a":2,"A":"\udead"}"#
+    let surrogate = ResponseJsonRaw { text: r#"[{"a":"\uDEAD","b":1}]"# }
+    assert Response.json(surrogate)?.text()? == r#"[{"a":"\udead","b":1}]"#
+}
+
+test "Response.json validates compact integer arrays at every SIMD boundary" {
+    for alignment in 0..16 {
+        let prefix = "["
+        // Include enough values to use the bulk path. Each additional digit
+        // moves the token under test one position in the vector block.
+        for _ in 0..150 { prefix.push("0,") }
+        prefix.push("1")
+        for _ in 0..alignment { prefix.push("2") }
+        prefix.push(",")
+
+        let compact = "${prefix}0,8999999999999999,21]"
+        assert Response.json(ResponseJsonRaw { text: compact.clone() })?.text()? == compact
+        let wrapped = "{\"values\":$compact}"
+        assert Response.json(ResponseJsonRaw { text: wrapped.clone() })?.text()? == wrapped
+
+        for suffix in ["]", ",1,2222,3,44,55,66666666,77,8]"] {
+            let unrounded = "${prefix}9007199254740993$suffix"
+            assert Response.json(ResponseJsonRaw { text: unrounded })?.text()? == "${prefix}9007199254740992$suffix"
+        }
+
+        let exact = "${prefix}9007199254740991,9007199254740993,-0,-123.45000000,1.250,1e-6,1e-7,1e21,1e999]"
+        let expected = "${prefix}9007199254740991,9007199254740992,0,-123.45,1.25,0.000001,1e-7,1e+21,null]"
+        assert Response.json(ResponseJsonRaw { text: exact.clone() })?.text()? == expected
+        assert Response.json_server(ResponseJsonRaw { text: exact.clone() })?.text()? == exact
+
+        for invalid in ["01,4]", ",4]", "1,]", "0x1]", "1 2]"] {
+            assert (try Response.json(ResponseJsonRaw { text: "$prefix$invalid" })).err() is .Some(.InvalidJson)
+        }
+        let trailing = ResponseJsonRaw { text: "$compact [1]" }
+        assert (try Response.json(trailing)).err() is .Some(.InvalidJson)
+        assert (try Response.json_server(trailing)).err() is .Some(.InvalidJson)
+    }
+}
+
+test "Large typed integer arrays round for Fetch and stay exact for Servers" {
+    let ids: Vec<u64> = []
+    let prefix = "["
+    for _ in 0..150 {
+        ids.push(0)
+        prefix.push("0,")
+    }
+    ids.push(1)
+    assert Response.json(ids)?.text()? == "${prefix}1]"
+    ids.push(9007199254740993)
+    assert Response.json(ids)?.text()? == "${prefix}1,9007199254740992]"
+    assert Response.json_server(ids)?.text()? == "${prefix}1,9007199254740993]"
+}
+
+test "Response.json filters escaped keys before duplicate selection" {
+    let duplicate = ResponseJsonRaw { text: r#"[{"a":1,"\u0061":2}]"# }
+    assert Response.json(duplicate)?.text()? == r#"[{"a":2}]"#
+    let distinct = ResponseJsonRaw { text: r#"[{"a":1,"\u0062":2}]"# }
+    assert Response.json(distinct)?.text()? == r#"[{"a":1,"b":2}]"#
+}
+
+test "Response.json handles sixteen and seventeen field objects" {
+    let counts: Vec<u64> = [16, 17]
+    for count in counts {
+        let object = "{"
+        for i in 0..count {
+            if i > 0 { object = "$object," }
+            object = "$object\"k$i\":$i"
+        }
+        object = "$object}"
+        let raw = "[$object]"
+        assert Response.json(ResponseJsonRaw { text: raw.clone() })?.text()? == raw
+        assert Response.json_server(ResponseJsonRaw { text: raw.clone() })?.text()? == raw
+    }
+}
+
+test "Response.json discards early duplicates, float payloads, and nested values" {
+    let floats = ResponseJsonRaw { text: r#"{"payload":[1e20,1e-7,-0,5e-324,1.000],"other":1,"payload":0}"# }
+    assert Response.json(floats)?.text()? == r#"{"payload":0,"other":1}"#
+    assert Response.json_server(floats)?.text()? == floats.text
+    let nested = ResponseJsonRaw { text: r#"{"outer":[{"payload":[1e20,{"x":2}],"other":1,"payload":0},["a",{"y":1}]]}"# }
+    assert Response.json(nested)?.text()? == r#"{"outer":[{"payload":0,"other":1},["a",{"y":1}]]}"#
+}
+
+test "Response.json keeps braces in strings and near-limit arrays" {
+    let object = ResponseJsonRaw { text: r#"{"a":"{","b":[1,2],"c":"}","d":{"e":"{"}}"# }
+    assert Response.json(object)?.text()? == object.text
+    let array = ResponseJsonRaw { text: r#"["{",[1,2],"}",{"x":"{"}]"# }
+    assert Response.json(array)?.text()? == array.text
+    let at_limit = "true"
+    for _ in 0..std.json.MAX_DEPTH { at_limit = "[$at_limit]" }
+    assert Response.json(ResponseJsonRaw { text: at_limit.clone() })?.text()? == at_limit
+    let too_deep = "[$at_limit]"
+    assert (try Response.json(ResponseJsonRaw { text: too_deep })).err() is .Some(.InvalidJson)
+    let braced = "{\"a\":\"{\"}"
+    for _ in 0..60 { braced = "[$braced]" }
+    assert Response.json(ResponseJsonRaw { text: braced.clone() })?.text()? == braced
+}
+
+// Setup stays outside the budget; per-object key storage would exceed it.
+@budget(max_heap_allocs: 12)
+priv fn render_with_budget(raw: ResponseJsonRaw) fails { ResponseError } {
+    let _ = Response.json(raw)?
+}
+
+priv fn eligible_long_key_rows(count: u64) -> str {
+    let text = "["
+    for r in 0..count {
+        if r > 0 { text = "$text," }
+        text = "$text{"
+        for f in 0..8 {
+            if f > 0 { text = "$text," }
+            text = "$text\"long_eligible_field_name_$f\":\"value_$r\""
+        }
+        text = "$text}"
+    }
+    text = "$text]"
+    text
+}
+
+test "Response.json renders long-key eligible rows without per-object allocations" {
+    let rows = eligible_long_key_rows(16)
+    let raw = ResponseJsonRaw { text: rows.clone() }
+    render_with_budget(raw)?
+    assert Response.json(raw)?.text()? == rows
+}
+
+@budget(max_heap_allocs: 12)
+priv fn render_indexed_rows_with_budget(raw: ResponseJsonRaw) fails { ResponseError } {
+    let _ = Response.json(raw)?
+}
+
+test "Response.json renders small numeric-key rows without per-key allocations" {
+    let rows = "["
+    for i in 0..16 {
+        if i > 0 { rows = "$rows," }
+        rows = "$rows{\"1\":true,\"2\":false,\"b\":\"label\",\"c\":true,\"d\":\"value\"}"
+    }
+    rows = "$rows]"
+    render_indexed_rows_with_budget(ResponseJsonRaw { text: rows.clone() })?
+    let want = "["
+    for i in 0..16 {
+        if i > 0 { want = "$want," }
+        want = "$want{\"1\":true,\"2\":false,\"b\":\"label\",\"c\":true,\"d\":\"value\"}"
+    }
+    want = "$want]"
+    assert Response.json(ResponseJsonRaw { text: rows })?.text()? == want
+}
+
+test "Response.json falls back for disordered indices and preserves index boundaries" {
+    let raw = ResponseJsonRaw {
+        text: r#"[{"4294967295":"ordinary-first","01":"leading-zero","4294967294":"last-index","2":"two","0":"zero","1":"one"}]"#,
+    }
+    assert Response.json(raw)?.text()? ==
+        r#"[{"0":"zero","1":"one","2":"two","4294967294":"last-index","4294967295":"ordinary-first","01":"leading-zero"}]"#
+}
+
+test "Response.json agrees with the cursor on numeric keys across row ordering changes" {
+    for raw in [
+        r#"[{"0":0,"1":1,"4294967294":2,"ordinary":3},{"1":1,"0":0}]"#,
+        r#"[{"name":0,"1":1},{"4294967295":1,"00":2,"-0":3,"0":4}]"#,
+        r#"[{"1":"first","1":"last","0":0},{"1":"plain","\u0031":"escaped","0":0}]"#,
+        r#"[{"outer":[{"2":2,"1":1}],"tail":{"4294967295":0,"4294967294":1}}]"#,
+    ] {
+        let expected = std.bytes.Bytes.new()
+        write_response_json_cursor(mut expected, std.json.Cursor.new(raw))?
+        assert Response.json(ResponseJsonRaw { text: raw.clone() })?.text()? == expected.to_str()?
+    }
+}
+
+test "Response.json root grouping preserves escaped, index, duplicate, and mixed fields" {
+    let raw = ResponseJsonRaw { text: r#"{
+        "z": {"dup":1,"dup":2},
+        "\u0061": [{"x":1,"y":2}],
+        "2": {"1":"first","\u0062":2,"1":"last"},
+        "z": [1,{"x":2}],
+        "c": {"\u0064":[1,2],"9":3,"9":4},
+        "": 0
+    }"# }
+    assert Response.json(raw)?.text()? == r#"{"2":{"1":"last","b":2},"z":[1,{"x":2}],"a":[{"x":1,"y":2}],"c":{"9":4,"d":[1,2]},"":0}"#
+    assert Response.json_server(raw)?.text()? == raw.text
+}
+
+test "Response.json discards a duplicate root payload without per-object allocations" {
+    let rows = eligible_long_key_rows(16)
+    let text = "{\"payload\":$rows,\"other\":1,\"payload\":0}"
+    let raw = ResponseJsonRaw { text: text.clone() }
+    render_with_budget(raw)?
+    assert Response.json(raw)?.text()? == r#"{"payload":0,"other":1}"#
+}
+
+test "Response.json discards fallback rows in a duplicate root payload without per-object allocations" {
+    let rows = "["
+    for i in 0..1024 {
+        if i > 0 { rows.push(",") }
+        rows.push(r#"{"a":[],"a":[]}"#)
+    }
+    rows.push("]")
+    let text = "{\"payload\":$rows,\"other\":1,\"payload\":0}"
+    let raw = ResponseJsonRaw { text: text.clone() }
+    render_with_budget(raw)?
+    assert Response.json(raw)?.text()? == r#"{"payload":0,"other":1}"#
+}
+
+test "Response.json validates escapes in overwritten root values" {
+    for text in [
+        r#"{"payload":"\q","payload":0}"#,
+        r#"{"payload":[{"a":"\u12g4"}],"payload":0}"#,
+        r#"{"payload":[{"\u123":[]}],"payload":0}"#,
+    ] {
+        assert (try Response.json(ResponseJsonRaw { text: text.clone() })).err() is .Some(.InvalidJson)
+    }
+    let text = r#"{"payload":[{"a":"\udfff"}],"payload":0}"#
+    assert Response.json(ResponseJsonRaw { text })?.text()? == r#"{"payload":0}"#
+}
+
+test "Response.json preserves property order through nested fallbacks" {
+    let raw = ResponseJsonRaw { text: r#"[
+        {"z":{"x":1},"a":[2],"z":3},
+        {"outer":{"x":1},"\u0061":2,"tail":[3]},
+        {"b":{"x":1},"a":2,"b":{"y":3},"1":4,"a":5},
+        {"":1,"a":2,"":3},
+        {"\uDFFF":1,"\udfff":2,"�":3}
+    ]"# }
+    assert Response.json(raw)?.text()? == r#"[{"z":3,"a":[2]},{"outer":{"x":1},"a":2,"tail":[3]},{"1":4,"b":{"y":3},"a":5},{"":3,"a":2},{"\udfff":2,"�":3}]"#
+    assert Response.json_server(raw)?.text()? == raw.text
+}
+
+test "Response.json streams nested containers to the depth limit" {
+    let text = r#"{"value":1}"#
+    for _ in 0..60 { text = "[{\"data\":$text}]" }
+    assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == text
+    let at_limit = "true"
+    for _ in 0..std.json.MAX_DEPTH { at_limit = "{\"data\":$at_limit}" }
+    assert Response.json(ResponseJsonRaw { text: at_limit.clone() })?.text()? == at_limit
+    let too_deep = "{\"data\":$at_limit}"
+    assert (try Response.json(ResponseJsonRaw { text: too_deep })).err() is .Some(.InvalidJson)
+    let malformed = ResponseJsonRaw { text: r#"{"a":[1,],"a":2}"# }
+    assert (try Response.json(malformed)).err() is .Some(.InvalidJson)
+}
+
+test "Response.json canonicalizes fallbacks after nested streaming containers" {
+    let wrapped = r#"{"z":1,"2":[3],"z":4,"a":"\uDFFF"}"#
+    let want = r#"{"2":[3],"z":4,"a":"\udfff"}"#
+    for i in 0..32 {
+        if i % 2 == 0 {
+            wrapped = "[$wrapped]"
+            want = "[$want]"
+        } else {
+            wrapped = "{\"data\":$wrapped}"
+            want = "{\"data\":$want}"
+        }
+    }
+    assert Response.json(ResponseJsonRaw { text: wrapped })?.text()? == want
+}
+
+test "Response.json renders alternating fallback objects and arrays near the depth limit" {
+    let text = r#"{"2":2,"1":1}"#
+    let want = r#"{"1":1,"2":2}"#
+    for _ in 0..(std.json.MAX_DEPTH - 1) / 2 {
+        // The escaped duplicate forces fallback after both container spans
+        // have been read. The first value should never be formatted.
+        text = "[{\"keep\":[1e999],\"data\":$text,\"\\u006beep\":-0}]"
+        want = "[{\"keep\":0,\"data\":$want}]"
+    }
+    assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == want
+    assert Response.json_server(ResponseJsonRaw { text: text.clone() })?.text()? == text
+
+    let arrays = r#"{"\u0061":2}"#
+    let canonical = r#"{"a":2}"#
+    for _ in 0..std.json.MAX_DEPTH - 1 {
+        arrays = "[$arrays]"
+        canonical = "[$canonical]"
+    }
+    assert Response.json(ResponseJsonRaw { text: arrays })?.text()? == canonical
+}
+
+test "Response.json handles wide fallback objects with container values on both sides of the limit" {
+    let fields = ""
+    for i in 0..18 {
+        fields.push("\"key_$i\":[{\"plain\":$i}],")
+    }
+    let text = " \n{ $fields \"7\":{\"\\u0032\":2,\"1\":1},\"key_0\":-0 } \n"
+    let rest = fields[fields.find(",\"key_1\"")? + 1..fields.len() - 1]
+    let want = "{\"7\":{\"1\":1,\"2\":2},\"key_0\":0,$rest}"
+    assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == want
+    assert Response.json_server(ResponseJsonRaw { text: text.clone() })?.text()? == text
+    assert (try Response.json(ResponseJsonRaw { text: r#"[{"drop":[{"bad":1,}],"drop":0}]"# }))
+        .err() is .Some(.InvalidJson)
+}
+
+test "Response.json preserves wrapped array output after skipped and reordered fields" {
+    let text = r#"{"outer":{"rows":[
+        {"drop":{"2":[],"1":[]},"b":{"\u0061":[1],"a":[2]},
+         "2":{"2":[3],"1":[4]},"drop":false},
+        {"plain":[{"tag":"{[]}","number":-0}]},
+        {"tail":[{"b":1,"1":2,"b":3},{"x":4},{"\u0062":5,"b":6}]}
+    ]}}"#
+    let want = r#"{"outer":{"rows":[{"2":{"1":[4],"2":[3]},"drop":false,"b":{"a":[2]}},{"plain":[{"tag":"{[]}","number":0}]},{"tail":[{"1":2,"b":3},{"x":4},{"b":6}]}]}}"#
+    let raw = ResponseJsonRaw { text }
+    assert Response.json(raw)?.text()? == want
+    assert Response.json_server(raw)?.text()? == raw.text
+}
+
+test "Response.json rejects malformed late array elements after duplicate keys" {
+    let rows = ""
+    for _ in 0..64 { rows.push(r#"{"a":[],"\u0061":0},{"plain":[true]},"#) }
+    for tail in ["[1,]", r#"{"bad":"\q"}"#, "true false"] {
+        let array = "[$rows$tail]"
+        let wrapped = "{\"outer\":{\"rows\":$array}}"
+        assert (try Response.json(ResponseJsonRaw { text: array })).err() is .Some(.InvalidJson)
+        assert (try Response.json(ResponseJsonRaw { text: wrapped })).err() is .Some(.InvalidJson)
+    }
+}
+
+test "Response.json canonicalizes deep unary items and keeps later sibling containers" {
+    let chain = r#"{"2":2,"\u0031":9,"1":1}"#
+    let want = r#"{"1":1,"2":2}"#
+    for _ in 0..31 {
+        chain = "[{\"nest\":$chain}]"
+        want = "[{\"nest\":$want}]"
+    }
+    let later = r#"[{"nested":{"2":2,"1":1},"\u006eested":0},{"tail":-0}]"#
+    let invalid = "[$chain,$later,[1,]]"
+    assert (try Response.json(ResponseJsonRaw { text: invalid })).err() is .Some(.InvalidJson)
+    let text = "[ $chain,$later,[ { \"\\u006eest\": $chain } ],$chain ]"
+    let later_want = r#"[{"nested":0},{"tail":0}]"#
+    assert Response.json(ResponseJsonRaw { text })?.text()? == "[$want,$later_want,[{\"nest\":$want}],$want]"
+}
+
+@budget(max_heap_allocs: 64)
+priv fn render_deep_chain_with_budget(raw: ResponseJsonRaw) -> str fails { ResponseError, BodyError } {
+    Response.json(raw)?.text()?
+}
+
+test "Response.json renders a deep unary chain without allocating per wrapper" {
+    let text = r#"{"2":2,"1":1}"#
+    let want = r#"{"1":1,"2":2}"#
+    for _ in 0..48 {
+        text = "[{\"nest\":$text}]"
+        want = "[{\"nest\":$want}]"
+    }
+    let raw = ResponseJsonRaw { text: "[$text,null,{}]" }
+    let expected = "[$want,null,{}]"
+    assert render_deep_chain_with_budget(raw)? == expected
+    assert render_deep_chain_with_budget(raw)? == expected
+}
+
+test "Response.json renders eligible deep items after consecutive near misses" {
+    let chain = r#"{"2":2,"1":1}"#
+    let want_chain = r#"{"1":1,"2":2}"#
+    let near = "[$chain,false]"
+    let want_near = "[$want_chain,false]"
+    for _ in 0..16 {
+        chain = "[{\"nest\":$chain}]"
+        want_chain = "[{\"nest\":$want_chain}]"
+        near = "[{\"nest\":$near}]"
+        want_near = "[{\"nest\":$want_near}]"
+    }
+    let text = "[$chain"
+    let want = "[$want_chain"
+    for _ in 0..9 {
+        text.push(",$near")
+        want.push(",$want_near")
+    }
+    for _ in 0..8 {
+        text.push(",$chain")
+        want.push(",$want_chain")
+    }
+    text.push("]")
+    want.push("]")
+    let raw = ResponseJsonRaw { text }
+    assert Response.json(raw)?.text()? == want
+    assert Response.json(raw)?.text()? == want
+}
+
+test "Response.json enforces maximum depth for compact and whitespace-padded unary items" {
+    let compact = r#"{"2":2,"1":1}"#
+    let spaced = "{ \"2\" : 2, \"1\" : 1 }"
+    let want = r#"{"1":1,"2":2}"#
+    for _ in 0..(std.json.MAX_DEPTH - 2) / 2 {
+        compact = "[{\"nest\":$compact}]"
+        spaced = "[ { \"nest\" : $spaced } ]"
+        want = "[{\"nest\":$want}]"
+    }
+    for text in ["[$compact]", " [ \n$compact \t ] ", " [ \n$spaced \t ] "] {
+        assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == "[$want]"
+        assert (try Response.json(ResponseJsonRaw { text: "[$text]" })).err() is .Some(.InvalidJson)
+    }
+}
+
+test "Response.json falls back when a validated deep item exceeds the probe prefix" {
+    let payload = ""
+    for _ in 0..1200 { payload.push("x") }
+    let text = "{\"2\":\"$payload\",\"1\":true,\"2\":false}"
+    let want = r#"{"1":true,"2":false}"#
+    for _ in 0..20 {
+        text = "[{\"nest\":$text}]"
+        want = "[{\"nest\":$want}]"
+    }
+    assert Response.json(ResponseJsonRaw { text: "[$text]" })?.text()? == "[$want]"
+}
+
+test "Response.json rejects malformed custom Json output before applying init" {
+    let result = try Response.json(ResponseJsonRaw { text: "{} []" }, ResponseInit { status: 199 })
+    assert result.err() is .Some(.InvalidJson)
+    let invalid = ResponseJsonRaw { text: "\"a\"", invalid_byte: true }
+    assert (try Response.json(invalid)).err() is .Some(.InvalidJson)
+    let text = "a"
+    for _i in 0..10 { text = "${text}${text}" }
+    assert Response.json(text)?.text()? == "\"${text}\""
+    let large = ResponseJsonRaw { text: "\"${text}\"", invalid_byte: true }
+    assert (try Response.json(large)).err() is .Some(.InvalidJson)
+}
+
+@derive(std.Json)
+priv struct ServerIdentifiers {
+    signed: Vec<i64>,
+    unsigned: Vec<u64>,
+}
+
+test "Server JSON preserves exact typed identifiers while Fetch uses JavaScript numbers" {
+    let id: i64 = 9007199254740993
+    let request = Request.new_server("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Text("9007199254740993"),
+    })?
+    let parsed = request.json<i64>()?
+    assert parsed == id
+    assert Response.json_server(parsed)?.text()? == "9007199254740993"
+    assert Response.json(parsed)?.text()? == "9007199254740992"
+    let integral: f64 = 1.0
+    assert Response.json_server(integral)?.text()? == "1.0"
+    assert Response.json(integral)?.text()? == "1"
+    let record = ServerIdentifiers {
+        signed: [std.i64.MIN, -id, id, std.i64.MAX],
+        unsigned: [0, std.u64.MAX],
+    }
+    let records: Vec<ServerIdentifiers> = [move record]
+    let response = Response.json_server(records)?
+    assert response.headers.get("content-type")? == .Some("application/json")
+    assert response.text()? == r#"[{"signed":[-9223372036854775808,-9007199254740993,9007199254740993,9223372036854775807],"unsigned":[0,18446744073709551615]}]"#
+}
+
+test "Server JSON validates custom writer bytes without parsing numeric tokens as doubles" {
+    let raw = r#"{"nested":[9007199254740993,18446744073709551615,9007199254740993.25,1e999],"text":"9007199254740993"}"#
+    assert Response.json_server(ResponseJsonRaw { text: raw.clone() })?.text()? == raw
+    let long = "[$raw,$raw,$raw]"
+    assert long.len() > 256
+    assert Response.json_server(ResponseJsonRaw { text: long.clone() })?.text()? == long
+    for text in [raw, long] {
+        assert (try Response.json_server(ResponseJsonRaw { text: text.clone(), invalid_byte: true })).err() is .Some(.InvalidJson)
+    }
+    for text in ["", "false true", "[01]", "[1e]", r#"{"a":[1,]}"#, r#"{"k":"\q"}"#] {
+        assert (try Response.json_server(ResponseJsonRaw { text: text.clone() })).err() is .Some(.InvalidJson)
+    }
+}
+
+test "Response.json preserves escapes across UTF-8 and EOF boundaries" {
+    let roundtrip = [
+        "\"\"", "\"a\"", "\"é\"", "\"漢\"", "\"𝌆\"",
+        r#""\n""#, r#""\na""#, r#""a\\""#, r#""\n漢""#, r#""é\n""#, r#""漢\n""#,
+    ]
+    for text in roundtrip {
+        assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == text
+    }
+    let long = ""
+    for _ in 0..130 { long.push("漢") }
+    let raw = "\"\\n${long}\\uDF06\\uDEAD\\uD834\\u001F\\/\\\"\\\\é\""
+    let want = "\"\\n${long}\\udf06\\udead\\ud834\\u001f/\\\"\\\\é\""
+    assert Response.json(ResponseJsonRaw { text: raw })?.text()? == want
+    assert Response.json(ResponseJsonRaw { text: r#""\uD834\uDF06""# })?.text()? == "\"𝌆\""
+    assert Response.json(ResponseJsonRaw { text: r#""\u0041""# })?.text()? == "\"A\""
+    let del_bytes = std.bytes.Bytes.new()
+    del_bytes.push_byte('"')
+    del_bytes.push_byte(127)
+    del_bytes.push_byte('"')
+    let del = del_bytes.to_str()?
+    assert Response.json(ResponseJsonRaw { text: r#""\u007F""# })?.text()? == del
+    assert Response.json(ResponseJsonRaw { text: del.clone() })?.text()? == del
+    let sep_bytes = std.bytes.Bytes.new()
+    sep_bytes.push_byte('"')
+    sep_bytes.push_bytes(b"\xe2\x80\xa8")
+    sep_bytes.push_byte('"')
+    let sep = sep_bytes.to_str()?
+    assert Response.json(ResponseJsonRaw { text: r#""\u2028""# })?.text()? == sep
+    assert Response.json(ResponseJsonRaw { text: sep.clone() })?.text()? == sep
+}
+
+test "Response.json canonicalizes long Unicode and escaped object keys" {
+    let key = ""
+    for _ in 0..130 { key.push("漢") }
+    let raw = "{\"${key}\\n\\uDFFF\\u0041\":\"v\"}"
+    let want = "{\"${key}\\n\\udfffA\":\"v\"}"
+    assert Response.json(ResponseJsonRaw { text: raw })?.text()? == want
+}
+
+test "Response.json copies unescaped strings across the fast-path threshold" {
+    let lengths: Vec<u64> = [31, 32, 33]
+    for len in lengths {
+        let text = ""
+        for _ in 0..len { text.push("a") }
+        assert Response.json(text.clone())?.text()? == "\"${text}\""
+        assert Response.json(ResponseJsonRaw { text: "\"${text}\"" })?.text()? == "\"${text}\""
+    }
+    let ascii = ""
+    for _ in 0..257 { ascii.push("a") }
+    assert Response.json(ascii.clone())?.text()? == "\"${ascii}\""
+    assert Response.json(ResponseJsonRaw { text: "\"${ascii}\"" })?.text()? == "\"${ascii}\""
+    let unicode = ""
+    for _ in 0..64 { unicode.push("é漢𝌆") }
+    assert Response.json(unicode.clone())?.text()? == "\"${unicode}\""
+    assert Response.json(ResponseJsonRaw { text: "\"${unicode}\"" })?.text()? == "\"${unicode}\""
+    let del_bytes = std.bytes.Bytes.new()
+    for _ in 0..31 { del_bytes.push_byte('a') }
+    del_bytes.push_byte(127)
+    for _ in 0..31 { del_bytes.push_byte('b') }
+    let del = del_bytes.to_str()?
+    let del_doc = "\"${del}\""
+    assert Response.json(del.clone())?.text()? == del_doc
+    assert Response.json(ResponseJsonRaw { text: del_doc.clone() })?.text()? == del_doc
+}
+
+test "Response.json preserves escapes at block boundaries and near EOF" {
+    let offsets: Vec<u64> = [0, 15, 16, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 130, 200, 258]
+    let total: u64 = 260
+    for at in offsets {
+        let raw = "\""
+        for _ in 0..at { raw.push("a") }
+        raw.push("\\n")
+        for _ in 0..(total - at - 2) { raw.push("b") }
+        raw.push("\"")
+        assert Response.json(ResponseJsonRaw { text: raw.clone() })?.text()? == raw
+        let typed = ""
+        for _ in 0..at { typed.push("a") }
+        typed.push("\n")
+        for _ in 0..(total - at - 2) { typed.push("b") }
+        assert Response.json(typed)?.text()? == raw
+    }
+}
+
+test "Response.json validates compact string arrays across every SIMD boundary" {
+    let prefix = "["
+    for _ in 0..36 { prefix.push("\"abc\",") }
+    let payload = ""
+    let tail = ""
+    for _ in 0..31 { tail.push("y") }
+    for _ in 0..64 {
+        let text = "$prefix\"$payload\",\"\",\"é漢𝌆,{}[]\",\"\"]"
+        let raw = ResponseJsonRaw { text: text.clone() }
+        assert Response.json(raw)?.text()? == text
+        assert Response.json_server(raw)?.text()? == text
+
+        for suffix in [r#"","",]"#, r#"" "x"]"#, r#"",""x"]"#, r#"",,"x"]"#,
+            r#"","x" ] []"#, "\t\"]", r#"","\q"]"#, r#"","x]"#] {
+            let invalid = ResponseJsonRaw { text: "$prefix\"$payload$suffix" }
+            assert (try Response.json(invalid)).err() is .Some(.InvalidJson)
+            assert (try Response.json_server(invalid)).err() is .Some(.InvalidJson)
+        }
+        let joined = "$prefix\"$payload\",\"$tail\"]"
+        assert Response.json(ResponseJsonRaw { text: joined.clone() })?.text()? == joined
+        let missing_comma = ResponseJsonRaw { text: "$prefix\"$payload\"\"$tail\"]" }
+        assert (try Response.json(missing_comma)).err() is .Some(.InvalidJson)
+        payload.push("x")
+        tail.push("y")
+    }
+}
+
+test "Response.json preserves typed string lists and canonicalizes ineligible custom arrays" {
+    let values: Vec<str> = []
+    let compact = "["
+    for i in 0..64 {
+        if i > 0 { compact.push(",") }
+        values.push("é漢𝌆,{}[] $i")
+        compact.push("\"é漢𝌆,{}[] $i\"")
+    }
+    let result = "$compact]"
+    assert checked_document(result, false)?.is_none()
+    assert Response.json(values)?.text()? == result
+    assert Response.json_server(values)?.text()? == result
+
+    let spaced = "$compact, \" padded \"]"
+    let escaped = "$compact, \"\\u0041\\/\\uDEAD\"]"
+    let mixed = "$compact,{\"z\":-0,\"2\":1},null]"
+    assert Response.json(ResponseJsonRaw { text: spaced.clone() })?.text()? == "$compact,\" padded \"]"
+    assert Response.json(ResponseJsonRaw { text: escaped.clone() })?.text()? == "$compact,\"A/\\udead\"]"
+    assert Response.json(ResponseJsonRaw { text: mixed.clone() })?.text()? == "$compact,{\"2\":1,\"z\":0},null]"
+    for text in [spaced, escaped, mixed] {
+        let raw = ResponseJsonRaw { text: text.clone() }
+        assert Response.json_server(raw)?.text()? == text
+    }
+
+    for invalid_at in [2u64, 33, 65, 256, result.len() - 3] {
+        let invalid = ResponseJsonRaw { text: result.clone(), invalid_byte: true, invalid_at }
+        assert (try Response.json(invalid)).err() is .Some(.InvalidJson)
+        assert (try Response.json_server(invalid)).err() is .Some(.InvalidJson)
+    }
+}
+
+test "Response.json handles sparse string arrays with late escapes and mixed elements" {
+    for width in [63u64, 64, 65, 93, 125, 509] {
+        let label = ""
+        for _ in 0..width { label.push("x") }
+        let prefix = "[\"label\","
+        for _ in 0..20 { prefix.push("\"$label\",") }
+        let compact = "$prefix\"$label\"]"
+        let escaped = "$prefix\"\\n$label\",\"\\u0041$label\"]"
+        let mixed = "$prefix{\"z\":-0,\"2\":1},null,\"$label\"]"
+        assert checked_document(compact, false)?.is_some()
+        assert Response.json(ResponseJsonRaw { text: compact.clone() })?.text()? == compact
+        assert Response.json(ResponseJsonRaw { text: escaped.clone() })?.text()? == "$prefix\"\\n$label\",\"A$label\"]"
+        assert Response.json(ResponseJsonRaw { text: mixed.clone() })?.text()? == "$prefix{\"2\":1,\"z\":0},null,\"$label\"]"
+        assert Response.json_server(ResponseJsonRaw { text: escaped.clone() })?.text()? == escaped
+        assert Response.json_server(ResponseJsonRaw { text: mixed.clone() })?.text()? == mixed
+    }
+}
+
+test "Response.json bounds string runs where the two scans meet" {
+    let prefix = "["
+    let suffix = ""
+    for _ in 0..34 {
+        prefix.push("\"head\",")
+        suffix.push(",\"tail\"")
+    }
+    for width in [31u64, 32, 33, 64, 90] {
+        let label = ""
+        for _ in 0..width { label.push("x") }
+        let pad = ""
+        for _ in 0..32 {
+            let text = "$prefix\"$pad\",\"$label\"$suffix]"
+            assert checked_document(text, false)?.is_none() == (width <= 32)
+            assert Response.json(ResponseJsonRaw { text: text.clone() })?.text()? == text
+            pad.push("y")
+        }
+    }
+}
+
+test "Response.json falls back for late outliers before a long compact suffix" {
+    let prefix = "["
+    let suffix = ""
+    for _ in 0..256 { prefix.push("\"head\",") }
+    for _ in 0..128 { suffix.push(",\"tail\"") }
+    let escaped = "$prefix\"\\u0041\"$suffix]"
+    let mixed = "$prefix{\"z\":-0,\"2\":null},1e+1,[true]$suffix]"
+    assert Response.json(ResponseJsonRaw { text: escaped.clone() })?.text()? == "$prefix\"A\"$suffix]"
+    assert Response.json(ResponseJsonRaw { text: mixed.clone() })?.text()? == "$prefix{\"2\":null,\"z\":0},10,[true]$suffix]"
+    assert Response.json_server(ResponseJsonRaw { text: escaped.clone() })?.text()? == escaped
+    assert Response.json_server(ResponseJsonRaw { text: mixed.clone() })?.text()? == mixed
+}

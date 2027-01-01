@@ -1,0 +1,364 @@
+namespace web_sys
+
+test "the about client referrer sentinel ignores query and fragment" {
+    let req = Request.new("https://example.org/", RequestInit {
+        referrer: .Some("ABOUT:client?query#fragment"),
+    })?
+    assert req.referrer == "about:client"
+    assert Request.new(req, RequestInit { referrer: .Some("") })?.referrer == ""
+}
+
+test "request validation precedes transfer of an already used input" {
+    let req = Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Text("consumed"),
+    })?
+    let _ = req.bytes()?
+    assert (try Request.new(req, RequestInit { method: .Some("GET") })).err() is .Some(.BodyNotAllowed)
+    assert (try Request.new(req, RequestInit { method: .Some("TRACE") })).err() is .Some(.InvalidMethod)
+    assert (try Request.new(req)).err() is .Some(.BodyUsed)
+}
+
+test "request sanitization applies guards to each header line before combining" {
+    let headers = Headers.new([
+        ("Accept", "text/plain"), ("Accept", "bad:value"),
+        ("Accept-Language", "en"), ("Accept-Language", "de"),
+    ])?
+    let original = Request.new("https://example.org/", RequestInit {
+        headers: .Some(Headers.new([("Accept", "text/html")])?),
+    })?
+    let req = Request.new(original, RequestInit {
+        mode: .Some(.NoCors), headers: .Some(move headers),
+    })?
+    assert req.headers.get("accept")? == .Some("text/plain")
+    assert req.headers.get("accept-language")? == .Some("en, de")
+    assert original.headers.get("accept")? == .Some("text/html")
+}
+
+test "new requests reset destination while clones preserve incoming metadata" {
+    let incoming = Request {
+        url: "https://example.org/", destination: "document", mode: .Navigate,
+        is_reload_navigation: true, referrer: "https://example.org/source",
+        referrer_policy: .Origin,
+    }
+    let copy = incoming.try_clone()?
+    assert copy.destination == "document"
+    let created = Request.new(incoming)?
+    assert created.destination.is_empty()
+    assert created.is_reload_navigation
+    assert created.mode == .Navigate
+    let changed = Request.new(incoming, RequestInit { keepalive: .Some(false) })?
+    assert !changed.is_reload_navigation
+    assert changed.mode == .SameOrigin
+    assert changed.referrer == "about:client"
+    assert changed.referrer_policy == .Default
+}
+
+test "request validates credentials, methods, cache mode and GET bodies" {
+    let url = "https://example.org/"
+    assert (try Request.new("https://user@example.org/")).err() is .Some(.InvalidUrl)
+    assert (try Request.new(url, RequestInit { method: .Some("tRaCk") })).err() is .Some(.InvalidMethod)
+    assert (try Request.new(url, RequestInit { cache: .Some(.OnlyIfCached) })).err() is .Some(.InvalidCache)
+    assert (try Request.new(url, RequestInit { body: .Bytes([]) })).err() is .Some(.BodyNotAllowed)
+    assert Request.new(url, RequestInit { method: .Some("patch") })?.method == "patch"
+}
+
+test "portable Request construction restores Fetch guards even for privileged inputs" {
+    let source = Request.new_server("https://example.test/", RequestInit {
+        headers: .Some(Headers.new([("Cookie", "a=1"), ("X-Test", "one")])?),
+    })?
+    let unchanged = Request.new(source)?
+    assert unchanged.headers.get("cookie")? == .Some("a=1")
+    unchanged.headers.set("cookie", "b=2")?
+    assert unchanged.headers.get("cookie")? == .Some("a=1")
+    let changed = Request.new(source, RequestInit { redirect: .Some(.Manual) })?
+    assert !changed.headers.has("cookie")?
+    assert changed.headers.get("x-test")? == .Some("one")
+    let limited = Request.new(source, RequestInit { mode: .Some(.NoCors) })?
+    assert limited.headers.entries().is_empty()
+    assert (try Request.new(source, RequestInit { mode: .Some(.Navigate) })).err() is .Some(.InvalidMode)
+    assert (try Request.new(source, RequestInit { cache: .Some(.OnlyIfCached) })).err() is .Some(.InvalidCache)
+    assert source.headers.get("cookie")? == .Some("a=1")
+}
+
+test "Fetch method normalization is independent of constructor validation" {
+    for pair in [("pUt", "PUT"), ("delete", "DELETE"), ("patch", "patch"), ("pUrGe", "pUrGe")] {
+        assert normalize_method(pair.0) == pair.1
+        assert Request.new("https://example.test/", RequestInit { method: .Some(pair.0.clone()) })?.method == pair.1
+    }
+    for method in ["tRaCe", "CONNECT", "track", "bad method", ""] {
+        assert (try Request.new("https://example.test/", RequestInit { method: .Some(method.clone()) })).err() is .Some(.InvalidMethod)
+    }
+}
+
+test "failed request construction leaves the original body available for transfer" {
+    let original = Request.new("https://example.org/", RequestInit {
+        method: .Some("post"), body: .Text("original"),
+    })?
+    assert original.method == "POST"
+    assert (try Request.new(original, RequestInit {
+        method: .Some("head"), headers: .Some(Headers.new()?),
+    })).err() is .Some(.BodyNotAllowed)
+    assert !original.body_used()
+    let copy = original.try_clone()?
+    let inherited = Request.new(original, RequestInit { headers: .Some(Headers.new()?) })?
+    assert inherited.headers.entries().is_empty()
+    assert original.headers.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert original.body_used()
+    assert (try Request.new(original)).err() is .Some(.BodyUsed)
+    assert copy.text()? == "original"
+    assert inherited.text()? == "original"
+    let replaced = Request.new(original, RequestInit { body: .Text("replacement") })?
+    assert replaced.text()? == "replacement"
+}
+
+test "request init updates metadata while omitted options inherit on copy and clone" {
+    let base = Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Text("data"),
+        referrer: .Some("https://example.org/source"),
+        referrer_policy: .Some(.StrictOrigin),
+        credentials: .Some(.Include), cache: .Some(.ForceCache),
+        redirect: .Some(.Manual), integrity: .Some("sha256-base"),
+        keepalive: .Some(true), priority: .Some(.High),
+    })?
+    let inherited = Request.new(base.try_clone()?)?
+    let changed = Request.new(base, RequestInit {
+        referrer_policy: .Some(.SameOrigin),
+        credentials: .Some(.Omit), cache: .Some(.Reload),
+        redirect: .Some(.Error), integrity: .Some("sha256-next"),
+        keepalive: .Some(false), priority: .Some(.Low),
+        signal: .Some(AbortSignal.any([])),
+    })?
+    assert changed.method == "POST"
+    assert changed.referrer_policy == .SameOrigin
+    assert changed.credentials == .Omit
+    assert changed.cache == .Reload
+    assert changed.redirect == .Error
+    assert changed.integrity == "sha256-next"
+    assert !changed.keepalive
+    assert changed.priority == .Low
+    assert changed.referrer == "about:client"
+    let copy = changed.try_clone()?
+    assert copy.redirect == .Error
+    assert copy.cache == .Reload
+    assert copy.priority == .Low
+    assert copy.integrity == "sha256-next"
+    assert copy.referrer_policy == .SameOrigin
+    assert copy.text()? == "data"
+    assert changed.text()? == "data"
+    assert inherited.redirect == .Manual
+    assert inherited.priority == .Auto
+    assert inherited.cache == .ForceCache
+    assert inherited.referrer == "https://example.org/source"
+    assert inherited.referrer_policy == .StrictOrigin
+}
+
+test "Server edits preserve Cookie on init overrides without weakening browser and no-cors guards" {
+    let headers = Headers.new([("Cookie", "lang=en"), ("Accept-Encoding", "gzip")])?
+    headers.freeze()
+    let incoming = Request { inherited_credentials: true, url: "https://example.org/", headers: move headers }
+    let edited = Request.new_server(incoming, RequestInit { redirect: .Some(.Manual) })?
+    assert edited.headers.get("cookie")? == .Some("lang=en")
+    assert edited.headers.get("accept-encoding")? == .Some("gzip")
+    assert edited.should_omit_credential("cookie")
+    edited.headers.append("Cookie", "view=small")?
+    assert edited.should_omit_credential("cookie")
+    edited.headers.set("Cookie", "lang=es")?
+    assert !edited.should_omit_credential("cookie")
+    assert !edited.try_clone()?.should_omit_credential("cookie")
+    assert !Request.new_server(edited, RequestInit { redirect: .Some(.Error) })?.should_omit_credential("cookie")
+    assert edited.headers.get("cookie")? == .Some("lang=es")
+    edited.headers.delete("cookie")?
+    assert !edited.headers.has("cookie")?
+    assert (try incoming.headers.delete("cookie")) is .Err(.Immutable)
+    assert incoming.headers.get("cookie")? == .Some("lang=en")
+    let explicit = Request.new_server(incoming, RequestInit {
+        headers: .Some(Headers.new([("Cookie", "lang=es")])?),
+    })?
+    assert explicit.headers.has("cookie")?
+    assert explicit.headers.get("cookie")? == .Some("lang=es")
+    assert !explicit.headers.has("accept-encoding")?
+    assert !explicit.should_omit_credential("cookie")
+    let cleared = Request.new_server(incoming, RequestInit { headers: .Some(Headers.new()?) })?
+    assert !cleared.headers.has("cookie")?
+    assert !cleared.should_omit_credential("cookie")
+    let server = Request.new_server(incoming, RequestInit { mode: .Some(.NoCors), method: .Some("PUT") })?
+    assert server.headers.has("cookie")?
+    let limited = Request.new(incoming.url, RequestInit { mode: .Some(.NoCors) })?
+    limited.headers.append("cookie", "lang=en")?
+    assert !limited.headers.has("cookie")?
+    let browser = Request.new(incoming.url, RequestInit { headers: .Some(incoming.headers.clone()) })?
+    assert !browser.headers.has("cookie")?
+    let fresh = Request.new_server("https://elsewhere.test/")?
+    assert fresh.headers.entries().is_empty()
+}
+
+test "only-if-cached accepts same-origin mode and rejects incompatible modes" {
+    let url = "https://example.org/"
+    let cached = Request.new(url, RequestInit {
+        method: .Some("POST"), mode: .Some(.SameOrigin),
+        cache: .Some(.OnlyIfCached),
+    })?
+    assert cached.cache == .OnlyIfCached
+    assert cached.mode == .SameOrigin
+    assert Request.new(cached, RequestInit {})?.cache == .OnlyIfCached
+    assert (try Request.new(cached, RequestInit {
+        mode: .Some(.NoCors),
+    })).err() is .Some(.InvalidCache)
+    let navigation = Request { url: url, mode: .Navigate }
+    let normalized = Request.new(navigation, RequestInit {
+        cache: .Some(.OnlyIfCached),
+    })?
+    assert normalized.mode == .SameOrigin
+    assert normalized.cache == .OnlyIfCached
+}
+
+test "body replacement leaves the input readable and preserves content type rules" {
+    let url = "https://example.org/"
+    let original = Request.new(url, RequestInit {
+        method: .Some("POST"), body: .Text("original"),
+        headers: .Some(Headers.new([("Content-Type", "application/custom")])?),
+    })?
+    let replaced = Request.new(original, RequestInit { body: .Text("replacement") })?
+    assert replaced.text()? == "replacement"
+    assert replaced.headers.get("content-type")? == .Some("application/custom")
+    assert !original.body_used()
+    assert original.text()? == "original"
+    let plain = Request.new(url, RequestInit {
+        method: .Some("POST"), body: .Bytes([]),
+    })?
+    let typed = Request.new(plain, RequestInit { body: .Text("") })?
+    assert typed.headers.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    let live = upload(.Some(.Half), .Cors, false)?
+    let buffered = Request.new(live, RequestInit {
+        mode: .Some(.NoCors), body: .Text("buffered"),
+    })?
+    assert buffered.text()? == "buffered"
+    assert !live.body_used()
+    assert (try live.bytes()) is .Err(.LiveBody)
+    assert (try Request.new(url, RequestInit {
+        method: .Some("HEAD"), body: .Text(""),
+    })).err() is .Some(.BodyNotAllowed)
+}
+
+test "request init empty headers replaces inherited headers without changing the input" {
+    let original = Request.new("https://example.org/", RequestInit {
+        headers: .Some(Headers.new([("X-Test", "one")])?),
+    })?
+    let replaced = Request.new(original, RequestInit {
+        headers: .Some(Headers.new([("X-Other", "two")])?),
+    })?
+    assert !replaced.headers.has("x-test")?
+    assert replaced.headers.get("x-other")? == .Some("two")
+    let cleared = Request.new(original, RequestInit {
+        headers: .Some(Headers.new()?),
+    })?
+    assert cleared.headers.entries().is_empty()
+    assert original.headers.get("x-test")? == .Some("one")
+    assert Request.new(original)?.headers.get("x-test")? == .Some("one")
+}
+
+test "request header replacement does not allocate for discarded headers" {
+    let value = std.text.repeat("v", 65536)
+    let original = Request.new_server("https://example.org/", RequestInit {
+        headers: .Some(Headers.new([("X-Large", value.clone())])?),
+    })?
+    let fresh = Headers.new([("Accept", "text/plain")])?
+    let before = std.perf.heap_bytes()
+    let replaced = Request.new_server(original, RequestInit { headers: .Some(move fresh) })?
+    assert std.perf.heap_bytes() - before < value.len()
+    assert replaced.headers.get("accept")? == .Some("text/plain")
+    assert !replaced.headers.has("x-large")?
+    assert original.headers.get("x-large")? == .Some(value)
+}
+
+test "request constructor validation follows Fetch step order" {
+    let url = "https://example.org/"
+    assert (try Request.new(url, RequestInit {
+        method: .Some("TRACE"), cache: .Some(.OnlyIfCached),
+    })).err() is .Some(.InvalidCache)
+    assert (try Request.new(url, RequestInit {
+        referrer: .Some("not a url"), mode: .Some(.Navigate),
+    })).err() is .Some(.InvalidReferrer)
+    assert (try Request.new(url, RequestInit {
+        method: .Some("TRACE"), mode: .Some(.Navigate),
+    })).err() is .Some(.InvalidMode)
+    assert (try Request.new(url, RequestInit {
+        method: .Some("PATCH"), mode: .Some(.NoCors),
+    })).err() is .Some(.InvalidMethod)
+}
+
+test "opaque referrers collapse to the client sentinel and URLs stay serialized" {
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("about:blank"),
+    })?.referrer == "about:client"
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("about:srcdoc"),
+    })?.referrer == "about:client"
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("data:text/plain,referrer"),
+    })?.referrer == "about:client"
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("blob:null/id"),
+    })?.referrer == "about:client"
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("blob:https://example.org/id"),
+    })?.referrer == "blob:https://example.org/id"
+    assert Request.new("https://example.org/", RequestInit {
+        referrer: .Some("https://example.org/path?q=1"),
+    })?.referrer == "https://example.org/path?q=1"
+}
+
+test "materialized streams retain Fetch source semantics through copies and transfers" {
+    let stream = Response.new(.Text("sample"))?.text_stream()?
+    let parent = Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Stream(move stream), duplex: .Some(.Half),
+    })?
+    let copy = parent.try_clone()?
+    let transferred = Request.new(copy)?
+    assert copy.body_used()
+    assert (try Request.new(parent, RequestInit { mode: .Some(.NoCors) })).err() is .Some(.InvalidMode)
+    assert (try Request.new(transferred, RequestInit { mode: .Some(.NoCors) })).err() is .Some(.InvalidMode)
+    assert !parent.body_used() && !transferred.body_used()
+    let replaced = Request.new(parent, RequestInit { mode: .Some(.NoCors), body: .Text("ordinary") })?
+    assert replaced.text()? == "ordinary"
+    assert parent.text()? == "sample"
+    assert Request.new_server(transferred, RequestInit { mode: .Some(.NoCors) })?.text()? == "sample"
+    let normal = Request.new("https://example.org/", RequestInit { method: .Some("POST"), body: .Text("normal") })?
+    let proxy = Request.new(normal)?
+    assert Request.new(proxy, RequestInit { mode: .Some(.NoCors) })?.text()? == "normal"
+}
+
+test "cors stream uploads succeed and can disable inherited keepalive" {
+    assert upload(.Some(.Half), .Cors, false)?.mode == .Cors
+    let parent = Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), keepalive: .Some(true),
+    })?
+    let streamed = Request.new(parent, RequestInit {
+        body: .Stream(ReadableStream.new()), duplex: .Some(.Half),
+        mode: .Some(.Cors), keepalive: .Some(false),
+    })?
+    assert !streamed.keepalive
+    assert streamed.mode == .Cors
+}
+
+priv fn upload(duplex: Option<RequestDuplex>, mode: RequestMode, keepalive: bool) -> Request fails { RequestError } {
+    Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Stream(ReadableStream.new()),
+        duplex, mode: .Some(mode), keepalive: .Some(keepalive),
+    })?
+}
+
+test "stream uploads require duplex half, a compatible mode and no keepalive" {
+    assert (try upload(.None, .Cors, false)).err() is .Some(.BodyNotAllowed)
+    assert (try upload(.Some(.Half), .Cors, true)).err() is .Some(.BodyNotAllowed)
+    assert (try upload(.Some(.Half), .NoCors, false)).err() is .Some(.InvalidMode)
+    let req = upload(.Some(.Half), .SameOrigin, false)?
+    assert (try Request.new(req, RequestInit { mode: .Some(.NoCors) })).err() is .Some(.InvalidMode)
+    assert !req.body_used()
+    let inherited = Request.new(req)?
+    assert req.body_used()
+    assert (try inherited.bytes()) is .Err(.LiveBody)
+    assert !inherited.body_used()
+    let _ = inherited.stream()?
+    assert (try inherited.stream()).err() is .Some(.Used)
+}

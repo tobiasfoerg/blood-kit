@@ -1,0 +1,204 @@
+namespace web_sys
+
+// Normalize a short authority separately so a long URL with Punycode can
+// still use std.url's fast parser. Leave malformed and unusual input to the
+// whole-URL parser, which reports offsets in the original string.
+@inline(never)
+fn url_idna_parse_long_http(input: str) -> Option<std.url.Url> requires input.len() >= 1024 {
+    let start = if input.starts_with("https://") {
+        8u64
+    } else if input.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+    let needs_normalization = false
+    for i in start..start + 256 {
+        let b = input.byte(i)
+        if b == '/' {
+            // The original parser trims trailing C0 controls and spaces before
+            // allocating. Joining here could copy a large suffix it discards.
+            if !needs_normalization || input.byte(input.len() - 1) <= 0x20 { return .None }
+            // Keep the slash to avoid trimming whitespace inside the host.
+            let prefix = input[0..i + 1]
+            let .Ok(authority) = try std.url.parse(prefix) else { return .None }
+            // Without a possible A-label the original route skips IDNA
+            // validation and can use less memory than rebuilding the URL.
+            if !authority.host.contains("xn--") { return .None }
+            if (try url_idna_validate_authority(prefix, authority, "")).is_err() { return .None }
+            let canonical = std.text.concat(authority.text, input[i + 1..input.len()])
+            return (try std.url.parse(canonical)).ok()
+        }
+        if b == '\\' || b == '?' || b == '#' || b == '@' { return .None }
+        needs_normalization = needs_normalization || b >= 0x80 || b == '%' || b == '\t' || b == '\r' || b == '\n'
+    }
+    .None
+}
+
+// WHATWG URL §3.3: ASCII-only domains keep their spelling (lowercased), even
+// when strict IDNA would fail. For a Unicode domain, std.url has already mapped
+// and normalized the labels and validated their Punycode. Check the remaining
+// UTS #46 conditions on those canonical labels, including any input A-labels.
+fn url_idna_validate_authority(input: str, parsed: std.url.Url, base_scheme: str) fails { std.Malformed } {
+    if !url_special(parsed.scheme) || !parsed.host.contains("xn--") { return }
+
+    // Escapes and Unicode in a long path cannot affect a plain ASCII host.
+    if input.len() >= 1024 && parsed.host.len() <= 256 && url_has_plain_absolute_authority(input) { return }
+
+    // Trimming and removing tabs cannot turn ASCII into Unicode. Without
+    // percent escapes there is no need to locate the original authority.
+    let raw: [u8] = input
+    if std.bytes.find_byte(raw, 0, raw.len(), '%') == raw.len() && std.bytes.is_ascii(raw) { return }
+
+    // Locate the original authority: std.url serializes both ASCII input and
+    // Unicode input as ASCII, so the parsed host cannot distinguish them.
+    let start: u64 = 0
+    let end = input.len()
+    while start < end && input.byte(start) <= 0x20 { start += 1 }
+    while end > start && input.byte(end - 1) <= 0x20 { end -= 1 }
+    let clean = url_strip_tabs(input[start..end].clone())
+    let .Some(host_start) = url_idna_authority_start(clean, parsed.scheme, base_scheme) else { return }
+    let host_end = clean.len()
+    for i in host_start..clean.len() {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' || b == '?' || b == '#' {
+            host_end = i
+            break
+        }
+        if b == '@' { host_start = i + 1 }
+    }
+
+    // Percent-decoded Unicode also takes the non-ASCII path in the domain parser.
+    for i in host_start..host_end {
+        let b = clean.byte(i)
+        if b == ':' { break }
+        if b >= 0x80 || (b == '%' && host_end - i >= 3
+            && std.enc.HEX_VALUES[clean.byte(i + 1).to_u64()] >= 8
+            && std.enc.HEX_VALUES[clean.byte(i + 1).to_u64()] < 16
+            && std.enc.HEX_VALUES[clean.byte(i + 2).to_u64()] < 16) {
+            url_idna_validate_domain(parsed.host, start + host_start)?
+            return
+        }
+    }
+}
+
+priv fn url_idna_authority_start(input: str, scheme: str, base_scheme: str) -> Option<u64> {
+    let explicit = input.len() > scheme.len() && input.byte(scheme.len()) == ':'
+    if explicit {
+        for i in 0..scheme.len() {
+            if std.text.ascii_lower(input.byte(i)) != scheme.byte(i) {
+                explicit = false
+                break
+            }
+        }
+    }
+    let start = if explicit { scheme.len() + 1 } else { 0 }
+    let at = start
+    while at < input.len() && (input.byte(at) == '/' || input.byte(at) == '\\') { at += 1 }
+    if scheme == "file" {
+        if at - start >= 2 { .Some(start + 2) } else { .None }
+    } else if at - start >= 2 || (explicit && scheme != base_scheme) {
+        .Some(at)
+    } else {
+        .None
+    }
+}
+
+// Bitsets of Bidi_Class values that are equivalent under RFC 5893 §2.
+priv const URL_IDNA_L: u16 = 1
+priv const URL_IDNA_R_AL: u16 = 2
+priv const URL_IDNA_EN: u16 = 4
+priv const URL_IDNA_AN: u16 = 8
+priv const URL_IDNA_NSM: u16 = 16
+priv const URL_IDNA_NEUTRAL: u16 = 32 // ES, CS, ET, ON, BN
+priv const URL_IDNA_RTL: u16 = URL_IDNA_R_AL | URL_IDNA_AN
+priv const URL_IDNA_SHARED: u16 = URL_IDNA_EN | URL_IDNA_NSM | URL_IDNA_NEUTRAL
+
+priv const URL_IDNA_JOIN_LEFT: u32 = 1 // Joining_Type L or D
+priv const URL_IDNA_JOIN_RIGHT: u32 = 2 // Joining_Type R or D
+priv const URL_IDNA_JOIN_TRANSPARENT: u32 = 4 // Joining_Type T
+
+priv fn url_idna_properties(cp: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = URL_IDNA_PROPERTIES.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if URL_IDNA_PROPERTIES[mid] >> 7 <= cp { lo = mid } else { hi = mid }
+    }
+    URL_IDNA_PROPERTIES[lo] & 0x7f
+}
+
+priv fn url_idna_has_right_joiner(label: str, at: u64) -> bool {
+    let pos = at
+    while pos < label.len() {
+        let scalar = std.text.decode_char(label, pos)
+        let joining = (url_idna_properties(scalar.c) >> 3) & 7
+        if joining != URL_IDNA_JOIN_TRANSPARENT { return (joining & URL_IDNA_JOIN_RIGHT) != 0 }
+        pos += scalar.len
+    }
+    false
+}
+
+// UTS #46 §4.1: ContextJ (RFC 5892 Appendix A) and Bidi (RFC 5893 §2).
+// Return whether this label makes the domain Bidi and whether it meets the
+// Bidi rule; even a preceding ASCII label must pass when any label is RTL.
+priv fn url_idna_check_label(label: str, at: u64) -> (bool, bool) fails { std.Malformed } {
+    let seen: u16 = 0
+    let first: u16 = 0
+    let last: u16 = 0
+    let previous_virama = false
+    let previous_joining: u32 = 0
+    let pos: u64 = 0
+    while pos < label.len() {
+        let scalar = std.text.decode_char(label, pos)
+        let cp = scalar.c
+        pos += scalar.len
+        if (cp == 0x200c || cp == 0x200d) && !previous_virama {
+            if cp == 0x200d || (previous_joining & URL_IDNA_JOIN_LEFT) == 0 || !url_idna_has_right_joiner(label, pos) {
+                fail std.Malformed { at }
+            }
+        }
+        let properties = url_idna_properties(cp)
+        let joining = (properties >> 3) & 7
+        if joining != URL_IDNA_JOIN_TRANSPARENT { previous_joining = joining }
+        previous_virama = (properties & 0x40) != 0
+
+        let bidi: u16 = 1u16 << (properties & 7).to_u16()
+        if seen == 0 { first = bidi }
+        seen |= bidi
+        if bidi != URL_IDNA_NSM { last = bidi }
+    }
+    let valid = if first == URL_IDNA_R_AL {
+        (seen & ~(URL_IDNA_RTL | URL_IDNA_SHARED)) == 0
+            && (last & (URL_IDNA_RTL | URL_IDNA_EN)) != 0
+            && (seen & (URL_IDNA_AN | URL_IDNA_EN)) != (URL_IDNA_AN | URL_IDNA_EN)
+    } else {
+        first == URL_IDNA_L && (seen & ~(URL_IDNA_L | URL_IDNA_SHARED)) == 0
+            && (last & (URL_IDNA_L | URL_IDNA_EN)) != 0
+    }
+    ((seen & URL_IDNA_RTL) != 0, valid)
+}
+
+priv fn url_idna_validate_domain(host: str, at: u64) fails { std.Malformed } {
+    let bidi_domain = false
+    let bidi_valid = true
+    let start: u64 = 0
+    for end in 0..host.len() + 1 {
+        if end < host.len() && host.byte(end) != '.' { continue }
+        if end > start {
+            let label = host[start..end]
+            let (rtl, valid) = if label.starts_with("xn--") {
+                let decoded = std.url.punycode_decode(label[4..label.len()]) catch {
+                    std.Malformed { .. } => fail std.Malformed { at },
+                }
+                url_idna_check_label(decoded, at)?
+            } else {
+                url_idna_check_label(label, at)?
+            }
+            bidi_domain = bidi_domain || rtl
+            bidi_valid = bidi_valid && valid
+        }
+        start = end + 1
+    }
+    if bidi_domain && !bidi_valid { fail std.Malformed { at } }
+}

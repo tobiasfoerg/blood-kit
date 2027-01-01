@@ -1,0 +1,95 @@
+namespace web_sys
+
+/// Convert an encoded JSON document to the value a JavaScript host observes.
+pub fn native_json(text: str) -> str fails { ResponseError } {
+    let .Some(data) = checked_document(text, false)? else { return text.clone() }
+    std.text.from_utf8_slice(data) catch { _ => fail .InvalidJson }
+}
+
+/// Consume the list without combining repeated fields.
+pub fn Headers.into_pairs(move headers: Headers) -> Vec<(str, str)> {
+    let Headers { pairs, .. } = move headers
+    pairs
+}
+
+/// Import a host request. Incoming credentials are inherited, even when the
+/// application later copies the request and changes its destination.
+pub fn Request.from_host(move method: str, move url: str, move headers: Headers,
+    move body: BufferedBody, redirect: RequestRedirect, move signal: AbortSignal) -> Request {
+    headers.freeze()
+    Request { method, url, headers: move headers, body: move body, redirect,
+        signal: move signal, inherited_credentials: true }
+}
+
+/// Consume the transport fields after the host has selected outbound headers.
+pub fn Request.into_host(move request: Request) -> (str, str, BufferedBody, AbortSignal, RequestRedirect) {
+    let Request { url, method, body, signal, redirect, .. } = move request
+    (move url, move method, move body, move signal, redirect)
+}
+
+/// The embedding owns the source table and must validate the invocation and
+/// handle again on transfer. Neither number grants access by itself.
+pub fn ReadableStream.from_host(invocation: u64, source_id: u64) -> ReadableStream {
+    ReadableStream { invocation, source_id }
+}
+
+pub fn BufferedBody.empty() -> BufferedBody { BufferedBody {} }
+
+pub fn BufferedBody.from_bytes(move data: Vec<u8>) -> BufferedBody {
+    BufferedBody { data: .Some(move data) }
+}
+
+pub fn BufferedBody.from_host(invocation: u64, source_id: u64) -> BufferedBody {
+    BufferedBody { live: ReadableStream.from_host(invocation, source_id) }
+}
+
+pub fn BufferedBody.length_changed(body: BufferedBody) -> bool {
+    body.live.length_changed
+}
+
+/// Decide whether the host can run one shared transform before splitting
+/// the result. Local branches can have independent read positions.
+@derive(Copy)
+pub enum HostTee { Invalid, Independent, Shared, DecodeFirst, DecodeSecond }
+
+pub fn ReadableStream.host_tee(a: ReadableStream, b: ReadableStream) -> HostTee {
+    if !a.branched.get() || !b.branched.get() || a.branch_id == b.branch_id ||
+        a.invocation != b.invocation || a.source_id != b.source_id ||
+        a.local.is_some() != b.local.is_some() { return .Invalid }
+    if a.local.is_some() || a.transform_id != b.transform_id || a.callback != b.callback ||
+        a.text != b.text || !std.bytes.eq(a.state, b.state) { return .Independent }
+    if a.decode_output == b.decode_output { return .Shared }
+    if a.decode_output { .DecodeFirst } else { .DecodeSecond }
+}
+
+/// Owned transfer description. No cursor, borrowed data or host wire flags
+/// escape. A local stream transfers only its remaining decoded bytes.
+pub struct HostStream {
+    pub invocation: u64,
+    pub source_id: u64,
+    pub text: bool,
+    pub branched: bool,
+    pub decode_output: bool,
+    pub callback: Option<Vec<u8>>,
+    pub local: Option<Vec<u8>>,
+}
+
+pub fn ReadableStream.into_host(move source: ReadableStream) -> HostStream {
+    let transfer = HostStream {
+        invocation: source.invocation, source_id: source.source_id,
+        text: source.text, branched: source.branched.get(), decode_output: source.decode_output,
+        callback: .None, local: .None,
+    }
+    if source.local.is_some() {
+        transfer.local = .Some(source.into_local_bytes())
+    } else if source.callback {
+        let ReadableStream { state, .. } = move source
+        transfer.callback = .Some(move state)
+    }
+    move transfer
+}
+
+pub fn BufferedBody.into_host(move body: BufferedBody) -> (Option<Vec<u8>>, HostStream) {
+    let BufferedBody { data, live, .. } = move body
+    (move data, live.into_host())
+}

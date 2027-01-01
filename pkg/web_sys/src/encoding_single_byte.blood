@@ -1,0 +1,48 @@
+namespace web_sys
+
+priv fn decode_single_byte(encoding: Encoding, input: [u8], fatal: bool) -> str fails { TextDecoderError } {
+    let index = single_byte_index(encoding)?
+    let len = input.len()
+    // The builder reserves large buffers at their requested size. Leave
+    // modest headroom for UTF-8 expansion without rounding up to twice
+    // the input size or changing the small-buffer allocation classes.
+    let spare = if len >= 4096 { std.num.min(len / 32, 32 * 1024) } else { 0 }
+    let output = std.text.Builder.with_capacity(len + spare)
+    let at: u64 = 0
+    while at < len {
+        let remaining = len - at
+        // Keep tiny tails scalar. Probe one word at a time so dense and
+        // alternating input does not start a search for each ASCII byte.
+        if remaining >= 24 && (std.bytes.load_u64_le(input, at) & 0x8080_8080_8080_8080) == 0 {
+            let end = std.bytes.find_non_ascii(input, at + 8, len)
+            output.push_utf8(input[at..end]) catch { _ => fail .InvalidData }
+            at = end
+            continue
+        }
+        let end = if remaining < 24 { len } else { at + 8 }
+        for byte in input[at..end] {
+            if byte < 0x80 {
+                output.push_byte(byte)
+            } else {
+                let scalar = index[byte.to_u64() - 0x80]
+                if scalar == 0 {
+                    if fatal { fail .InvalidData }
+                    output.push_str("�")
+                } else {
+                    let _ = output.push_scalar(scalar.to_u32())
+                }
+            }
+        }
+        at = end
+    }
+    output.finish()
+}
+
+priv fn decode_user_defined(input: [u8]) -> str {
+    let output = std.text.with_capacity(input.len())
+    for byte in input {
+        if byte < 0x80 { std.text.push_byte(mut output, byte) }
+        else { std.text.push_scalar(mut output, 0xf780 + byte.to_u32() - 0x80) }
+    }
+    output
+}

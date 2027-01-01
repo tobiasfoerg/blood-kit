@@ -1,0 +1,218 @@
+namespace web_sys
+
+pub struct AbortEvent {
+    pub reason: str,
+    pub timed_out: bool,
+    pub context: u64,
+}
+
+@derive(Copy)
+pub enum AbortListenerError {
+    RequestSourceUnavailable,
+}
+
+/// A one-shot abort listener. Close the subscription to remove the listener
+/// and release any undelivered event.
+pub linear struct AbortSubscription {
+    priv id: u64 = 0,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+@derive(Copy)
+priv struct AbortDispatch {
+    id: u64,
+    target: u64,
+}
+
+priv struct AbortListener {
+    sources: Vec<u64>,
+    context: u64,
+    pending: Option<AbortNotification> = .None,
+}
+
+priv struct AbortNotification {
+    order: u64,
+    event: AbortEvent,
+}
+
+@derive(Copy)
+priv struct ScopedAbortListener {
+    id: u64,
+    callback: fn(AbortEvent) -> (),
+}
+
+@derive(Copy)
+priv struct ScopedAbortNotification {
+    order: u64,
+    id: u64,
+    callback: fn(AbortEvent) -> (),
+}
+
+/// Record the signal's abort event synchronously. Already-aborted signals
+/// never replay an event. Use `take` to receive the event once.
+pub fn AbortSignal.subscribe(signal: AbortSignal, context: u64 = 0) -> AbortSubscription fails { AbortListenerError } {
+    if signal.aborted() { return AbortSubscription {} }
+    if signal.request && !(signal.sources.any { source => source_is(source, .Request) }) {
+        fail .RequestSourceUnavailable
+    }
+    if signal.sources.is_empty() { return AbortSubscription {} }
+    let id = std.hot.box_new(AbortListener { sources: signal.sources.clone(), context })
+    for source in signal.sources {
+        std.hot.with_box_mut<AbortState, ()>(source) { state =>
+            state.listeners.push(AbortDispatch { id, target: signal.target })
+            state.live_listeners += 1
+        }
+    }
+    AbortSubscription { id }
+}
+
+pub fn AbortSubscription.take(subscription: AbortSubscription) -> Option<AbortEvent> {
+    let .Some(.Some(notification)) = take_notification(subscription.id) else { return .None }
+    let AbortNotification { event, .. } = move notification
+    .Some(move event)
+}
+
+priv const ABORT_SOURCE_COMPACT_FLOOR: u64 = 16
+// Reuse the type key across scans. Each ticket still checks the handle's
+// generation, owning thread and type.
+priv const ABORT_LISTENER_KEY: std.hot.BoxKey<AbortListener> = std.hot.box_key<AbortListener>()
+
+priv fn take_notification(id: u64) -> Option<Option<AbortNotification>> {
+    std.hot.try_with_box_mut<AbortListener, Option<AbortNotification>>(id) { listener =>
+        std.mem.take(mut listener.pending)
+    }
+}
+
+// Deferring removal is safe: subscription IDs are generation-tagged handles, so
+// closed IDs cannot match a reused slot, and dispatch ignores stale entries.
+// Sweep geometrically to keep repeated listens amortized O(1). The bound uses
+// the live count at the last sweep, which can exceed current live after a mass
+// close until the next sweep.
+priv fn compact_scope_listeners(mut scope: AbortScope) {
+    scope.listeners.retain { listener =>
+        std.hot.try_with_box<AbortListener, bool>(listener.id) { _listener => true } ?? false
+    }
+    scope.compact_at = std.num.max(ABORT_SCOPE_COMPACT_FLOOR, scope.listeners.len() * 2)
+}
+
+/// Register a named callback in a lexical scope. Use `scope.abort(...)` for
+/// immediate callbacks, or `scope.dispatch()` after a host delivers any events.
+pub fn AbortScope.listen(mut scope: AbortScope, signal: AbortSignal, callback: fn(AbortEvent) -> (), context: u64 = 0)
+    -> AbortSubscription fails { AbortListenerError } {
+    let subscription = signal.subscribe(context)?
+    if subscription.id != 0 {
+        if scope.listeners.len() >= scope.compact_at { compact_scope_listeners(mut scope) }
+        scope.listeners.push(ScopedAbortListener { id: subscription.id, callback })
+    }
+    subscription
+}
+
+priv fn notification_order(id: u64) -> Option<Option<u64>> {
+    let claim = std.hot.try_box_ticket<AbortListener>(id, ABORT_LISTENER_KEY)
+    match move claim {
+        .Claimed(ticket) => {
+            let (lease, state) = std.hot.box_open(move ticket)
+            let order: Option<u64> = if state.pending is .Some(notification) {
+                .Some(notification.order)
+            } else {
+                .None
+            }
+            std.hot.box_restore(move lease, move state)
+            .Some(order)
+        },
+        .Invalid | .Busy => .None,
+    }
+}
+
+pub fn AbortScope.dispatch(mut scope: AbortScope) {
+    if scope.listeners.is_empty() { return }
+    let ready: Vec<ScopedAbortNotification> = []
+    scope.listeners.retain { listener =>
+        match notification_order(listener.id) {
+            .Some(.Some(order)) => {
+                ready.push(ScopedAbortNotification { order, id: listener.id, callback: listener.callback })
+                false
+            },
+            .Some(.None) => true,
+            .None => false,
+        }
+    }
+    let active = scope.listeners.len()
+    // Keep storage across dispatches, but release large tables after a drain.
+    if active == 0 {
+        scope.listeners = []
+    } else if scope.listeners.cap() > ABORT_SCOPE_COMPACT_FLOOR && active <= scope.listeners.cap() / 4 {
+        scope.listeners = scope.listeners.view_of().to_vec()
+    }
+    scope.compact_at = std.num.max(ABORT_SCOPE_COMPACT_FLOOR, active * 2)
+    ready.sort_by_key { entry => entry.order }
+    for entry in ready {
+        if take_notification(entry.id) is .Some(.Some(notification)) {
+            let callback = entry.callback
+            callback(notification.event)
+        }
+    }
+}
+
+pub fn AbortSubscription.close(move subscription: AbortSubscription) {
+    let AbortSubscription { id, .. } = move subscription
+    if std.hot.try_box_into_inner<AbortListener>(id) is .Some(listener) {
+        let AbortListener { sources, .. } = move listener
+        retire_listener(sources, 0)
+    }
+}
+
+// Retire listener entries without scanning source tables. Keep the table
+// ordered; clear it immediately when no live listeners remain, otherwise sweep
+// stale entries once they account for at least half the entries and meet the
+// 16-entry floor. Stale IDs stay below max(16, live), and generation-tagged
+// handles reject reused slots.
+priv fn retire_listener(sources: [u64], skipped: u64) {
+    for source in sources {
+        if source != skipped {
+            let _ = std.hot.try_with_box_mut<AbortState, ()>(source) { state =>
+                retire_source_listener(mut state)
+            }
+        }
+    }
+}
+
+priv fn retire_source_listener(mut state: AbortState) {
+    if state.live_listeners == 0 { return }
+    state.live_listeners -= 1
+    if state.live_listeners == 0 {
+        state.listeners.clear()
+        return
+    }
+    let stale = state.listeners.len() - state.live_listeners
+    if stale >= ABORT_SOURCE_COMPACT_FLOOR && stale >= state.live_listeners {
+        compact_source_listeners(mut state)
+    }
+}
+
+priv fn compact_source_listeners(mut state: AbortState) {
+    state.listeners.retain { entry =>
+        std.hot.try_with_box<AbortListener, bool>(entry.id) { listener =>
+            !listener.sources.is_empty()
+        } ?? false
+    }
+}
+
+priv fn dispatch(move listeners: Vec<AbortDispatch>, reason: str, timed_out: bool, source: u64) {
+    // Direct signals have target zero. The stable sort preserves registration
+    // order within each target and visits dependent targets in creation order.
+    listeners.sort_by_key { entry => entry.target }
+    for entry in listeners {
+        let sources = std.hot.try_with_box_mut<AbortListener, Option<Vec<u64>>>(entry.id) { listener =>
+            if listener.sources.is_empty() {
+                .None
+            } else {
+                let event = AbortEvent { reason: reason.clone(), timed_out, context: listener.context }
+                listener.pending = .Some(AbortNotification { order: std.sync.next_unique_id(), event: move event })
+                .Some(std.mem.take(mut listener.sources))
+            }
+        }
+        // A later abort of a sibling source cannot enqueue another event.
+        if sources is .Some(.Some(linked)) { retire_listener(linked, source) }
+    }
+}

@@ -1,0 +1,31 @@
+namespace web_sys
+
+test "can_parse shares URL construction validation for resolved input" {
+    let base = "https://example.org/a/b?old=1#frag"
+    let relative = "../next?tag=one+two&tag=%zz%FF#top"
+    assert URL.can_parse(relative, .Some(base.clone()))
+    assert URL.new(relative, .Some(base.clone()))?.href() == "https://example.org/next?tag=one+two&tag=%zz%FF#top"
+    assert !URL.can_parse(relative)
+    assert !URL.can_parse("https://example.com/", .Some("invalid base"))
+    assert !URL.can_parse(relative, .Some("mailto:person@example.org"))
+
+    let unicode_relative = "//é.xn--4db/search?"
+    assert URL.can_parse(unicode_relative, .Some(base.clone()))
+    assert URL.new(unicode_relative, .Some(base.clone()))?.href() == "https://xn--9ca.xn--4db/search?"
+    assert !URL.can_parse("//1a.א.example/", .Some(base))
+    assert !URL.can_parse("https://example.com/", .Some("https://a\u{200c}b.example/"))
+}
+
+test "can_parse does not allocate a live list for many query fields" {
+    let input = "https://example.org/?"
+    for i in 0..512 {
+        if i > 0 { input.push("&") }
+        input.push("tag=one+two")
+    }
+    let before = std.perf.heap_allocs()
+    let valid = URL.can_parse(input)
+    let allocated = std.perf.heap_allocs() - before
+    assert valid
+    // Allow parser buffers while catching materialization of the 512 pairs.
+    assert allocated < 16
+}
