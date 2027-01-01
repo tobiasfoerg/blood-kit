@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, phase3/events, phase3/streams]
+    branches: [main, phase3/events, phase3/streams, phase3/wpt]
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,8 @@ jobs:
           node-version: 24
           run-install: false
           cache: false
+      - name: Install pinned development tools for offline WebIDL checks
+        run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Verify Blood for Linux x86-64 and locate the Wasm linker
         run: |
           set -euo pipefail

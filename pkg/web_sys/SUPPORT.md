@@ -1,20 +1,20 @@
 # Coverage and roadmap
 
 Only the operations in the **Host binding** column call JavaScript through
-`WebHost`. A dash means no generated host binding. All rows describe subsets;
+`WebHost` or the explicit `WebHostExtras` extension. A dash means no generated host binding. All rows describe subsets;
 the tests cover selected examples and algorithms, not full WPT conformance.
 
 | API | Host binding | Portable Blood coverage and limits |
 | --- | --- | --- |
-| URL | `HostURL.new`, `href`, `origin`, `search_params` | `URL` uses `std.url` plus IDNA checks, explicit bases, components and setters. No document base or object URL registry. |
-| URLSearchParams | `HostURLSearchParams.get`, `append` on a live URL | Ordered pairs, duplicate keys, form encoding and sorting. `URL.params` owns the list. |
-| Headers | `HostHeaders.new`, `get`, `append`, `set` | Header validation, guards, sorting, combining and separate Set-Cookie lines. Host constructor takes no initializer. |
-| Encoding | `HostTextEncoder.new`, `encode` | UTF-8 encoding, streaming decoding for selected encodings, BOM and fatal handling, Base64 helpers. Blood strings cannot contain lone surrogates. |
+| URL | `HostURL.new`, `href`, `origin`, `search_params`; extras: base constructor, components and `to_json` | `URL` uses `std.url` plus IDNA checks, explicit bases, components and setters. No document base or object URL registry. |
+| URLSearchParams | `HostURLSearchParams.get`, `append` on a live URL; extras: size, delete, has, get_all, set and sort | Ordered pairs, duplicate keys, form encoding and sorting. `URL.params` owns the list. |
+| Headers | `HostHeaders.new`, `get`, `append`, `set`; extras: has, delete and get_set_cookie | Header validation, guards, sorting, combining and separate Set-Cookie lines. Host constructor takes no initializer. |
+| Encoding | `HostTextEncoder.new`, `encode`; extras: encoding, empty encode, TextDecoder constructors and properties | UTF-8 encoding, streaming decoding for selected encodings, BOM and fatal handling, Base64 helpers. Blood strings cannot contain lone surrogates. |
 | Fetch | — | Request and Response construction, header rules, cloning, buffered bodies and JSON. No network request, browser CORS enforcement or redirect processing. |
 | Streams | — | Local byte readers, locks, tee, [bounded writable and transform queues](STREAMS.md), resumable pipes and transfer descriptions. Live sources need an embedding. |
 | Blob, File, FormData | — | Byte slices, file metadata, repeated fields and multipart parsing and writing. No HTML form constructor. |
-| Abort | — | Controllers, dependent signals, listeners and deadlines. Host scheduling and disconnect handling belong to the embedding. |
-| Events | — | [Single-target dispatch](#portable-events), capture and regular listeners, cancellation, abort signals and listener errors. |
+| Abort | Extras: controller, signal, abort and aborted | Controllers, dependent signals, listeners and deadlines. Host scheduling and disconnect handling belong to the embedding. |
+| Events | Extras: Event construction, flags, type and prevent_default | [Single-target dispatch](#portable-events), capture and regular listeners, cancellation, abort signals and listener errors. |
 | Cache | — | `cache_put_allowed` validates selected metadata. No storage or lookup. |
 | DOM, storage, WebSocket | — | No document tree, persistent storage or socket implementation. |
 
@@ -47,7 +47,9 @@ event, browser default action or automatic scheduling of callbacks.
 
 ## Host contract
 
-The checked-in [selection](idl/host.webidl) defines 12 operations. The
+The [generated API](idl/README.md) defines 12 default and 40 opt-in calls.
+The [corpus matrix](../../tools/webidl/coverage.md) explains omitted members.
+The
 JavaScript bridge also supplies `web_length` and `web_read` for copying byte
 results. It accepts up to 1 MiB per encoded argument or result and 1,024
 simultaneous handles per invocation. Copies of a Blood handle alias the same
@@ -65,8 +67,8 @@ header, request, response and buffered body operations with Node. The
 portable Fetch API constructs values. Each embedding documents its own
 dispatch options, network policy and invocation lifetimes.
 
-1. Expand synchronous URL, query, header and encoding members with pinned IDL
-   and native comparisons in Window and Worker contexts.
+1. Review setters, dictionary and union inputs, typed byte buffers and
+   overload dispatch with native comparisons in Window and Worker contexts.
 2. Define asynchronous completion, cancellation and ownership across calls
    before exposing host Fetch, Request, Response and Streams.
 3. Separate Window-only APIs from APIs available to dedicated and server

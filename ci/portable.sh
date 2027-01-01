@@ -9,6 +9,8 @@ if [[ -n ${CHROME_BIN:-} && ! -x $CHROME_BIN ]]; then
     exit 1
 fi
 export BLOOD_TOOLCHAIN_AUTO=0
+node tools/webidl/generate.mjs --check
+node tools/webidl/fixtures.mjs
 mkdir "$tmp/pkg"
 echo 'Workspace { toolchain: "0.0.30", members: ["pkg/web_sys", "pkg/router"] }' > "$tmp/workspace.blood"
 cp -R pkg/web_sys pkg/router "$tmp/pkg/"
@@ -20,7 +22,6 @@ cp -R pkg/web_sys pkg/router "$tmp/pkg/"
     blood --frozen test --engine native --dev
     blood --frozen test --engine native --release
     cd pkg/web_sys
-    node scripts/generate.mjs --check
     node scripts/native.mjs --test
     node tests/compare.mjs
     node tests/browser.mjs

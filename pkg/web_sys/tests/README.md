@@ -6,13 +6,14 @@ user with the browser sandbox enabled. Set `CHROME_BIN` if Chrome is outside
 `PATH`. The driver uses a new profile and an ephemeral loopback port.
 
 ```sh
-node scripts/generate.mjs --check
 node tests/consumer.mjs
 node scripts/native.mjs --test
 node tests/compare.mjs
 node tests/browser.mjs
 ```
 
+The browser suite runs the default and opt-in examples in both realms.
+Maintainer [drift checks](../../../tools/webidl/README.md) run separately.
 `consumer.mjs` needs a committed Git checkout. It starts with a fresh cache,
 resolves the package from the local commit and checks each file before
 running frozen native checks. The browser and comparison commands operate

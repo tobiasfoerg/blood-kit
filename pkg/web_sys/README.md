@@ -5,7 +5,8 @@
 `URL` parses and edits a URL entirely in Blood, including in native programs.
 
 The host surface is experimental and synchronous. It covers selected members
-of four interfaces. See [coverage and roadmap](SUPPORT.md) before choosing an API.
+of four interfaces by default. A separate extension adds 40 calls across
+eight interfaces. See [coverage and roadmap](SUPPORT.md) before choosing an API.
 
 Run the commands below from `pkg/web_sys`. Use `node scripts/native.mjs` for
 the [portable example](examples/native/src/main.blood).
@@ -57,6 +58,27 @@ Handles expire when the callback exits, including on exceptions. Copy results
 to Blood strings or bytes before returning. The bridge requires UTF-8
 `TextEncoder` and `TextDecoder` for transport. The grant list defaults to empty.
 
+## Opt in to additional bindings
+
+Build the [extended example](examples/extended/main.blood.in) with
+`node scripts/build.mjs out/extended.wasm examples/extended/main.blood.in`.
+It adds `host/extended.blood.in` and provides `WebExtraImports` and
+`WasmWebExtras` for `web_sys.WebHostExtras`. Its entry point is `web_extended`.
+Use `createExtendedHost` from `host/extended.mjs` in place of `createHost`:
+
+```js
+const host = createExtendedHost({
+  memory: () => instance.exports.memory,
+  capabilities: ["URL", "URLSearchParams", "Headers", "TextEncoder"],
+  extensions: ["URL", "URLSearchParams", "Headers", "TextEncoder",
+    "TextDecoder", "Event", "AbortController", "AbortSignal"],
+});
+```
+
+These are the grants exercised by the example. Grant only the interfaces your
+application uses. Both lists default to empty. The default bridge never adds
+`web_ext_*` imports. The extension requires separate review in each embedding.
+
 ## Use the Blood package
 
 Use a reviewed 40-character commit of Bloods in your app's `deps`, then
@@ -84,13 +106,12 @@ priv fn origin() -> str fails { std.Malformed } {
 For Wasm, also use `host/` from **the same revision**. The [build script](scripts/build.mjs)
 shows how the application provides the FFI symbols and layer and checks the
 compiled imports. No WebIDL parser, network download or generation step is
-required by the package. [WebIDL inputs and regeneration](idl/README.md)
-are for maintainers.
+required by the package. See the [generated signatures](idl/README.md).
 
 ## Verification
 
-From `pkg/web_sys`, run `node scripts/generate.mjs --check` offline to
-verify the checked-in bindings. Install Chrome or Chromium before running
+Maintainers verify [WebIDL drift](../../tools/webidl/README.md) from the
+repository root. Install Chrome or Chromium before running
 the [browser suite](tests/README.md); `CHROME_BIN` selects an explicit
 executable. The runner serves local fixtures on loopback. Missing browsers,
 failed assertions, stale bindings and missing Worker results must fail CI.

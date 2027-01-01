@@ -6,22 +6,29 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { symbols } from "../host/generated.mjs";
 
-const root = fileURLToPath(new URL("../", import.meta.url));
+const root = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
 const output = resolve(process.argv[2] ?? join(root, "out/example.wasm"));
-const source = resolve(process.argv[3] ?? join(root, "examples/wasm/main.blood.in"));
+// On macOS the caller may use /var while import.meta.url uses /private/var.
+const source = realpathSync(process.argv[3] ?? join(root, "examples/wasm/main.blood.in"));
 const entry =
   new Map([
-    [join(root, "tests/browser.blood.in"), "web_test"],
-    [join(root, "bench/browser.blood.in"), "web_bench"],
-  ]).get(source) ?? "web_example";
+    ["tests/browser.blood.in", "web_test"],
+    ["bench/browser.blood.in", "web_bench"],
+    ["examples/extended/main.blood.in", "web_extended"],
+  ]).get(relative(root, source)) ?? "web_example";
+const extended = entry === "web_extended";
+const allowed = extended
+  ? [...symbols, ...(await import("../host/extended.mjs")).extraSymbols]
+  : symbols;
 const cwd = mkdtempSync(join(tmpdir(), "blood-web-sys-"));
 try {
   const env = { ...process.env };
@@ -49,14 +56,17 @@ try {
     deps: [Dep { name: "web_sys", caps: [] }]
     caps: []
     ffi: Ffi {
-        symbols: ${JSON.stringify([entry, ...symbols])}
+        symbols: ${JSON.stringify([entry, ...allowed])}
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }\n`,
   );
   writeFileSync(
     join(cwd, "browser/main.blood"),
-    read(source) + "\n" + read(join(root, "host/wasm.blood.in")),
+    read(source) +
+      "\n" +
+      read(join(root, "host/wasm.blood.in")) +
+      (extended ? "\n" + read(join(root, "host/extended.blood.in")) : ""),
   );
   const file = join(cwd, "example.wasm");
   execFileSync(
@@ -66,7 +76,7 @@ try {
   );
   const module = new WebAssembly.Module(readFileSync(file));
   for (const entry of WebAssembly.Module.imports(module)) {
-    if (entry.module !== "env" || entry.kind !== "function" || !symbols.includes(entry.name))
+    if (entry.module !== "env" || entry.kind !== "function" || !allowed.includes(entry.name))
       throw new Error(`Unknown import ${entry.name}`);
   }
   cpSync(file, output);
