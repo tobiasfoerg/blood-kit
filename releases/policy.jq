@@ -20,13 +20,25 @@ def registry:
         (keys - ["paths","depends","inherits"] == []) and
         (if has("inherits") then (.inherits|type == "boolean") else true end) and
         (.paths | type == "array" and length > 0 and
-          all(.[]; test("\\A(pkg|apps|tests)/(?!\\.{1,2}\\z)[A-Za-z0-9_.-]+\\z"))) and
+          all(.[]; test("\\A(updater/)?(pkg|apps|tests)/(?!\\.{1,2}\\z)[A-Za-z0-9_.-]+\\z"))) and
         (.depends | type == "array" and length == (unique|length) and (. - $names == []))
       )); "invalid component or dependency")
   | require([.[].paths[]] | length == (unique|length); "overlapping ownership")
+  | require(all(to_entries[]; .key=="updater" or all(.value.paths[]; startswith("updater/")|not));
+      "nested Updater packages must belong to updater")
   | . as $units | acyclic | $units;
 
-def owners: [to_entries[] | .key as $name | .value.paths[] | {key:.,value:$name}] | from_entries;
+def retired: ["pkg/updater","pkg/updatehelper","pkg/macarchive","pkg/macidentity",
+              "pkg/macprocess","apps/update-helper","tests/updater_consumer"];
+
+# Diffs include deleted paths, and the planner reads history before the move.
+def owners:
+  [to_entries[] | .key as $name | .value.paths[] | {key:.,value:$name}] | from_entries
+  | reduce retired[] as $path (.;
+      if .["updater/"+$path]=="updater" then
+        require(has($path)|not; "duplicate legacy Updater path")
+        | .[$path]="updater"
+      else . end);
 
 def expand($units):
   . as $seen
@@ -36,9 +48,15 @@ def expand($units):
 def classify($paths):
   . as $units | owners as $map
   | reduce $paths[] as $p ({direct:[], review:[]};
-      ($p|split("/")) as $parts | $map[$parts[:2]|join("/")] as $owner
+      ($p|split("/")) as $parts
+      | (if $parts[0]=="updater" then 3 else 2 end) as $depth
+      | $map[$parts[:$depth]|join("/")] as $owner
       | if $owner then .direct += [$owner]
-        elif $parts[0]=="pkg" or $parts[0]=="apps" or ($parts[0]=="tests" and ($parts|length)>2)
+        elif $parts[:2]==["updater","releases"] then
+          require(($parts|length)==3 and ($parts[2]=="version.txt" or $parts[2]=="CHANGELOG.md");
+            "unknown Updater release path: \($p)")
+          | .review += ["updater"]
+        elif $parts[0]=="pkg" or $parts[0]=="updater" or $parts[0]=="apps" or ($parts[0]=="tests" and ($parts|length)>2)
         then error("unowned workspace path: \($p)")
         elif $parts[0]=="releases" and ($parts|length)>2 then
           require(($units|has($parts[1])) and ($parts|length)==3 and

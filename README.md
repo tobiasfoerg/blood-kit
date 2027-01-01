@@ -43,10 +43,12 @@ uses synthetic data and can render six views offscreen.
 
 ## Add updates
 
-[Updater](pkg/updater/README.md#application-contract) checks for releases,
+[Updater](updater/pkg/updater/README.md#application-contract) checks for releases,
 downloads a selected build and coordinates restart and recovery. Start with the
-[offline consumer](tests/updater_consumer/main.blood). It checks that automatic
-updates are off and an unverified app cannot proceed.
+[offline consumer](updater/tests/updater_consumer/main.blood). It checks that automatic
+updates are off and an unverified app cannot proceed. All seven Updater members
+live in `updater/` and share the root workspace and lock. Update the five
+[Git paths](updater/pkg/updater/README.md#dependencies) when changing pins.
 
 **Experimental.** Keep Sparkle in production. Blood TLS and cryptography are
 unaudited, and a signed, notarized upgrade and rollback still need verification.
@@ -54,7 +56,7 @@ unaudited, and a signed, notarized upgrade and rollback still need verification.
 ## Pin packages in another app
 
 Use the [Glass manifest](pkg/glass/README.md#use-in-another-app) or the
-[Updater client and helper manifests](pkg/updater/README.md#application-contract).
+[Updater client and helper manifests](updater/pkg/updater/README.md#application-contract).
 Replace each `REV` with the reviewed 40-character commit for that component.
 Glass and Updater can advance separately. Keep the Updater client, helper
 and all its macOS packages together at one Updater revision. Use the
@@ -83,8 +85,8 @@ blood --frozen pkg lock
 blood check
 blood lint
 blood test
-blood test pkg/ --engine native --release
-blood test apps/ tests/ --engine native --release
+blood test pkg/ updater/pkg/ --engine native --release
+blood test apps/ tests/ updater/apps/ updater/tests/ --engine native --release
 mkdir -p target
 blood build update_helper.main -o target/BloodUpdater
 blood build settings_mock.main -o target/SettingsMock
@@ -95,10 +97,10 @@ blood run consumer.main -- "$(cd "$state" && pwd -P)"
 sh tests/git-consumers.sh
 ```
 
-The [offline client](tests/updater_consumer/main.blood) uses an unsigned,
-synthetic app in a disposable directory. The last check pairs examples and
-Git dependencies from committed `HEAD` with the current guides' manifests
-in three independent workspaces. It runs the
+The [offline client](updater/tests/updater_consumer/main.blood) uses an unsigned,
+synthetic app in a disposable directory. The last check takes examples,
+Git dependencies and guide manifests from committed `HEAD` and builds
+three independent workspaces. It runs the
 Glass smoke and offline client, builds the helper without launching it and
 checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
 the same commit from GitHub after publication.
@@ -140,7 +142,7 @@ integrity or release failures. There are no current quarantines.
 
 ## Release Bloods
 
-[Glass UI](releases/glass/CHANGELOG.md) and [Updater](releases/updater/CHANGELOG.md)
+[Glass UI](releases/glass/CHANGELOG.md) and [Updater](updater/releases/CHANGELOG.md)
 inherit [v0.1.0](CHANGELOG.md) and now advance independently. Follow the
 [component handoff](releases/README.md) for the registry, offline preview,
 opt-in PR automation and checks. Use Conventional Commits and review the

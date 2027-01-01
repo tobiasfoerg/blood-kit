@@ -28,17 +28,22 @@ read_at() {
     if [[ -s $tmp/present ]]; then git show "$1:$2" | iconv -f UTF-8 -t UTF-8; fi
 }
 
+release_dir() {
+    if [[ $1 == updater ]]; then echo updater/releases; else echo "releases/$1"; fi
+}
+
 validate() {
-    local member name file version
+    local member name file version record
     jq -r 'to_entries[] | .key as $name | .value.paths[] | [.,$name] | @tsv' "$tmp/units" > "$tmp/members"
     while IFS=$'\t' read -r member name; do
         file=$member/package.blood
         [[ -f $file && ! -L $file ]] || fail "missing workspace member: $member"
         utf8 "$file"
         version=0.0.0
-        if [[ -e releases/$name/version.txt ]]; then
-            utf8 "releases/$name/version.txt"
-            version=$(jq -Rrs 'gsub("\\A\\s+|\\s+\\z";"")' "releases/$name/version.txt")
+        record=$(release_dir "$name")/version.txt
+        if [[ -e $record ]]; then
+            utf8 "$record"
+            version=$(jq -Rrs 'gsub("\\A\\s+|\\s+\\z";"")' "$record")
         fi
         policy 'manifest($v;$v)' -Rs --arg v "$version" < "$file" >/dev/null
     done < "$tmp/members"
@@ -70,7 +75,9 @@ history() {
 }
 
 plan() {
-    local name=$1 ref=$2 vfile=releases/$1/version.txt log=releases/$1/CHANGELOG.md
+    local name=$1 ref=$2 dest
+    dest=$(release_dir "$name")
+    local vfile=$dest/version.txt log=$dest/CHANGELOG.md
     local version inherits tag start=$baseline last new member dir=$tmp/plans/$1
     inherits=$(jq -r --arg n "$name" '.[$n].inherits // false' "$tmp/units")
     read_at "$ref" "$vfile" > "$tmp/version"
@@ -107,7 +114,7 @@ plan() {
     new=$(policy 'map(.level)|max as $level|$v|advance($level)' -rs --arg v "$version" < "$tmp/notes")
     git tag --list "$name-v$new" > "$tmp/tag"
     [[ ! -s $tmp/tag ]] || fail "$name: tag already exists"
-    mkdir -p "$dir/releases/$name"
+    mkdir -p "$dir/$dest"
     printf '%s\n' "$new" > "$dir/$vfile"
     {
         printf '# %s\n\n## %s\n\n' "$name" "$new"
@@ -148,6 +155,19 @@ verify_update() {
         fail 'release PR must contain exactly one component proposal'
 }
 
+# The layout change may relocate the two records only as a byte-exact pair.
+relocated_records() {
+    local base=$1 file old new before after
+    for file in version.txt CHANGELOG.md; do
+        old=releases/updater/$file
+        new=updater/releases/$file
+        before=$(git ls-tree "$base" -- "$old" "$new") || return 1
+        after=$(git ls-tree HEAD -- "$old" "$new") || return 1
+        [[ $before == "100644 blob "*$'\t'"$old" && $before != *$'\n'* ]] || return 1
+        [[ $after == "${before%$old}$new" ]] || return 1
+    done
+}
+
 check() {
     local base=$1 file name proposal='' version
     [[ $base =~ ^[a-f0-9]{40}$ ]] || fail 'expected a full base commit'
@@ -158,6 +178,8 @@ check() {
     while IFS= read -r -d '' file; do
         case $file in
             version.txt|CHANGELOG.md|.release-please-manifest.json) fail 'legacy release metadata is frozen' ;;
+            releases/updater/*|updater/releases/*)
+                if ! relocated_records "$base"; then proposal=updater; fi ;;
             releases/*/*) proposal=${file#releases/}; proposal=${proposal%%/*} ;;
         esac
     done < "$tmp/diff"
@@ -168,9 +190,9 @@ check() {
         [[ $version == 0.1.0 ]] || fail 'wrong inherited version'
         jq -e 'keys==["glass","updater"] and all(.[];.inherits)' "$tmp/units" >/dev/null
         for name in glass updater; do
-            read_at HEAD "releases/$name/version.txt" > "$tmp/ver"
+            read_at HEAD "$(release_dir "$name")/version.txt" > "$tmp/ver"
             printf '0.1.0\n' | cmp -s - "$tmp/ver" || fail "unexpected bootstrap version: $name"
-            read_at HEAD "releases/$name/CHANGELOG.md" > "$tmp/log"
+            read_at HEAD "$(release_dir "$name")/CHANGELOG.md" > "$tmp/log"
             printf '# %s\n\n## 0.1.0\n\nInherited from [the original v0.1.0 release](../../CHANGELOG.md).\n' "$name" |
                 cmp -s - "$tmp/log" || fail "unexpected bootstrap log: $name"
         done
@@ -194,6 +216,9 @@ main() {
     parse_registry "$registry" > "$tmp/units"
     validate
     git ls-files --cached --others --exclude-standard -z > "$tmp/paths"
+    policy 'all($paths|split("\u0000")[]; (split("/")[:2]|join("/")) as $p |
+        ((retired + ["releases/updater"])|index($p)) == null)' \
+        -e --rawfile paths "$tmp/paths" < "$tmp/units" >/dev/null || fail "retired Updater package path"
     classify
     if [[ $command == stage || $command == check ]]; then
         [[ $# == 2 ]] || fail 'use stage NEW_DIRECTORY or check BASE'
@@ -210,9 +235,9 @@ main() {
         dir=$tmp/plans/$name
         [[ -d $dir ]] || continue
         printf '%s ' "$name"
-        cat "$dir/releases/$name/version.txt"
+        cat "$dir/$(release_dir "$name")/version.txt"
         if [[ $command == stage ]]; then cp -R -- "$dir" "$2/"
-        else jq -Rrs 'split("\n## ")[1]' "$dir/releases/$name/CHANGELOG.md"; fi
+        else jq -Rrs 'split("\n## ")[1]' "$dir/$(release_dir "$name")/CHANGELOG.md"; fi
     done < "$tmp/names"
 }
 

@@ -10,7 +10,7 @@ if [[ -n ${CHROME_BIN:-} && ! -x $CHROME_BIN ]]; then
 fi
 export BLOOD_TOOLCHAIN_AUTO=0
 mkdir "$tmp/pkg"
-cp workspace.blood "$tmp/"
+echo 'Workspace { toolchain: "0.0.30", members: ["pkg/web_sys", "pkg/router"] }' > "$tmp/workspace.blood"
 cp -R pkg/web_sys pkg/router "$tmp/pkg/"
 (
     cd "$tmp"

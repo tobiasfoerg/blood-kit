@@ -5,7 +5,7 @@ constant `0x01` repeated 32 times. Anyone can forge signatures made with it.
 Never use this seed or key for real signing, and never trust it in production.
 The artifact is a valid 22-byte empty ZIP with no entries and is not an installable
 application. This document is self-contained and suitable as
-`tests/updater_consumer/VECTORS.md`.
+`updater/tests/updater_consumer/VECTORS.md`.
 
 ## Constants and encoding
 

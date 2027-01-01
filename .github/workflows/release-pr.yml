@@ -33,6 +33,7 @@ jobs:
           for dir in "$RUNNER_TEMP"/proposals/*; do
             name=${dir##*/}
             dest="releases/$name"
+            if [[ "$name" == updater ]]; then dest=updater/releases; fi
             version=$(cat "$dir/$dest/version.txt")
             [[ "$name" =~ ^[a-z][a-z0-9_-]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             prefix="release/$name/"
@@ -46,7 +47,7 @@ jobs:
             mkdir -p "$dest"
             cp "$dir/$dest/version.txt" "$dir/$dest/CHANGELOG.md" "$dest/"
             git add -- "$dest/version.txt" "$dest/CHANGELOG.md"
-            for file in "$dir"/{apps,pkg,tests}/*/package.blood; do
+            for file in "$dir"/{apps,pkg,tests,updater/apps,updater/pkg,updater/tests}/*/package.blood; do
               path=${file#"$dir/"}
               cp "$file" "$path"
               git add -- "$path"
