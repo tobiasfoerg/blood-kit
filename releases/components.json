@@ -1,6 +1,7 @@
 {
   "baseline": "v0.1.0",
   "components": {
+    "router": { "paths": ["pkg/router"], "depends": ["web_sys"] },
     "web_sys": { "paths": ["pkg/web_sys"], "depends": [] },
     "glass": {
       "inherits": true,

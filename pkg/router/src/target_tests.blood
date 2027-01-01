@@ -1,0 +1,123 @@
+namespace router
+
+priv fn describe_route(move ctx: Context<()>) -> web_sys.Response {
+    let tenant = ctx.param_or("tenant", "-")
+    let version = ctx.param_or("version", "-")
+    let slug = ctx.param_or("slug", "-")
+    web_sys.Response.new(.Text("$tenant:$version:$slug")) ?? web_sys.Response.error()
+}
+
+test "optional groups capture only the selected branch" {
+    let routes: Router<()> = Router.new()
+    routes.get("/docs(/v:version(/:slug))", describe_route)
+    assert routes.len() == 1
+    let root = routes.fetch(web_sys.Request.new("https://example.test/docs")?, ())
+    assert root.text()? == "-:-:-"
+    let version = routes.fetch(web_sys.Request.new("https://example.test/docs/v2")?, ())
+    assert version.text()? == "-:2:-"
+    let page = routes.fetch(web_sys.Request.new("https://example.test/docs/v2/a%2Fb")?, ())
+    assert page.text()? == "-:2:a/b"
+    let missing = routes.fetch(web_sys.Request.new("https://example.test/docs/page")?, ())
+    assert missing.status == 404
+}
+
+test "optional suffixes and independent groups use the most specific matching branch" {
+    let routes: Router<()> = Router.new()
+    routes.get("/blog(/archive)/:slug(.html)", describe_route)
+    let page = routes.fetch(web_sys.Request.new("https://example.test/blog/caf%C3%A9.html")?, ())
+    assert page.text()? == "-:-:café"
+    let archive = routes.fetch(web_sys.Request.new("https://example.test/blog/archive/hello")?, ())
+    assert archive.text()? == "-:-:hello"
+    let both = routes.fetch(web_sys.Request.new("https://example.test/blog/archive/hello.html")?, ())
+    assert both.text()? == "-:-:hello"
+}
+
+test "malformed and oversized optionals do not produce partial routes" {
+    assert path_variants("/docs(/:id").is_empty()
+    assert path_variants("/docs)").is_empty()
+    assert path_variants("/docs()").is_empty()
+    assert path_variants("/(a)(b)(c)(d)(e)(f)(g)").is_empty()
+    assert path_variants("/(a)(b)(c)(d)(e)(f)").len() == 64
+}
+
+test "only the selected branch affects ranking and HEAD fallback" {
+    let routes: Router<()> = Router.new()
+    routes.head("/docs/:slug", home_handler)
+    routes.get("/docs(/new)", report_handler)
+    routes.get("/docs/:slug", describe_route)
+    let head = web_sys.Request.new("https://example.test/docs/new", web_sys.RequestInit { method: .Some("HEAD") })?
+    let res = routes.fetch(move head, ())
+    assert res.status == 201
+    assert res.body.is_null()
+    let page = routes.fetch(web_sys.Request.new("https://example.test/docs/guide")?, ())
+    assert page.text()? == "-:-:guide"
+}
+
+test "encoded pattern punctuation is literal and a parameter must be nonempty" {
+    let routes: Router<()> = Router.new()
+    routes.get("/docs/%28draft%29", home_handler)
+    routes.get("/docs/v:version.json", describe_route)
+    let draft = routes.fetch(web_sys.Request.new("https://example.test/docs/(draft)")?, ())
+    assert draft.text()? == "home"
+    let version = routes.fetch(web_sys.Request.new("https://example.test/docs/v1.json")?, ())
+    assert version.text()? == "-:1:-"
+    let empty = routes.fetch(web_sys.Request.new("https://example.test/docs/v.json")?, ())
+    assert empty.status == 404
+}
+
+test "query constraints distinguish absent, empty and repeated values" {
+    let routes: Router<()> = Router.new()
+    routes.get("/search", home_handler)
+    routes.get("/search?q", query_present)
+    routes.get("/search?q=", static_handler)
+    routes.get("/search?q=a+b&preview", describe_route)
+    let absent = routes.fetch(web_sys.Request.new("https://example.test/search")?, ())
+    assert absent.text()? == "home"
+    let empty = routes.fetch(web_sys.Request.new("https://example.test/search?q=")?, ())
+    assert empty.text()? == "static"
+    let present = routes.fetch(web_sys.Request.new("https://example.test/search?q=test")?, ())
+    assert present.text()? == "present"
+    let repeated = routes.fetch(web_sys.Request.new("https://example.test/search?preview&q=x&q=a%20b")?, ())
+    assert repeated.text()? == "-:-:-"
+}
+
+priv fn query_present(move ctx: Context<()>) -> web_sys.Response {
+    plain_response("present")
+}
+
+priv fn mark_tenant(move ctx: Context<()>, move next: Next<()>) -> web_sys.Response {
+    let tenant = ctx.param_or("tenant", "-")
+    let slug = ctx.param_or("slug", "-")
+    let res = next.call(move ctx)
+    res.status_text = "$tenant/$slug"
+    res
+}
+
+test "host and path captures reach middleware and handlers together" {
+    let routes: Router<()> = Router.new()
+    routes.use(mark_tenant)
+    routes.get("/docs/*", home_handler)
+    routes.get("https://:tenant.example.test/docs(/v:version)/:slug", describe_route)
+    routes.get("https://www.example.test/docs/:slug", static_handler)
+    let tenant = routes.fetch(web_sys.Request.new("https://Ada.example.test/docs/v3/readme")?, ())
+    assert tenant.status_text == "ada/readme"
+    assert tenant.text()? == "ada:3:readme"
+    let www = routes.fetch(web_sys.Request.new("https://www.example.test/docs/index")?, ())
+    assert www.text()? == "static"
+    let other = routes.fetch(web_sys.Request.new("http://www.example.test/docs/index")?, ())
+    assert other.text()? == "home"
+}
+
+test "Allow includes only methods matching host, optional path and query" {
+    let routes: Router<()> = Router.new()
+    routes.post("//api.example.test/docs(/:slug)?preview", home_handler)
+    routes.put("//other.example.test/docs/:slug", home_handler)
+    routes.delete("/docs/:slug?published", home_handler)
+    let head = web_sys.Request.new("https://api.example.test/docs/foo?preview", web_sys.RequestInit { method: .Some("HEAD") })?
+    let res = routes.fetch(move head, ())
+    assert res.status == 405
+    assert res.headers.get("allow")? == .Some("POST")
+    assert res.body.is_null()
+    let missing = routes.fetch(web_sys.Request.new("https://api.example.test/docs/foo")?, ())
+    assert missing.status == 404
+}

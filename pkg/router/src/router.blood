@@ -1,0 +1,259 @@
+/// A portable Fetch API router inspired by Remix's fetch-router.
+namespace router
+
+/// The continuation passed to middleware. Calling it runs the remaining
+/// middleware and then the matched route handler or fallback response.
+@derive(Copy)
+pub struct Next<C> {
+    priv run: fn(move Context<C>) -> web_sys.Response,
+}
+
+/// Continue the request through the remaining middleware and endpoint.
+pub fn Next.call<C>(move next: Next<C>, move ctx: Context<C>) -> web_sys.Response {
+    let run = next.run
+    run(move ctx)
+}
+
+@derive(Copy)
+priv struct Middleware<C> {
+    priv run: fn(move Context<C>, move Next<C>) -> web_sys.Response,
+}
+
+priv struct Chain<C> {
+    priv middlewares: Vec<Middleware<C>> = [],
+    priv endpoint: Option<fn(move Context<C>) -> web_sys.Response> = .None,
+    priv fallback: Option<web_sys.Response> = .None,
+}
+
+/// The request-scoped value passed to route handlers and middleware.
+pub struct Context<C> {
+    pub request: web_sys.Request,
+    pub url: web_sys.URL,
+    pub method: str,
+    pub params: Map<str, str>,
+    pub state: C,
+    priv chain: Chain<C>,
+}
+
+/// Read a captured path parameter.
+pub fn Context.param<C>(ctx: Context<C>, name: str) -> Option<str> {
+    ctx.params.get_cloned_str(name)
+}
+
+/// Read a captured path parameter, or return `default` when it is absent.
+pub fn Context.param_or<C>(ctx: Context<C>, name: str, default: str) -> str {
+    ctx.params.get_cloned_str(name) ?? default.clone()
+}
+
+/// Read a request header, or `.None` when it is absent or invalid.
+pub fn Context.header<C>(ctx: Context<C>, name: str) -> Option<str> {
+    ctx.request.headers.get(name) ?? .None
+}
+
+priv struct Route<C> {
+    priv method: str,
+    priv target: Target,
+    priv handler: fn(move Context<C>) -> web_sys.Response,
+}
+
+/// A route table that dispatches Fetch requests to handlers.
+pub struct Router<C> {
+    priv routes: Vec<Route<C>> = [],
+    priv middlewares: Vec<Middleware<C>> = [],
+}
+
+pub fn Router.new<C>() -> Router<C> {
+    Router {}
+}
+
+/// Register a handler for a path or URL pattern, for example
+/// `//:tenant.example.test/docs(/:slug)?preview`. Use Fetch method normalization.
+/// `ANY` matches every request method.
+pub fn Router.route<C>(
+    mut router: Router<C>,
+    method: str,
+    path: str,
+    handler: fn(move Context<C>) -> web_sys.Response,
+) {
+    router.routes.push(Route {
+        method: web_sys.normalize_method(method),
+        target: parse_target(path),
+        handler,
+    })
+}
+
+pub fn Router.get<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("GET", path, handler)
+}
+
+pub fn Router.head<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("HEAD", path, handler)
+}
+
+pub fn Router.post<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("POST", path, handler)
+}
+
+pub fn Router.put<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("PUT", path, handler)
+}
+
+pub fn Router.patch<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("PATCH", path, handler)
+}
+
+pub fn Router.delete<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("DELETE", path, handler)
+}
+
+pub fn Router.options<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("OPTIONS", path, handler)
+}
+
+pub fn Router.any<C>(mut router: Router<C>, path: str, handler: fn(move Context<C>) -> web_sys.Response) {
+    router.route("ANY", path, handler)
+}
+
+/// Register middleware around the selected handler or fallback. Middleware runs in
+/// registration order. Call `next.call(move ctx)` to continue, or return a
+/// response directly to short-circuit the chain.
+pub fn Router.use<C>(
+    mut router: Router<C>,
+    middleware: fn(move Context<C>, move Next<C>) -> web_sys.Response,
+) {
+    router.middlewares.push(Middleware { run: middleware })
+}
+
+pub fn Router.len<C>(router: Router<C>) -> u64 {
+    router.routes.len()
+}
+
+pub fn Router.is_empty<C>(router: Router<C>) -> bool {
+    router.routes.is_empty()
+}
+
+/// Dispatch one request. `state` is moved into the matched handler's context.
+pub fn Router.fetch<C>(router: Router<C>, move request: web_sys.Request, move state: C) -> web_sys.Response {
+    let method = request.method.clone()
+    let is_head = method == "HEAD"
+    let url = match web_sys.URL.parse(request.url) {
+        .Some(url) => url,
+        .None => {
+            let response = text_response(400, "Bad Request")
+            if is_head { return without_body(move response) }
+            return response
+        },
+    }
+    let pathname = url.pathname()
+    let parts = request_parts(pathname)
+
+    let best_index: Option<u64> = .None
+    let best_path: u64 = 0
+    let best_head_fallback = false
+    let allowed: Vec<str> = []
+
+    for i in 0..router.routes.len() {
+        let .Some(route) = router.routes.get_view(i) else { continue }
+        let .Some(path) = match_target(route.target, url, parts) else { continue }
+
+        let is_head_fallback = is_head && route.method == "GET"
+        if route.method != "ANY" && route.method != method && !is_head_fallback {
+            if best_index.is_none() && !allowed.contains(route.method) {
+                allowed.push(route.method.clone())
+            }
+            continue
+        }
+
+        if best_index is .Some(index) {
+            let best = router.routes[index].target
+            if best_head_fallback && !is_head_fallback {
+                if outranks(best, best_path, route.target, path) { continue }
+            } else if !outranks(route.target, path, best, best_path) { continue }
+        }
+        best_index = .Some(i)
+        best_path = path
+        best_head_fallback = is_head_fallback
+    }
+
+    let chain: Chain<C> = Chain { middlewares: router.middlewares.clone() }
+    chain.middlewares.reverse()
+    let params = if best_index is .Some(index) {
+        chain.endpoint = .Some(router.routes[index].handler)
+        let target = router.routes[index].target
+        let captures = capture_parts(target.paths[best_path], parts)
+        host_capture(target.host, url, mut captures)
+        captures
+    } else {
+        chain.fallback = if allowed.is_empty() {
+            .Some(not_found(pathname))
+        } else {
+            .Some(method_not_allowed(method, allowed))
+        }
+        Map.new()
+    }
+    let response = dispatch_middleware(Context { request, url, method, params, state, chain })
+    if is_head {
+        return without_body(move response)
+    }
+    response
+}
+
+priv fn dispatch_middleware<C>(move ctx: Context<C>) -> web_sys.Response {
+    let next = ctx.chain.middlewares.try_pop()
+    match move next {
+        .Some(middleware) => {
+            let run = middleware.run
+            run(move ctx, Next { run: { move c => dispatch_middleware(move c) } })
+        },
+        .None => run_endpoint(move ctx),
+    }
+}
+
+priv fn run_endpoint<C>(move ctx: Context<C>) -> web_sys.Response {
+    match ctx.chain.endpoint {
+        .Some(handler) => handler(move ctx),
+        .None => match ctx.chain.fallback {
+            .Some(response) => response,
+            .None => web_sys.Response.error(),
+        },
+    }
+}
+
+priv fn text_response(status: u16, move body: str) -> web_sys.Response {
+    web_sys.Response.new(.Text(body), web_sys.ResponseInit { status }) ?? web_sys.Response.error()
+}
+
+priv fn not_found(pathname: str) -> web_sys.Response {
+    text_response(404, "Not Found: ${pathname}")
+}
+
+priv fn method_not_allowed(method: str, allowed: Vec<str>) -> web_sys.Response {
+    let allow = format_allow(allowed)
+    let headers = web_sys.Headers.new([("allow", allow)]) ?? return web_sys.Response.error()
+    let body = "Method Not Allowed: $method"
+    web_sys.Response.new(.Text(body), web_sys.ResponseInit { status: 405, headers }) ?? web_sys.Response.error()
+}
+
+/// HEAD responses keep status, status text, and headers but never a body.
+priv fn without_body(move response: web_sys.Response) -> web_sys.Response {
+    // Keep the original header guard and redirect metadata.
+    let empty = web_sys.Response.new() ?? return web_sys.Response.error()
+    response.body = move empty.body
+    response
+}
+
+// Follow Remix's Allow ordering and advertise HEAD whenever GET is allowed.
+priv fn format_allow(methods: Vec<str>) -> str {
+    let ordered: Vec<str> = []
+    for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+        if methods.contains(method) || (method == "HEAD" && methods.contains("GET")) {
+            ordered.push(method.clone())
+        }
+    }
+    for method in methods {
+        if !ordered.contains(method) {
+            ordered.push(method.clone())
+        }
+    }
+    std.text.join(ordered, ", ")
+}

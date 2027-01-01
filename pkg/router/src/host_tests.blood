@@ -1,0 +1,121 @@
+namespace router
+
+priv fn test_url(text: str) -> web_sys.URL fails { std.Malformed } {
+    web_sys.URL.new(text)?
+}
+
+priv fn test_params(pattern: HostPattern, url: web_sys.URL) -> Map<str, str> {
+    let params: Map<str, str> = Map.new()
+    host_capture(pattern, url, mut params)
+    params
+}
+
+test "empty host pattern is unconstrained" {
+    let pattern = parse_host("")
+    assert host_matches(pattern, test_url("http://example.com/")?)
+    assert host_matches(pattern, test_url("https://example.com:8443/")?)
+    assert host_matches(pattern, test_url("https://[::1]:8443/")?)
+    assert test_params(pattern, test_url("https://example.com/")?).is_empty()
+}
+
+test "static hosts match case-insensitively with optional scheme and port" {
+    let host = parse_host("//Example.COM")
+    assert host_matches(host, test_url("http://example.com/")?)
+    assert host_matches(host, test_url("https://example.com/")?)
+    assert !host_matches(host, test_url("https://example.org/")?)
+    assert !host_matches(host, test_url("https://example.com:8443/")?)
+
+    let secure = parse_host("https://example.com")
+    assert host_matches(secure, test_url("https://EXAMPLE.com/")?)
+    assert !host_matches(secure, test_url("http://example.com/")?)
+
+    let port = parse_host("//example.com:8443")
+    assert host_matches(port, test_url("https://example.com:8443/")?)
+    assert !host_matches(port, test_url("https://example.com/")?)
+
+    let default_port = parse_host("https://example.com:443")
+    assert host_matches(default_port, test_url("https://example.com/")?)
+    assert host_matches(default_port, test_url("https://example.com:443/")?)
+    assert !host_matches(default_port, test_url("http://example.com:443/")?)
+
+    let secure_any_port = parse_host("https://example.com:8443")
+    assert host_matches(secure_any_port, test_url("https://example.com:8443/")?)
+    assert !host_matches(secure_any_port, test_url("https://example.com/")?)
+}
+
+test "parameter labels capture one nonempty label" {
+    let pattern = parse_host("//:tenant.example.com")
+    assert host_matches(pattern, test_url("https://Acme.example.com/")?)
+    assert !host_matches(pattern, test_url("https://example.com/")?)
+    assert !host_matches(pattern, test_url("https://a.b.example.com/")?)
+    assert !host_matches(pattern, test_url("https://[::1]/")?)
+
+    let params = test_params(pattern, test_url("https://Acme.example.com/")?)
+    assert params.get_cloned_str("tenant") == .Some("acme")
+}
+
+test "invalid authorities never broaden a route" {
+    let url = test_url("https://example.com/")?
+    for invalid in ["//", "//example.com:bad", "//example.com:65536", "//example.com:"] {
+        assert !host_matches(parse_host(invalid), url)
+    }
+    assert !host_matches(parse_host("//[::1]extra"), test_url("http://[::1]/")?)
+}
+
+test "host wildcard and parameter captures align from the suffix" {
+    let pattern = parse_host("//*prefix.:tenant.example.test")
+    let url = test_url("https://a.b.c.example.test/")?
+    assert host_matches(pattern, url)
+    let params = test_params(pattern, url)
+    assert params.lookup("prefix") == .Some("a.b")
+    assert params.lookup("tenant") == .Some("c")
+}
+
+test "leading wildcard captures remaining labels and ignores empty names" {
+    let wildcard = parse_host("//*.example.com")
+    assert host_matches(wildcard, test_url("https://api.example.com/")?)
+    assert host_matches(wildcard, test_url("https://api.v2.example.com/")?)
+    assert !host_matches(wildcard, test_url("https://example.com/")?)
+    assert !host_matches(wildcard, test_url("https://notexample.com/")?)
+    assert test_params(wildcard, test_url("https://api.example.com/")?).is_empty()
+
+    let named = parse_host("//*sub.example.com")
+    assert host_matches(named, test_url("https://api.v2.example.com/")?)
+    let params = test_params(named, test_url("https://api.v2.example.com/")?)
+    assert params.get_cloned_str("sub") == .Some("api.v2")
+
+    let any = parse_host("*all")
+    assert host_matches(any, test_url("https://example.com/")?)
+    assert host_matches(any, test_url("https://[::1]/")?)
+    assert test_params(any, test_url("https://Example.com/")?).get_cloned_str("all") == .Some("example.com")
+    assert test_params(parse_host("*"), test_url("https://example.com/")?).is_empty()
+}
+
+test "IPv6 literals are canonical static hosts" {
+    assert host_matches(parse_host("[::1]"), test_url("http://[::1]/")?)
+    assert host_matches(parse_host("[2001:DB8:0:0::1]"), test_url("http://[2001:db8::1]/")?)
+    assert host_matches(parse_host("http://[::1]:8080"), test_url("http://[::1]:8080/")?)
+    assert !host_matches(parse_host("http://[::1]:8080"), test_url("http://[::1]/")?)
+    assert !host_matches(parse_host("//:name"), test_url("http://[::1]/")?)
+}
+
+test "specificity ranks constrained over unconstrained and static over params over wildcard" {
+    let any = parse_host("")
+    let wildcard = parse_host("*.example.com")
+    let param = parse_host(":tenant.example.com")
+    let static = parse_host("api.example.com")
+    let origin = parse_host("https://api.example.com:8443")
+
+    assert host_more_specific(static, any)
+    assert !host_more_specific(any, static)
+    assert host_more_specific(static, param)
+    assert !host_more_specific(param, static)
+    assert host_more_specific(param, wildcard)
+    assert !host_more_specific(wildcard, param)
+    assert host_more_specific(wildcard, any)
+    assert host_more_specific(origin, static)
+    assert !host_more_specific(static, origin)
+    assert host_more_specific(parse_host("https://example.com"), parse_host("//example.com"))
+    assert host_more_specific(parse_host("//example.com:8443"), parse_host("//example.com"))
+    assert !host_more_specific(parse_host("//:a.example.com"), parse_host("//:b.example.com"))
+}

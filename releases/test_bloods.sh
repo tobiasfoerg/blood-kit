@@ -10,6 +10,9 @@ tmp="$work/real registry"
 mkdir "$tmp"
 parse_registry "$registry" > "$tmp/units"
 validate
+policy 'classify(["pkg/web_sys/host/index.mjs"]) == {direct:["web_sys"], review:["router","web_sys"]} and
+        classify(["pkg/router/src/router.blood"]) == {direct:["router"], review:["router"]}' \
+    -e < "$tmp/units" >/dev/null
 while IFS=$'\t' read -r member owner; do
     printf '%s/module with spaces\nand tabs\t.blood\0' "$member" > "$tmp/paths"
     classify

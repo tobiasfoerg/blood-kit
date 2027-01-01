@@ -15,6 +15,11 @@ and fetches committed Git dependencies. Set `CHROME_BIN` to the browser
 executable if it is outside the usual locations.
 The full workspace below requires macOS.
 
+[router](pkg/router/README.md) dispatches requests in memory using only
+`web_sys`. Pin both Git subdirectories to the same commit. The
+[greeting example](pkg/router/examples/greeting_tests.blood.in) runs without
+a Worker, server or additional capabilities.
+
 ## Build a Settings window
 
 From the repository root, open the [Glass starter](apps/glass-starter/desktop.blood):

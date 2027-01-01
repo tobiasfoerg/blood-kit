@@ -1,0 +1,15 @@
+namespace router_check
+
+priv fn greet(move ctx: router.Context<str>) -> web_sys.Response {
+    let name = ctx.param_or("name", "world")
+    web_sys.Response.new(.Text("${ctx.state}, $name!")) ?? web_sys.Response.error()
+}
+
+test "route a greeting" {
+    let routes: router.Router<str> = router.Router.new()
+    routes.get("/hello/:name", greet)
+    let request = web_sys.Request.new("https://example.org/hello/Ada")?
+    let response = routes.fetch(move request, "Hello")
+    assert response.status == 200
+    assert response.text()? == "Hello, Ada!"
+}

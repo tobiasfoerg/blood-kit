@@ -1,0 +1,6 @@
+Package {
+    name: "router"
+    deps: [Dep { name: "web_sys", caps: [] }]
+    caps: []
+    src: "src"
+}

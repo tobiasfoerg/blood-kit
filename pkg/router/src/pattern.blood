@@ -1,0 +1,108 @@
+namespace router
+
+priv enum Segment {
+    Static(str),
+    Param(str, str, str),
+    Wildcard(str),
+}
+
+priv struct Pattern {
+    priv segments: Vec<Segment>,
+}
+
+// Split before decoding so %2F stays inside a single segment. Keep empty
+// segments, including the final one in `/files/`.
+priv fn split_path_segments(path: str) -> Vec<str> {
+    if path.starts_with("/") { return path[1..].clone().split("/") }
+    path.split("/")
+}
+
+priv fn decode_component(raw: str) -> str {
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, raw)
+    text
+}
+
+priv fn request_parts(path: str) -> Vec<str> {
+    let parts = split_path_segments(path)
+    for part in mut parts {
+        if part.contains("%") { part = decode_component(part) }
+    }
+    parts
+}
+
+priv fn pattern_parse(path: str) -> Pattern {
+    let segments: Vec<Segment> = []
+    for raw in split_path_segments(path) {
+        if raw.starts_with("*") {
+            segments.push(.Wildcard(raw[1..].clone()))
+        } else if (try raw.split_once(":")) is .Ok(pair) && !pair.after.is_empty() {
+            let end = pair.after.find(".") ?? pair.after.len()
+            segments.push(.Param(
+                decode_component(pair.before),
+                pair.after[..end].clone(),
+                decode_component(pair.after[end..]),
+            ))
+        } else {
+            segments.push(.Static(decode_component(raw)))
+        }
+    }
+    Pattern { segments }
+}
+
+priv fn matches_parts(pattern: Pattern, parts: Vec<str>) -> bool {
+    let count = pattern.segments.len()
+    if parts.len() < count { return false }
+    for i in 0..count {
+        match pattern.segments[i] {
+            .Static(text) => if text != parts[i] { return false },
+            .Param(prefix, _, suffix) => {
+                if parts[i].len() <= prefix.len() + suffix.len() ||
+                    !parts[i].starts_with(prefix) || !parts[i].ends_with(suffix) { return false }
+            },
+            .Wildcard(_) => return i + 1 == count,
+        }
+    }
+    parts.len() == count
+}
+
+// Only the winning pattern needs a parameter map.
+priv fn capture_parts(pattern: Pattern, parts: Vec<str>) -> Map<str, str> {
+    let params: Map<str, str> = Map.new()
+    for i in 0..pattern.segments.len() {
+        match pattern.segments[i] {
+            .Param(prefix, name, suffix) => {
+                let end = parts[i].len() - suffix.len()
+                params.insert(name.clone(), parts[i][prefix.len()..end].clone())
+            },
+            .Wildcard(name) => if !name.is_empty() {
+                params.insert(name.clone(), std.text.join(parts.slice(i, parts.len()), "/"))
+            },
+            .Static(_) => {},
+        }
+    }
+    params
+}
+
+priv fn segment_weight(segment: Segment) -> u8 {
+    match segment {
+        .Static(_) => 4,
+        .Param(prefix, _, suffix) => if prefix.is_empty() && suffix.is_empty() { 2 } else { 3 },
+        .Wildcard(_) => 1,
+    }
+}
+
+priv fn pattern_more_specific(a: Pattern, b: Pattern) -> bool {
+    for i in 0..std.num.min(a.segments.len(), b.segments.len()) {
+        let left = segment_weight(a.segments[i])
+        let right = segment_weight(b.segments[i])
+        if left != right { return left > right }
+        if a.segments[i] is .Param(ap, _, asuffix) {
+            if b.segments[i] is .Param(bp, _, bsuffix) {
+                if ap.len() != bp.len() { return ap.len() > bp.len() }
+                if asuffix.len() != bsuffix.len() { return asuffix.len() > bsuffix.len() }
+            }
+        }
+    }
+    a.segments.len() > b.segments.len()
+}
