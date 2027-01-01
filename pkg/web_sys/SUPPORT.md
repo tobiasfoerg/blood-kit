@@ -11,7 +11,7 @@ the tests cover selected examples and algorithms, not full WPT conformance.
 | Headers | `HostHeaders.new`, `get`, `append`, `set` | Header validation, guards, sorting, combining and separate Set-Cookie lines. Host constructor takes no initializer. |
 | Encoding | `HostTextEncoder.new`, `encode` | UTF-8 encoding, streaming decoding for selected encodings, BOM and fatal handling, Base64 helpers. Blood strings cannot contain lone surrogates. |
 | Fetch | — | Request and Response construction, header rules, cloning, buffered bodies and JSON. No network request, browser CORS enforcement or redirect processing. |
-| Streams | — | Local byte readers, locks, tee and transfer descriptions. Live sources need an embedding. No general WritableStream or TransformStream. |
+| Streams | — | Local byte readers, locks, tee, [bounded writable and transform queues](STREAMS.md), resumable pipes and transfer descriptions. Live sources need an embedding. |
 | Blob, File, FormData | — | Byte slices, file metadata, repeated fields and multipart parsing and writing. No HTML form constructor. |
 | Abort | — | Controllers, dependent signals, listeners and deadlines. Host scheduling and disconnect handling belong to the embedding. |
 | Events | — | [Single-target dispatch](#portable-events), capture and regular listeners, cancellation, abort signals and listener errors. |
@@ -60,8 +60,7 @@ There is no implicit fallback to portable values.
 
 ## Planned work
 
-The next portable milestones are writable and transform streams with
-bounded queues, an explicit Fetch option matrix shared with embeddings,
+The next portable milestones are an explicit Fetch option matrix shared with embeddings
 and pinned Web Platform Test comparisons with documented exclusions.
 Network dispatch policy and invocation lifetimes stay with each embedding.
 

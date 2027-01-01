@@ -11,6 +11,7 @@ const cases = [
   "expired handle",
   ...grants.map((name) => `denied ${name}`),
   "EventTarget",
+  "Streams",
 ];
 
 function check(ok, label) {
@@ -142,6 +143,91 @@ function eventTrace() {
   }
 }
 
+async function streamStates() {
+  let states = 0;
+  const gate = Promise.withResolvers();
+  let received;
+  let closed = false;
+  const sink = new WritableStream(
+    {
+      write(chunk) {
+        received = chunk;
+        return gate.promise;
+      },
+      close() {
+        closed = true;
+      },
+    },
+    new ByteLengthQueuingStrategy({ highWaterMark: 2 }),
+  );
+  const writer = sink.getWriter();
+  if (sink.locked && writer.desiredSize === 2) states += 1;
+  const pending = writer.write(Uint8Array.of(1, 2));
+  let ready = false;
+  const resumed = writer.ready.then(() => {
+    ready = true;
+  });
+  await Promise.resolve();
+  if (!ready && writer.desiredSize === 0) states += 2;
+  gate.resolve();
+  await Promise.all([pending, resumed]);
+  if (
+    ready &&
+    writer.desiredSize === 2 &&
+    received.length === 2 &&
+    received[0] === 1 &&
+    received[1] === 2
+  )
+    states += 4;
+  await writer.close();
+  writer.releaseLock();
+  if (closed && !sink.locked) states += 8;
+
+  const failure = new Error("transform failed");
+  const source = new ReadableStream({
+    start(c) {
+      c.enqueue(Uint8Array.of(3));
+      c.close();
+    },
+  });
+  const transform = new TransformStream({
+    transform() {
+      throw failure;
+    },
+  });
+  let reason;
+  const failed = new WritableStream({
+    abort(error) {
+      reason = error;
+    },
+  });
+  try {
+    await source.pipeThrough(transform).pipeTo(failed);
+  } catch (error) {
+    if (error !== failure) throw error;
+    if (reason === failure && !failed.locked) states += 16;
+  }
+
+  let cancelled = false;
+  const upstream = new ReadableStream({
+    start(c) {
+      c.enqueue(Uint8Array.of(4));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const stopped = new WritableStream();
+  await stopped.abort("sink stop");
+  try {
+    await upstream.pipeTo(stopped);
+  } catch (error) {
+    if (error !== "sink stop") throw error;
+    if (cancelled && !upstream.locked && !stopped.locked) states += 32;
+  }
+  return states;
+}
+
 function run({ host, wasm }, which, id = 0) {
   const label = cases[which];
   try {
@@ -159,6 +245,7 @@ export async function bindings() {
   const second = instance(suite);
   for (let which = 0; which < 5; which++) run(first, which);
   run(first, 10, eventTrace());
+  run(first, 11, await streamStates());
   for (const [i, name] of grants.entries()) {
     const allowed = grants.filter((g) => g !== name);
     const { host, wasm, calls } = instance(demo, allowed);

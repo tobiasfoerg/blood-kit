@@ -101,6 +101,45 @@ priv fn events(expected: i32) fails { web_sys.DispatchError } {
     assert trace == expected
 }
 
+// Compare observable states at matching demand boundaries. A blocked pump
+// resumes explicitly; the browser resolves the writer's ready promise.
+priv fn streams(expected: i32) fails { web_sys.StreamError } {
+    let states: i32 = 0
+    let sink = web_sys.WritableStream.new(2)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    if sink.locked() && writer.desired_size() == 2 { states += 1 }
+    writer.write([1u8, 2])?
+    if !writer.ready() && writer.desired_size() == 0 { states += 2 }
+    assert writer.try_write([3u8]) is .Err(.WouldBlock(_))
+    assert sink.take_chunk() == .Some([1u8, 2])
+    if writer.ready() && writer.desired_size() == 2 { states += 4 }
+    writer.close()?
+    if sink.is_closed() && !sink.locked() { states += 8 }
+
+    let source = web_sys.ReadableStream.from_bytes([3u8])
+    let transform = web_sys.TransformStream.new(web_sys.TransformStream.failing, 2, 2)
+    let piped = source.pipe_through_transform(transform)?
+    defer piped.release()
+    let failed = web_sys.WritableStream.new(2)
+    defer failed.release()
+    let destination = failed.get_writer()?
+    defer destination.release_lock()
+    assert piped.pipe_to(destination, 2) is .Err(.Errored)
+    if failed.error_reason() == .Some("transform failed") && !failed.locked() { states += 16 }
+
+    let upstream = web_sys.ReadableStream.from_bytes([4u8])
+    let stopped = web_sys.WritableStream.new(2)
+    defer stopped.release()
+    let aborted = stopped.get_writer()?
+    defer aborted.release_lock()
+    aborted.abort("sink stop")
+    assert upstream.pipe_to(aborted, 2) is .Err(.Aborted)
+    if upstream.is_cancelled() && !upstream.locked() && !stopped.locked() { states += 32 }
+    assert states == 63 && states == expected
+}
+
 priv fn run(which: i32, id: i32) needs { web_sys.WebHost } fails { web_sys.HostError } {
     match which {
         0 => urls()?,
@@ -126,6 +165,7 @@ priv fn run(which: i32, id: i32) needs { web_sys.WebHost } fails { web_sys.HostE
         8 => { assert (try web_sys.HostHeaders.new()) is .Err(.Unavailable) },
         9 => { assert (try web_sys.HostTextEncoder.new()) is .Err(.Unavailable) },
         10 => { assert (try events(id)).is_ok() },
+        11 => { assert (try streams(id)).is_ok() },
         _ => { assert false },
     }
 }

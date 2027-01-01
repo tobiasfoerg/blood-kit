@@ -19,13 +19,13 @@ try {
   for (const name of ["Window", "Worker"]) {
     const result = results[name];
     if (
-      result?.cases !== 11 ||
+      result?.cases !== 12 ||
       result.imports !== symbols.length ||
       result.observations?.length !== 22
     )
       throw new Error(`${name}: incomplete browser report`);
     console.log(
-      `${name}: ${result.cases} Blood cases, ${result.imports} Wasm imports, 4 bound APIs + EventTarget`,
+      `${name}: ${result.cases} Blood cases, ${result.imports} Wasm imports, 4 bound APIs + EventTarget and Streams`,
     );
     const path = join(temp, `${name}.json`);
     writeFileSync(path, JSON.stringify(result.observations));
