@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, chore/blood-0-0-30, feat/web-sys]
+    branches: [main, phase3/events, phase3/streams]
     types: [opened, reopened, synchronize, edited]
 permissions:
   contents: read

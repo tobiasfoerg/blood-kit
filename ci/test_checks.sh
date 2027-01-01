@@ -17,7 +17,7 @@ rejects() { if "$@" >/dev/null 2>&1; then bad "$@"; fi; }
 
 workflow=.github/workflows/checks.yml
 for text in 'name: Bloods checks' $'push:\n    branches: [main]' \
-    $'pull_request:\n    branches: [main, chore/blood-0-0-30, feat/web-sys]' $'schedule:\n    - cron:' \
+    $'pull_request:\n    branches: [main, phase3/events, phase3/streams]' $'schedule:\n    - cron:' \
     $'jobs:\n  bloods:' $'permissions:\n  contents: read' 'ref: ${{ github.sha }}' \
     'fetch-depth: 0' 'persist-credentials: false' 'github.event.pull_request.base.sha || github.event.before' \
     'run: bash ci/checks.sh ci' 'if: failure()' 'GITHUB_STEP_SUMMARY' 'shasum -a 256 -c -'; do
