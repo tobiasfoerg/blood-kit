@@ -2,3 +2,4 @@
 *.log
 .DS_Store
 .blood/
+/node_modules/

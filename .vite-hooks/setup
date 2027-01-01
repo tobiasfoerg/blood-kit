@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# Only configure a development checkout, never an archive inside another repo.
+[ -e .git ] || exit 0
+hooks=$(git rev-parse --git-path hooks)
+[ "$hooks" != .vite-hooks ] || exit 0
+for hook in "$hooks"/*; do
+  case "$hook" in *.sample) continue ;; esac
+  if [ -f "$hook" ] && [ -x "$hook" ]; then
+    echo "Existing Git hook at $hook; integrate .vite-hooks manually." >&2
+    exit 1
+  fi
+done
+git config --local core.hooksPath .vite-hooks

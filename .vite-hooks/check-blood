@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+export BLOOD_TOOLCHAIN_AUTO=0 BLOOD_OFFLINE=1
+version=$(blood --version)
+case "$version" in
+  "blood 0.0.26 "*) ;;
+  *) echo "Bloods requires Blood 0.0.26; found $version" >&2; exit 1 ;;
+esac
+# A manifest can affect every member; it is not itself a source target.
+for path do
+  case "$path" in
+    workspace.blood|package.blood|*/package.blood) set --; break ;;
+  esac
+done
+blood check "$@"
+blood lint "$@"
