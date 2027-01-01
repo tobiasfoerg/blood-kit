@@ -1,0 +1,1494 @@
+namespace web_sys
+
+/// Recoverable stream state or operation failure.
+@derive(Copy, std.Eq)
+pub enum StreamError {
+    /// Another writer or reader already owns the side.
+    Locked,
+    /// The backing stream state has been released.
+    Released,
+    /// The stream was closed normally and accepts no more writes.
+    Closed,
+    /// The stream was aborted or cancelled with a reason.
+    Aborted,
+    /// A transform or sink failed.
+    Errored,
+    /// The bounded queue cannot accept this chunk yet.
+    WouldBlock,
+    /// This operation only applies to another stream kind.
+    Unsupported,
+    /// This operation is invalid in the current state.
+    Invalid,
+    /// A bounded chunk or transform output exceeded available capacity.
+    Overflow,
+}
+
+/// A write rejected before a chunk enters the queue, or a failure after it does.
+@derive(std.Eq)
+pub enum StreamWriteError {
+    /// The bounded queue is full. The chunk is returned unchanged.
+    WouldBlock { chunk: Vec<u8> },
+    /// The writable side is closing or closed. The chunk is returned unchanged.
+    Closed { chunk: Vec<u8> },
+    /// The writable side was aborted. The chunk is returned unchanged.
+    Aborted { chunk: Vec<u8>, reason: str },
+    /// The stream state was released. The chunk is returned unchanged.
+    Released { chunk: Vec<u8> },
+    /// A transform failed after accepting input, or the side already errored.
+    Failed { reason: str },
+}
+
+/// One read attempt from a portable readable side.
+@derive(std.Eq)
+pub enum ReadStep {
+    /// The next queued output chunk.
+    Chunk(Vec<u8>),
+    /// The stream is still open and no output is ready yet.
+    Pending,
+    /// The readable side closed normally and all chunks were drained.
+    End,
+}
+
+/// A read failure with the terminal reason when one exists.
+@derive(std.Eq)
+pub enum StreamReadError {
+    Aborted(str),
+    Failed(str),
+    Released,
+    Invalid,
+    /// A text scalar does not fit the destination or transform input capacity.
+    TooLarge,
+}
+
+/// One transform invocation result. With `failed` false, empty `bytes` skips
+/// output and nonempty `bytes` is the next output chunk. With `failed` true,
+/// `bytes` is the terminal UTF-8 failure reason.
+pub struct TransformReply {
+    priv bytes: Vec<u8>,
+    priv failed: bool,
+}
+
+pub fn TransformReply.chunk(move output: Vec<u8>) -> TransformReply {
+    TransformReply { bytes: move output, failed: false }
+}
+
+pub fn TransformReply.empty() -> TransformReply {
+    TransformReply { bytes: [], failed: false }
+}
+
+pub fn TransformReply.failed(reason: str) -> TransformReply {
+    TransformReply { bytes: std.bytes.of_str(reason), failed: true }
+}
+
+@derive(Copy)
+priv struct TransformRunner {
+    run: fn(mut Vec<u8>, [u8], bool) -> TransformReply,
+}
+
+pub fn TransformStream.identity(mut _state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done { TransformReply.empty() } else { TransformReply.chunk(input.to_vec()) }
+}
+
+pub fn TransformStream.failing(mut _state: Vec<u8>, _input: [u8], _done: bool) -> TransformReply {
+    TransformReply.failed("transform failed")
+}
+
+/// Bounded storage for queued byte chunks. Payload is capped at `capacity`
+/// bytes and chunk count is capped at `max_chunks`. Capacity and varint chunk
+/// metadata are allocated once so stalled producers do not grow the queue.
+priv struct ChunkQueue {
+    data: Vec<u8>,
+    lens: Vec<u8>,
+    head: u64,
+    data_start: u64,
+    bytes: u64,
+    count: u64,
+    capacity: u64,
+    max_chunks: u64,
+}
+
+priv fn read_varint(bytes: [u8], at: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let index = at
+    loop {
+        let byte = bytes[index]
+        index += 1
+        value |= (byte & 0x7f).to_u64() << shift
+        if (byte & 0x80) == 0 { break }
+        shift += 7
+    }
+    (value, index)
+}
+
+priv fn ChunkQueue.new(capacity: u64) -> ChunkQueue {
+    let cap = std.num.max(capacity, 1)
+    let max_chunks = std.num.max(cap, 1)
+    // One byte per empty/byte-sized chunk plus at most one extra byte per
+    // 128 payload bytes for wider varints bounds all metadata.
+    let lens_capacity = max_chunks + max_chunks / 128 + 1
+    let lens: Vec<u8> = Vec.with_capacity(lens_capacity)
+    ChunkQueue {
+        data: Vec.with_capacity(cap),
+        lens,
+        head: 0,
+        data_start: 0,
+        bytes: 0,
+        count: 0,
+        capacity: cap,
+        max_chunks,
+    }
+}
+
+priv fn ChunkQueue.chunks(q: ChunkQueue) -> u64 {
+    q.count
+}
+
+priv fn ChunkQueue.is_empty(q: ChunkQueue) -> bool {
+    q.count == 0
+}
+
+priv fn ChunkQueue.can_push(q: ChunkQueue, size: u64) -> bool {
+    if q.bytes >= q.capacity { return false }
+    if size > q.capacity || q.bytes + size > q.capacity { return false }
+    if size > 0xffffffffu64 { return false }
+    q.count < q.max_chunks
+}
+
+priv fn ChunkQueue.push(mut q: ChunkQueue, chunk: [u8]) -> bool {
+    let size = chunk.len()
+    if !q.can_push(size) { return false }
+    if q.head > 0 && q.lens.len() + 5 > q.lens.cap() {
+        let remaining_lens = q.lens.len() - q.head
+        if remaining_lens > 0 {
+            q.lens.copy_within(0, q.head, remaining_lens)
+        }
+        q.lens.truncate(remaining_lens)
+        q.head = 0
+    }
+    if q.data.len() + size > q.capacity {
+        let remaining = q.data.len() - q.data_start
+        if remaining > 0 {
+            q.data.copy_within(0, q.data_start, remaining)
+        }
+        q.data.truncate(remaining)
+        q.data_start = 0
+    }
+    q.data.push_bytes(chunk)
+    let encoded = size
+    loop {
+        let byte = (encoded & 0x7f).to_u8()
+        encoded >>= 7
+        if encoded == 0 {
+            q.lens.push(byte)
+            break
+        }
+        q.lens.push(byte | 0x80)
+    }
+    q.bytes += size
+    q.count += 1
+    true
+}
+
+priv fn ChunkQueue.pop(mut q: ChunkQueue) -> Option<Vec<u8>> {
+    if q.count == 0 { return .None }
+    let (size, next_head) = read_varint(q.lens, q.head)
+    let start = q.data_start
+    let end = start + size
+    let out = q.data[start..end].to_vec()
+    q.data_start = end
+    q.head = next_head
+    q.bytes -= size
+    q.count -= 1
+    if q.count == 0 {
+        q.data.clear()
+        q.lens.clear()
+        q.head = 0
+        q.data_start = 0
+    }
+    .Some(move out)
+}
+
+priv fn ChunkQueue.release(mut q: ChunkQueue) {
+    q.data = []
+    q.lens = []
+    q.head = 0
+    q.data_start = 0
+    q.bytes = 0
+    q.count = 0
+}
+
+priv fn ChunkQueue.desired(q: ChunkQueue) -> i64 {
+    if q.count >= q.max_chunks { return 0 }
+    let remaining = q.capacity - q.bytes
+    let bound = std.num.min(remaining, 9223372036854775807u64)
+    bound.to_i64()
+}
+
+@derive(Copy, std.Eq)
+priv enum WritablePhase { Open, Closing, Closed, Aborted }
+
+priv struct WritableCore {
+    phase: WritablePhase,
+    reason: Option<str>,
+    locked: bool,
+    lock_token: u64,
+    queue: ChunkQueue,
+}
+
+@derive(Copy, std.Eq)
+priv enum TransformPhase { Open, Aborted, Failed }
+
+priv struct TransformCore {
+    phase: TransformPhase,
+    reason: Option<str>,
+    state: Vec<u8>,
+    input: ChunkQueue,
+    input_capacity: u64,
+    input_closed: bool,
+    flush_started: bool,
+    readable_done: bool,
+    writable_locked: bool,
+    readable_locked: bool,
+    writable_token: u64,
+    readable_token: u64,
+    output: Vec<u8>,
+    output_pos: u64,
+    has_output: bool,
+    output_capacity: u64,
+}
+
+/// A portable bounded byte sink. The writer locks this handle for its lifetime;
+/// sink consumption uses `take_chunk` on the stream independently of the lock.
+pub linear struct WritableStream {
+    priv state: u64,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+pub linear struct WritableStreamDefaultWriter {
+    priv stream: view WritableStream,
+    priv token: u64,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+/// A portable bounded transform. Writable and readable sides share one bounded
+/// input queue and one pending output chunk.
+pub linear struct TransformStream {
+    priv state: u64,
+    priv runner: TransformRunner,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+pub linear struct TransformStreamDefaultWriter {
+    priv stream: view TransformStream,
+    priv token: u64,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+pub linear struct TransformStreamDefaultReader {
+    priv stream: view TransformStream,
+    priv token: u64,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+/// A source piped through a portable transform. Read output lazily; output
+/// accumulates only up to the transform's bounded output capacity.
+pub linear struct PipedReadable {
+    priv source: ReadableStream,
+    priv transform: TransformStream,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+@derive(Copy, std.Eq)
+pub enum PipeStatus {
+    /// The source ended and every output chunk was delivered or queued.
+    Done,
+    /// The destination is full. Drain it and call again; no source bytes were lost.
+    Blocked,
+}
+
+pub fn WritableStream.new(capacity: u64 = 65536) -> WritableStream {
+    let queue = ChunkQueue.new(capacity)
+    let state = std.hot.box_new<WritableCore>(WritableCore {
+        phase: .Open, reason: .None, locked: false, lock_token: 0, queue: move queue,
+    })
+    WritableStream { state }
+}
+
+pub fn WritableStream.capacity(stream: WritableStream) -> u64 {
+    let result = std.hot.try_with_box<WritableCore, u64>(stream.state) { core => core.queue.capacity }
+    result ?? 0
+}
+
+pub fn WritableStream.locked(stream: WritableStream) -> bool {
+    let result = std.hot.try_with_box<WritableCore, bool>(stream.state) { core => core.locked }
+    result ?? false
+}
+
+pub fn WritableStream.buffered_bytes(stream: WritableStream) -> u64 {
+    let result = std.hot.try_with_box<WritableCore, u64>(stream.state) { core => core.queue.bytes }
+    result ?? 0
+}
+
+pub fn WritableStream.buffered_chunks(stream: WritableStream) -> u64 {
+    let result = std.hot.try_with_box<WritableCore, u64>(stream.state) { core => core.queue.chunks() }
+    result ?? 0
+}
+
+pub fn WritableStream.desired_size(stream: WritableStream) -> i64 {
+    let result = std.hot.try_with_box<WritableCore, i64>(stream.state) { core =>
+        if core.phase != .Open { return 0 }
+        core.queue.desired()
+    }
+    result ?? 0
+}
+
+pub fn WritableStream.is_closed(stream: WritableStream) -> bool {
+    let result = std.hot.try_with_box<WritableCore, bool>(stream.state) { core => core.phase == .Closed }
+    result ?? true
+}
+
+pub fn WritableStream.error_reason(stream: WritableStream) -> Option<str> {
+    let result = std.hot.try_with_box<WritableCore, Option<str>>(stream.state) { core =>
+        if core.phase != .Aborted { return .None }
+        core.reason.clone()
+    }
+    result ?? .None
+}
+
+pub fn WritableStream.release(move stream: WritableStream) {
+    let WritableStream { state, .. } = move stream
+    let _ = std.hot.try_box_drop<WritableCore>(state)
+}
+
+pub fn WritableStream.get_writer(stream: WritableStream) -> WritableStreamDefaultWriter from { stream } fails { StreamError } {
+    let token = std.hot.try_with_box_mut<WritableCore, u64>(stream.state) { core =>
+        if core.locked { return 0 }
+        let acquired = std.sync.next_unique_id()
+        core.locked = true
+        core.lock_token = acquired
+        acquired
+    }
+    match token {
+        .Some(0) => fail .Locked,
+        .Some(acquired) => WritableStreamDefaultWriter { stream, token: acquired },
+        .None => fail .Released,
+    }
+}
+
+/// Accept a chunk if it fits without resizing the bounded queue.
+pub fn WritableStreamDefaultWriter.try_write(writer: WritableStreamDefaultWriter, move chunk: Vec<u8>) -> Result<(), StreamWriteError> {
+    let stream = writer.stream
+    let alive = std.hot.try_with_box<WritableCore, bool>(stream.state) { _core => true } ?? false
+    if !alive { return .Err(.Released { chunk: move chunk }) }
+    let result = std.hot.try_with_box_mut<WritableCore, Result<(), StreamWriteError>>(stream.state) { core =>
+        if core.phase == .Aborted {
+            return .Err(.Aborted { chunk: move chunk, reason: core.reason.clone() ?? "" })
+        }
+        if core.phase != .Open {
+            return .Err(.Closed { chunk: move chunk })
+        }
+        if core.lock_token != writer.token {
+            return .Err(.Released { chunk: move chunk })
+        }
+        if !core.queue.push(chunk) {
+            return .Err(.WouldBlock { chunk: move chunk })
+        }
+        .Ok(())
+    }
+    result ?? .Err(.Released { chunk: [] })
+}
+
+pub fn WritableStreamDefaultWriter.write(writer: WritableStreamDefaultWriter, move chunk: Vec<u8>) fails { StreamError } {
+    match writer.try_write(move chunk) {
+        .Ok(()) => {},
+        .Err(.WouldBlock { .. }) => fail .WouldBlock,
+        .Err(.Closed { .. }) => fail .Closed,
+        .Err(.Aborted { .. }) => fail .Aborted,
+        .Err(.Released { .. }) => fail .Released,
+        .Err(.Failed { .. }) => fail .Errored,
+    }
+}
+
+pub fn WritableStreamDefaultWriter.desired_size(writer: WritableStreamDefaultWriter) -> i64 {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<WritableCore, i64>(stream.state) { core =>
+        if core.phase != .Open || core.lock_token != writer.token { return 0 }
+        core.queue.desired()
+    }
+    result ?? 0
+}
+
+pub fn WritableStreamDefaultWriter.capacity(writer: WritableStreamDefaultWriter) -> u64 {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<WritableCore, u64>(stream.state) { core => core.queue.capacity }
+    result ?? 0
+}
+
+pub fn WritableStreamDefaultWriter.ready(writer: WritableStreamDefaultWriter) -> bool {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<WritableCore, bool>(stream.state) { core =>
+        core.phase == .Open && core.lock_token == writer.token &&
+            core.queue.can_push(1) && core.queue.desired() > 0
+    }
+    result ?? false
+}
+
+pub fn WritableStreamDefaultWriter.release_lock(move writer: WritableStreamDefaultWriter) {
+    let WritableStreamDefaultWriter { stream, token, .. } = move writer
+    let _ = std.hot.try_with_box_mut<WritableCore, bool>(stream.state) { core =>
+        if core.lock_token == token {
+            core.locked = false
+            core.lock_token = 0
+        }
+        true
+    }
+}
+
+pub fn WritableStreamDefaultWriter.close(writer: WritableStreamDefaultWriter) fails { StreamError } {
+    let stream = writer.stream
+    let result = std.hot.try_with_box_mut<WritableCore, Result<(), StreamError>>(stream.state) { core =>
+        if core.lock_token != writer.token {
+            if core.phase == .Aborted { return .Err(.Aborted) }
+            if core.phase == .Closed || core.phase == .Closing { return .Err(.Closed) }
+            return .Err(.Locked)
+        }
+        if core.phase == .Aborted { return .Err(.Aborted) }
+        if core.phase != .Open { return .Err(.Closed) }
+        core.locked = false
+        core.lock_token = 0
+        if core.queue.is_empty() {
+            core.phase = .Closed
+            core.queue.release()
+        } else {
+            core.phase = .Closing
+        }
+        .Ok(())
+    }
+    match result {
+        .Some(.Ok(())) => (),
+        .Some(.Err(error)) => fail error,
+        .None => fail .Released,
+    }
+}
+
+pub fn WritableStreamDefaultWriter.abort(writer: WritableStreamDefaultWriter, reason: str = "Aborted") {
+    let stream = writer.stream
+    let _ = std.hot.try_with_box_mut<WritableCore, bool>(stream.state) { core =>
+        if core.lock_token != writer.token { return false }
+        if core.phase == .Open || core.phase == .Closing {
+            core.phase = .Aborted
+            core.reason = .Some(reason.clone())
+            core.queue.release()
+        }
+        core.locked = false
+        core.lock_token = 0
+        true
+    }
+}
+
+pub fn WritableStream.close(stream: WritableStream) fails { StreamError } {
+    let result = std.hot.try_with_box_mut<WritableCore, Result<(), StreamError>>(stream.state) { core =>
+        if core.locked { return .Err(.Locked) }
+        if core.phase == .Aborted { return .Err(.Aborted) }
+        if core.phase != .Open { return .Err(.Closed) }
+        if core.queue.is_empty() {
+            core.phase = .Closed
+            core.queue.release()
+        } else {
+            core.phase = .Closing
+        }
+        .Ok(())
+    }
+    match result {
+        .Some(.Ok(())) => (),
+        .Some(.Err(error)) => fail error,
+        .None => fail .Released,
+    }
+}
+
+pub fn WritableStream.abort(stream: WritableStream, reason: str = "Aborted") fails { StreamError } {
+    let result = std.hot.try_with_box_mut<WritableCore, Result<(), StreamError>>(stream.state) { core =>
+        if core.locked { return .Err(.Locked) }
+        if core.phase == .Aborted || core.phase == .Closed { return .Ok(()) }
+        core.phase = .Aborted
+        core.reason = .Some(reason.clone())
+        core.queue.release()
+        .Ok(())
+    }
+    match result {
+        .Some(.Ok(())) => (),
+        .Some(.Err(error)) => fail error,
+        .None => fail .Released,
+    }
+}
+
+/// Remove the next queued chunk from the sink side. Closing drains queued
+/// chunks first; abort, error and release discard them immediately.
+pub fn WritableStream.take_chunk(stream: WritableStream) -> Option<Vec<u8>> {
+    let result = std.hot.try_with_box_mut<WritableCore, Option<Vec<u8>>>(stream.state) { core =>
+        if core.phase == .Aborted { return .None }
+        let popped = core.queue.pop()
+        if core.phase == .Closing && core.queue.is_empty() {
+            core.phase = .Closed
+            core.queue.release()
+        }
+        popped
+    }
+    result ?? .None
+}
+
+pub fn WritableStream.drain(stream: WritableStream, limit: u64 = 256) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    loop (count: u64 = 0) {
+        if count >= limit { break }
+        let next = stream.take_chunk()
+        let .Some(chunk) = next else { break }
+        out.push(move chunk)
+        continue(count + 1)
+    }
+    move out
+}
+
+priv fn TransformCore.new(input_capacity: u64, output_capacity: u64) -> TransformCore {
+    let in_cap = std.num.max(input_capacity, 1)
+    let out_cap = std.num.max(output_capacity, 1)
+    TransformCore {
+        phase: .Open,
+        reason: .None,
+        state: [],
+        input: ChunkQueue.new(in_cap),
+        input_capacity: in_cap,
+        input_closed: false,
+        flush_started: false,
+        readable_done: false,
+        writable_locked: false,
+        readable_locked: false,
+        writable_token: 0,
+        readable_token: 0,
+        output: [],
+        output_pos: 0,
+        has_output: false,
+        output_capacity: out_cap,
+    }
+}
+
+priv fn TransformCore.output_remaining(core: TransformCore) -> u64 {
+    if !core.has_output { return 0 }
+    core.output.len() - core.output_pos
+}
+
+priv fn TransformCore.clear_output(mut core: TransformCore) {
+    core.output = []
+    core.has_output = false
+    core.output_pos = 0
+}
+
+priv fn TransformCore.take_output(mut core: TransformCore, limit: u64) -> Option<Vec<u8>> {
+    let remaining = core.output_remaining()
+    if remaining == 0 { return .None }
+    let count = std.num.min(remaining, limit)
+    let out = core.output[core.output_pos..core.output_pos + count].to_vec()
+    core.output_pos += count
+    if core.output_pos >= core.output.len() {
+        core.output = []
+        core.has_output = false
+        core.output_pos = 0
+    }
+    .Some(move out)
+}
+
+priv fn TransformCore.release_buffers(mut core: TransformCore) {
+    core.input.release()
+    core.clear_output()
+    core.state = []
+}
+
+priv fn TransformCore.fail(mut core: TransformCore, reason: str) -> StreamReadError {
+    if core.phase == .Failed { return .Failed(core.reason.clone() ?? "") }
+    if core.phase == .Aborted { return .Aborted(core.reason.clone() ?? "") }
+    core.phase = .Failed
+    core.reason = .Some(reason.clone())
+    core.release_buffers()
+    core.writable_locked = false
+    core.readable_locked = false
+    core.writable_token = 0
+    core.readable_token = 0
+    .Failed(reason.clone())
+}
+
+priv fn TransformCore.abort_with(mut core: TransformCore, reason: str) -> StreamReadError {
+    if core.phase == .Failed { return .Failed(core.reason.clone() ?? "") }
+    if core.phase == .Aborted { return .Aborted(core.reason.clone() ?? "") }
+    core.phase = .Aborted
+    core.reason = .Some(reason.clone())
+    core.release_buffers()
+    core.writable_locked = false
+    core.readable_locked = false
+    core.writable_token = 0
+    core.readable_token = 0
+    .Aborted(reason.clone())
+}
+
+priv fn TransformCore.finish_readable(mut core: TransformCore) {
+    core.readable_done = true
+    core.release_buffers()
+    core.readable_locked = false
+    core.readable_token = 0
+}
+
+priv fn TransformCore.step(mut core: TransformCore, runner: TransformRunner) -> Result<bool, StreamReadError> {
+    let algorithm = runner.run
+    if core.phase == .Failed {
+        return .Err(.Failed(core.reason.clone() ?? ""))
+    }
+    if core.phase == .Aborted {
+        return .Err(.Aborted(core.reason.clone() ?? ""))
+    }
+    if core.readable_done || core.has_output { return .Ok(false) }
+    if core.input.is_empty() {
+        if !core.input_closed { return .Ok(false) }
+        if core.flush_started {
+            core.finish_readable()
+            return .Ok(false)
+        }
+        core.flush_started = true
+        let held = std.mem.take(mut core.state)
+        let reply = algorithm(mut held, b"", true)
+        let TransformReply { bytes, failed } = move reply
+        if failed {
+            let reason = std.text.from_utf8_lossy(bytes)
+            return .Err(core.fail(reason))
+        }
+        if bytes.is_empty() {
+            core.finish_readable()
+            return .Ok(false)
+        }
+        if bytes.len() > core.output_capacity {
+            let reason = "Transform output exceeded output capacity"
+            return .Err(core.fail(reason))
+        }
+        let output = bytes.view_of().to_vec()
+        core.output = move output
+        core.has_output = true
+        core.output_pos = 0
+        return .Ok(false)
+    }
+    let chunk = core.input.pop() ?? []
+    let held = std.mem.take(mut core.state)
+    let reply = algorithm(mut held, chunk, false)
+    let TransformReply { bytes, failed } = move reply
+    if failed {
+        let reason = std.text.from_utf8_lossy(bytes)
+        return .Err(core.fail(reason))
+    }
+    if bytes.is_empty() {
+        core.state = move held
+        return .Ok(true)
+    }
+    if bytes.len() > core.output_capacity {
+        let reason = "Transform output exceeded output capacity"
+        return .Err(core.fail(reason))
+    }
+    let output = bytes.view_of().to_vec()
+    core.state = move held
+    core.output = move output
+    core.has_output = true
+    core.output_pos = 0
+    .Ok(false)
+}
+
+priv fn TransformCore.pump(mut core: TransformCore, runner: TransformRunner) -> Result<(), StreamReadError> {
+    loop {
+        let more = core.step(runner)?
+        if !more { break }
+    }
+    .Ok(())
+}
+
+priv fn TransformCore.can_accept(core: TransformCore, size: u64) -> bool {
+    if core.phase != .Open || core.input_closed { return false }
+    core.input.can_push(size)
+}
+
+priv fn TransformCore.desired_input(core: TransformCore) -> i64 {
+    if core.phase != .Open || core.input_closed { return 0 }
+    core.input.desired()
+}
+
+pub fn TransformStream.new(
+    algorithm: fn(mut Vec<u8>, [u8], bool) -> TransformReply,
+    input_capacity: u64 = 65536,
+    output_capacity: u64 = 65536,
+) -> TransformStream {
+    let core = TransformCore.new(input_capacity, output_capacity)
+    let state = std.hot.box_new<TransformCore>(move core)
+    TransformStream { state, runner: TransformRunner { run: algorithm } }
+}
+
+pub fn TransformStream.release(move stream: TransformStream) {
+    let TransformStream { state, .. } = move stream
+    let _ = std.hot.try_box_drop<TransformCore>(state)
+}
+
+pub fn TransformStream.input_capacity(stream: TransformStream) -> u64 {
+    let result = std.hot.try_with_box<TransformCore, u64>(stream.state) { core => core.input_capacity }
+    result ?? 0
+}
+
+pub fn TransformStream.output_capacity(stream: TransformStream) -> u64 {
+    let result = std.hot.try_with_box<TransformCore, u64>(stream.state) { core => core.output_capacity }
+    result ?? 0
+}
+
+pub fn TransformStream.writable_locked(stream: TransformStream) -> bool {
+    let result = std.hot.try_with_box<TransformCore, bool>(stream.state) { core => core.writable_locked }
+    result ?? false
+}
+
+pub fn TransformStream.readable_locked(stream: TransformStream) -> bool {
+    let result = std.hot.try_with_box<TransformCore, bool>(stream.state) { core => core.readable_locked }
+    result ?? false
+}
+
+pub fn TransformStream.buffered_input_bytes(stream: TransformStream) -> u64 {
+    let result = std.hot.try_with_box<TransformCore, u64>(stream.state) { core => core.input.bytes }
+    result ?? 0
+}
+
+pub fn TransformStream.buffered_output_bytes(stream: TransformStream) -> u64 {
+    let result = std.hot.try_with_box<TransformCore, u64>(stream.state) { core => core.output_remaining() }
+    result ?? 0
+}
+
+pub fn TransformStream.desired_input_size(stream: TransformStream) -> i64 {
+    let result = std.hot.try_with_box<TransformCore, i64>(stream.state) { core => core.desired_input() }
+    result ?? 0
+}
+
+pub fn TransformStream.desired_output_size(stream: TransformStream) -> i64 {
+    let result = std.hot.try_with_box<TransformCore, i64>(stream.state) { core =>
+        if core.phase != .Open { return 0 }
+        if core.readable_done { return 0 }
+        let remaining = core.output_capacity - core.output_remaining()
+        let bound = std.num.min(remaining, 9223372036854775807u64)
+        bound.to_i64()
+    }
+    result ?? 0
+}
+
+pub fn TransformStream.input_closed(stream: TransformStream) -> bool {
+    let result = std.hot.try_with_box<TransformCore, bool>(stream.state) { core => core.input_closed }
+    result ?? true
+}
+
+pub fn TransformStream.readable_done(stream: TransformStream) -> bool {
+    let result = std.hot.try_with_box<TransformCore, bool>(stream.state) { core => core.readable_done }
+    result ?? true
+}
+
+pub fn TransformStream.error_reason(stream: TransformStream) -> Option<str> {
+    let result = std.hot.try_with_box<TransformCore, Option<str>>(stream.state) { core =>
+        if core.phase == .Open { return .None }
+        core.reason.clone()
+    }
+    result ?? .Some("Released")
+}
+
+pub fn TransformStream.get_writer(stream: TransformStream) -> TransformStreamDefaultWriter from { stream } fails { StreamError } {
+    let token = std.hot.try_with_box_mut<TransformCore, u64>(stream.state) { core =>
+        if core.writable_locked { return 0 }
+        let acquired = std.sync.next_unique_id()
+        core.writable_locked = true
+        core.writable_token = acquired
+        acquired
+    }
+    match token {
+        .Some(0) => fail .Locked,
+        .Some(acquired) => TransformStreamDefaultWriter { stream, token: acquired },
+        .None => fail .Released,
+    }
+}
+
+pub fn TransformStream.get_reader(stream: TransformStream) -> TransformStreamDefaultReader from { stream } fails { StreamError } {
+    let token = std.hot.try_with_box_mut<TransformCore, u64>(stream.state) { core =>
+        if core.readable_locked { return 0 }
+        let acquired = std.sync.next_unique_id()
+        core.readable_locked = true
+        core.readable_token = acquired
+        acquired
+    }
+    match token {
+        .Some(0) => fail .Locked,
+        .Some(acquired) => TransformStreamDefaultReader { stream, token: acquired },
+        .None => fail .Released,
+    }
+}
+
+pub fn TransformStreamDefaultWriter.try_write(
+    writer: TransformStreamDefaultWriter, move chunk: Vec<u8>,
+) -> Result<(), StreamWriteError> {
+    let stream = writer.stream
+    let alive = std.hot.try_with_box<TransformCore, bool>(stream.state) { _core => true } ?? false
+    if !alive { return .Err(.Released { chunk: move chunk }) }
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<(), StreamWriteError>>(stream.state) { core =>
+        if core.phase == .Failed {
+            return .Err(.Failed { reason: core.reason.clone() ?? "" })
+        }
+        if core.phase == .Aborted {
+            return .Err(.Aborted { chunk: move chunk, reason: core.reason.clone() ?? "" })
+        }
+        if core.input_closed {
+            return .Err(.Closed { chunk: move chunk })
+        }
+        if core.writable_token != writer.token {
+            return .Err(.Released { chunk: move chunk })
+        }
+        if !core.input.push(chunk) {
+            return .Err(.WouldBlock { chunk: move chunk })
+        }
+        match TransformCore.pump(mut core, runner) {
+            .Ok(()) => .Ok(()),
+            .Err(.Aborted(reason)) => .Err(.Failed { reason }),
+            .Err(.Failed(reason)) => .Err(.Failed { reason }),
+            .Err(_) => .Err(.Failed { reason: "Transform failed" }),
+        }
+    }
+    result ?? .Err(.Released { chunk: [] })
+}
+
+pub fn TransformStreamDefaultWriter.write(writer: TransformStreamDefaultWriter, move chunk: Vec<u8>) fails { StreamError } {
+    match writer.try_write(move chunk) {
+        .Ok(()) => {},
+        .Err(.WouldBlock { .. }) => fail .WouldBlock,
+        .Err(.Closed { .. }) => fail .Closed,
+        .Err(.Aborted { .. }) => fail .Aborted,
+        .Err(.Released { .. }) => fail .Released,
+        .Err(.Failed { .. }) => fail .Errored,
+    }
+}
+
+pub fn TransformStreamDefaultWriter.desired_size(writer: TransformStreamDefaultWriter) -> i64 {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<TransformCore, i64>(stream.state) { core =>
+        if core.writable_token != writer.token { return 0 }
+        core.desired_input()
+    }
+    result ?? 0
+}
+
+pub fn TransformStreamDefaultWriter.capacity(writer: TransformStreamDefaultWriter) -> u64 {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<TransformCore, u64>(stream.state) { core => core.input_capacity }
+    result ?? 0
+}
+
+pub fn TransformStreamDefaultWriter.ready(writer: TransformStreamDefaultWriter) -> bool {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<TransformCore, bool>(stream.state) { core =>
+        core.writable_token == writer.token && core.can_accept(1) && core.desired_input() > 0
+    }
+    result ?? false
+}
+
+pub fn TransformStreamDefaultWriter.release_lock(move writer: TransformStreamDefaultWriter) {
+    let TransformStreamDefaultWriter { stream, token, .. } = move writer
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        if core.writable_token == token {
+            core.writable_locked = false
+            core.writable_token = 0
+        }
+        true
+    }
+}
+
+pub fn TransformStreamDefaultWriter.close(writer: TransformStreamDefaultWriter) fails { StreamError } {
+    let stream = writer.stream
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<(), StreamError>>(stream.state) { core =>
+        if core.writable_token != writer.token {
+            if core.phase == .Failed { return .Err(.Errored) }
+            if core.phase == .Aborted { return .Err(.Aborted) }
+            if core.input_closed { return .Err(.Closed) }
+            return .Err(.Locked)
+        }
+        if core.phase == .Failed { return .Err(.Errored) }
+        if core.phase == .Aborted { return .Err(.Aborted) }
+        if core.input_closed { return .Err(.Closed) }
+        core.writable_locked = false
+        core.writable_token = 0
+        core.input_closed = true
+        match TransformCore.pump(mut core, runner) {
+            .Ok(()) => .Ok(()),
+            .Err(.Failed(_)) => .Err(.Errored),
+            .Err(.Aborted(_)) => .Err(.Aborted),
+            .Err(_) => .Err(.Invalid),
+        }
+    }
+    match result {
+        .Some(.Ok(())) => (),
+        .Some(.Err(error)) => fail error,
+        .None => fail .Released,
+    }
+}
+
+pub fn TransformStreamDefaultWriter.abort(writer: TransformStreamDefaultWriter, reason: str = "Aborted") {
+    let stream = writer.stream
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        if core.writable_token == writer.token {
+            if core.phase == .Open {
+                let _ = core.abort_with(reason)
+            } else {
+                core.writable_locked = false
+                core.writable_token = 0
+            }
+        }
+        true
+    }
+}
+
+pub fn TransformStreamDefaultReader.read(reader: TransformStreamDefaultReader) -> Result<ReadStep, StreamReadError> {
+    let stream = reader.stream
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<ReadStep, StreamReadError>>(stream.state) { core =>
+        if core.phase == .Failed {
+            return .Err(.Failed(core.reason.clone() ?? ""))
+        }
+        if core.phase == .Aborted {
+            return .Err(.Aborted(core.reason.clone() ?? ""))
+        }
+        if core.readable_token != reader.token {
+            if core.readable_done { return .Ok(.End) }
+            return .Err(.Invalid)
+        }
+        match TransformCore.pump(mut core, runner) {
+            .Err(error) => return .Err(error),
+            .Ok(()) => {},
+        }
+        if core.has_output {
+            let chunk = core.take_output(9223372036854775807u64) ?? []
+            return .Ok(.Chunk(move chunk))
+        }
+        if core.readable_done { return .Ok(.End) }
+        if core.input.is_empty() && core.input_closed && core.flush_started {
+            core.finish_readable()
+            return .Ok(.End)
+        }
+        .Ok(.Pending)
+    }
+    match result {
+        .Some(outcome) => outcome,
+        .None => .Err(.Released),
+    }
+}
+
+pub fn TransformStreamDefaultReader.release_lock(move reader: TransformStreamDefaultReader) {
+    let TransformStreamDefaultReader { stream, token, .. } = move reader
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        if core.readable_token == token {
+            core.readable_locked = false
+            core.readable_token = 0
+        }
+        true
+    }
+}
+
+pub fn TransformStreamDefaultReader.cancel(reader: TransformStreamDefaultReader, reason: str = "Cancelled") {
+    let stream = reader.stream
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        if core.readable_token == reader.token {
+            if core.phase == .Open {
+                let _ = core.abort_with(reason)
+            } else {
+                core.readable_locked = false
+                core.readable_token = 0
+            }
+        }
+        true
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum SourceStep { Chunk, End, Cancelled, Locked, Unsupported, NeedRoom }
+
+priv fn next_text_unit(data: [u8], pos: u64) -> (u64, u64, bool) {
+    let tail = data[pos..data.len()]
+    let outcome = try {
+        let decoded = std.bytes.decode_utf8_at(tail, 0)?
+        (decoded.len, decoded.len, false)
+    } catch {
+        std.Malformed { at } => {
+            let err = std.num.min(at, tail.len())
+            let bad_start = std.bytes.utf8_rewind_incomplete(tail, err)
+            let bad_end = std.num.min(tail.len(), std.num.max(err, bad_start + 1))
+            (bad_end, 3u64, true)
+        }
+    }
+    outcome
+}
+
+priv fn ReadableStream.take_portable_chunk(source: ReadableStream, limit: u64) -> (SourceStep, Vec<u8>, u64) {
+    if source.cancelled.get() { return (.Cancelled, [], 0) }
+    if source.locked() { return (.Locked, [], 0) }
+    let .Some(data) = source.local else { return (.Unsupported, [], 0) }
+    source.cursor.lock.set(true)
+    let requested = std.num.max(limit, 1)
+    let start = source.cursor.position.get()
+    if !source.text {
+        if start >= data.len() {
+            source.cursor.lock.set(false)
+            return (.End, [], 0)
+        }
+        let end = start + std.num.min(data.len() - start, requested)
+        source.cursor.used.set(true)
+        source.cursor.position.set(end)
+        source.decoded_length.set(.None)
+        source.cursor.lock.set(false)
+        return (.Chunk, data[start..end].to_vec(), 0)
+    }
+    let pos = start
+    if pos == 0 && data.len() >= 3 && data[0] == 0xefu8 && data[1] == 0xbb && data[2] == 0xbf {
+        pos = 3
+    }
+    if pos >= data.len() {
+        if pos > start {
+            source.cursor.used.set(true)
+            source.cursor.position.set(pos)
+        }
+        source.cursor.lock.set(false)
+        return (.End, [], 0)
+    }
+    let out = Vec.with_capacity(requested)
+    while pos < data.len() {
+        let (raw_len, out_len, replacement) = next_text_unit(data, pos)
+        if out.len() + out_len > requested {
+            if out.is_empty() {
+                source.cursor.lock.set(false)
+                return (.NeedRoom, [], out_len)
+            }
+            break
+        }
+        if replacement {
+            out.push_bytes([0xefu8, 0xbf, 0xbd])
+        } else {
+            out.push_bytes(data[pos..pos + raw_len])
+        }
+        pos += raw_len
+    }
+    source.cursor.used.set(true)
+    source.cursor.position.set(pos)
+    if out.is_empty() {
+        source.cursor.lock.set(false)
+        return (.End, [], 0)
+    }
+    let cached = source.decoded_length.get()
+    if cached is .Some(length) {
+        let remaining = if length >= out.len() { length - out.len() } else { 0 }
+        source.decoded_length.set(.Some(remaining))
+    }
+    source.cursor.lock.set(false)
+    (.Chunk, move out, 0)
+}
+
+priv fn ReadableStream.discard_local(source: ReadableStream) {
+    if source.local.is_none() || source.locked() { return }
+    let outcome = try source.cancel()
+    match outcome {
+        .Ok(()) => {},
+        .Err(_) => {},
+    }
+}
+priv fn WritableStreamDefaultWriter.terminal_error(writer: WritableStreamDefaultWriter) -> Option<StreamError> {
+    let stream = writer.stream
+    let result = std.hot.try_with_box<WritableCore, Option<StreamError>>(stream.state) { core =>
+        match core.phase {
+            .Open => .None,
+            .Closing => .Some(.Closed),
+            .Closed => .Some(.Closed),
+            .Aborted => .Some(.Aborted),
+        }
+    }
+    result ?? .Some(.Released)
+}
+
+priv fn WritableStreamDefaultWriter.abort_internal(writer: WritableStreamDefaultWriter, reason: str) {
+    let stream = writer.stream
+    let _ = std.hot.try_with_box_mut<WritableCore, bool>(stream.state) { core =>
+        if core.phase == .Open || core.phase == .Closing {
+            core.phase = .Aborted
+            core.reason = .Some(reason.clone())
+            core.queue.release()
+        }
+        core.locked = false
+        true
+    }
+}
+
+
+/// Pump local readable bytes into a bounded writable sink until the source
+/// ends `Done` or the sink needs draining `Blocked`. Caller closes writer on Done.
+pub fn ReadableStream.pipe_to(
+    source: ReadableStream,
+    writer: WritableStreamDefaultWriter,
+    chunk_size: u64 = 65536,
+) -> Result<PipeStatus, StreamError> {
+    if source.local.is_none() { return .Err(.Unsupported) }
+    let size = std.num.max(chunk_size, 1)
+    loop {
+        if source.locked() { return .Err(.Locked) }
+        let terminal = writer.terminal_error()
+        if terminal is .Some(error) {
+            source.discard_local()
+            return .Err(error)
+        }
+        if source.cancelled.get() {
+            writer.abort_internal("Source cancelled")
+            return .Err(.Aborted)
+        }
+        if !WritableStreamDefaultWriter.ready(writer) { return .Ok(.Blocked) }
+        let desired = WritableStreamDefaultWriter.desired_size(writer)
+        if desired <= 0 { return .Ok(.Blocked) }
+        let room = desired.to_u64()
+        let step_limit = std.num.min(size, room)
+        let (raw_step, raw_chunk, needed) = source.take_portable_chunk(step_limit)
+        let (step, chunk) = match raw_step {
+            .NeedRoom => {
+                if needed > WritableStreamDefaultWriter.capacity(writer) { return .Err(.Overflow) }
+                if needed > room { return .Ok(.Blocked) }
+                let (next_step, next_chunk, _next_needed) = source.take_portable_chunk(needed)
+                (next_step, next_chunk)
+            },
+            other => (other, raw_chunk),
+        }
+        match step {
+            .Cancelled => {
+                writer.abort_internal("Source cancelled")
+                return .Err(.Aborted)
+            },
+            .Locked => return .Err(.Locked),
+            .Unsupported => return .Err(.Unsupported),
+            .End => return .Ok(.Done),
+            .NeedRoom => return .Err(.Overflow),
+            .Chunk => {
+                match writer.try_write(move chunk) {
+                    .Ok(()) => {},
+                    .Err(.WouldBlock { chunk }) => {
+                        let _ = chunk
+                        writer.abort_internal("Destination blocked unexpectedly")
+                        source.discard_local()
+                        return .Err(.WouldBlock)
+                    },
+                    .Err(.Closed { chunk }) => {
+                        let _ = chunk
+                        source.discard_local()
+                        return .Err(.Closed)
+                    },
+                    .Err(.Aborted { chunk, .. }) => {
+                        let _ = chunk
+                        source.discard_local()
+                        return .Err(.Aborted)
+                    },
+                    .Err(.Released { chunk }) => {
+                        let _ = chunk
+                        source.discard_local()
+                        return .Err(.Released)
+                    },
+                    .Err(.Failed { .. }) => {
+                        source.discard_local()
+                        return .Err(.Errored)
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn TransformStream.abort_core(stream: TransformStream, reason: str) {
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        let _ = core.abort_with(reason)
+        true
+    }
+}
+
+priv fn TransformStream.mark_piped(stream: TransformStream) {
+    let _ = std.hot.try_with_box_mut<TransformCore, bool>(stream.state) { core =>
+        core.writable_locked = true
+        core.readable_locked = true
+        core.writable_token = std.sync.next_unique_id()
+        core.readable_token = std.sync.next_unique_id()
+        true
+    }
+}
+
+priv fn TransformStream.pump_into_output(stream: TransformStream, limit: u64) -> Result<ReadStep, StreamReadError> {
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<ReadStep, StreamReadError>>(stream.state) { core =>
+        match core.pump(runner) {
+            .Err(error) => return .Err(error),
+            .Ok(()) => {},
+        }
+        if core.phase == .Failed {
+            return .Err(.Failed(core.reason.clone() ?? ""))
+        }
+        if core.phase == .Aborted {
+            return .Err(.Aborted(core.reason.clone() ?? ""))
+        }
+        if core.has_output {
+            let chunk = core.take_output(limit) ?? []
+            return .Ok(.Chunk(move chunk))
+        }
+        if core.readable_done { return .Ok(.End) }
+        .Ok(.Pending)
+    }
+    result ?? .Err(.Released)
+}
+
+priv fn TransformStream.feed_portable(stream: TransformStream, move chunk: Vec<u8>, limit: u64) -> Result<ReadStep, StreamReadError> {
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<ReadStep, StreamReadError>>(stream.state) { core =>
+        if core.phase == .Failed {
+            return .Err(.Failed(core.reason.clone() ?? ""))
+        }
+        if core.phase == .Aborted {
+            return .Err(.Aborted(core.reason.clone() ?? ""))
+        }
+        if core.input_closed {
+            return .Err(.Invalid)
+        }
+        if !core.input.push(chunk) {
+            return .Err(.Invalid)
+        }
+        match core.pump(runner) {
+            .Err(error) => return .Err(error),
+            .Ok(()) => {},
+        }
+        if core.has_output {
+            let out = core.take_output(limit) ?? []
+            return .Ok(.Chunk(move out))
+        }
+        if core.readable_done { return .Ok(.End) }
+        .Ok(.Pending)
+    }
+    result ?? .Err(.Released)
+}
+
+priv fn TransformStream.close_portable(stream: TransformStream, limit: u64) -> Result<ReadStep, StreamReadError> {
+    let runner = stream.runner
+    let result = std.hot.try_with_box_mut<TransformCore, Result<ReadStep, StreamReadError>>(stream.state) { core =>
+        if core.phase == .Failed {
+            return .Err(.Failed(core.reason.clone() ?? ""))
+        }
+        if core.phase == .Aborted {
+            return .Err(.Aborted(core.reason.clone() ?? ""))
+        }
+        if !core.input_closed {
+            core.input_closed = true
+            core.writable_locked = false
+            core.writable_token = 0
+        }
+        match core.pump(runner) {
+            .Err(error) => return .Err(error),
+            .Ok(()) => {},
+        }
+        if core.has_output {
+            let out = core.take_output(limit) ?? []
+            return .Ok(.Chunk(move out))
+        }
+        if core.readable_done { return .Ok(.End) }
+        .Ok(.Pending)
+    }
+    result ?? .Err(.Released)
+}
+
+priv fn PipedReadable.next_step(piped: PipedReadable, limit: u64) -> Result<ReadStep, StreamReadError> {
+    let transform = piped.transform
+    let out = transform.pump_into_output(limit)
+    match out {
+        .Ok(.Pending) => {},
+        other => return other,
+    }
+    let desired = TransformStream.desired_input_size(transform)
+    if desired <= 0 { return .Ok(.Pending) }
+    let want = std.num.min(std.num.min(limit, TransformStream.input_capacity(transform)), desired.to_u64())
+    if want == 0 { return .Ok(.Pending) }
+    let (raw_step, raw_chunk, needed) = piped.source.take_portable_chunk(want)
+    let (step, chunk) = match raw_step {
+        .NeedRoom => {
+            if needed > TransformStream.input_capacity(transform) { return .Err(.TooLarge) }
+            if needed > desired.to_u64() { return .Ok(.Pending) }
+            let (next_step, next_chunk, _next_needed) = piped.source.take_portable_chunk(needed)
+            (next_step, next_chunk)
+        },
+        other => (other, raw_chunk),
+    }
+    match step {
+        .Cancelled => {
+            transform.abort_core("Source cancelled")
+            .Err(.Aborted("Source cancelled"))
+        },
+        .Locked => .Err(.Invalid),
+        .Unsupported => .Err(.Invalid),
+        .NeedRoom => .Err(.TooLarge),
+        .End => transform.close_portable(limit),
+        .Chunk => {
+            let fed = transform.feed_portable(move chunk, limit)
+            match fed {
+                .Ok(.Chunk(out)) => .Ok(.Chunk(move out)),
+                .Ok(.Pending) => .Ok(.Pending),
+                .Ok(.End) => .Ok(.End),
+                .Err(error) => .Err(move error),
+            }
+        },
+    }
+}
+
+/// Read the next transformed chunk, pulling local source bytes only as output
+/// demand allows.
+pub fn PipedReadable.read(piped: PipedReadable) -> Result<ReadStep, StreamReadError> {
+    loop {
+        let step = piped.next_step(9223372036854775807u64)
+        match step {
+            .Ok(.Pending) => continue,
+            other => return other,
+        }
+    }
+}
+
+priv enum PipeUpstream { Open, Done, Cancelled, Aborted(str), Failed(str), Released }
+
+priv fn PipedReadable.known_upstream(piped: PipedReadable) -> PipeUpstream {
+    let cancelled = piped.source.is_cancelled()
+    let status = std.hot.try_with_box<TransformCore, PipeUpstream>(piped.transform.state) { core =>
+        if core.phase == .Failed { return .Failed(core.reason.clone() ?? "") }
+        if core.phase == .Aborted { return .Aborted(core.reason.clone() ?? "") }
+        if core.has_output { return .Open }
+        if core.readable_done { return .Done }
+        if cancelled { return .Cancelled }
+        .Open
+    }
+    match status {
+        .Some(value) => value,
+        .None => .Released,
+    }
+}
+
+pub fn PipedReadable.pipe_to(
+    piped: PipedReadable,
+    writer: WritableStreamDefaultWriter,
+    chunk_size: u64 = 65536,
+) -> Result<PipeStatus, StreamError> {
+    let size = std.num.max(chunk_size, 1)
+    loop {
+        let terminal = writer.terminal_error()
+        if terminal is .Some(error) {
+            piped.transform.abort_core("Destination failed")
+            return .Err(error)
+        }
+        let upstream = piped.known_upstream()
+        match upstream {
+            .Open => {},
+            .Done => return .Ok(.Done),
+            .Cancelled => {
+                writer.abort_internal("Source cancelled")
+                return .Err(.Aborted)
+            },
+            .Aborted(reason) => {
+                writer.abort_internal(reason)
+                return .Err(.Aborted)
+            },
+            .Failed(reason) => {
+                writer.abort_internal(reason)
+                return .Err(.Errored)
+            },
+            .Released => return .Err(.Released),
+        }
+        if !WritableStreamDefaultWriter.ready(writer) { return .Ok(.Blocked) }
+        let desired = WritableStreamDefaultWriter.desired_size(writer)
+        if desired <= 0 { return .Ok(.Blocked) }
+        let limit = std.num.min(size, desired.to_u64())
+        let step = piped.next_step(limit)
+        match step {
+            .Ok(.Pending) => continue,
+            .Ok(.End) => return .Ok(.Done),
+            .Err(.Aborted(reason)) => {
+                writer.abort_internal(reason)
+                return .Err(.Aborted)
+            },
+            .Err(.Failed(reason)) => {
+                writer.abort_internal(reason)
+                return .Err(.Errored)
+            },
+            .Err(.Released) => return .Err(.Released),
+            .Err(.Invalid) => return .Err(.Invalid),
+            .Err(.TooLarge) => return .Err(.Overflow),
+            .Ok(.Chunk(chunk)) => {
+                match writer.try_write(move chunk) {
+                    .Ok(()) => {},
+                    .Err(.WouldBlock { chunk }) => {
+                        let _ = chunk
+                        writer.abort_internal("Destination blocked unexpectedly")
+                        return .Err(.WouldBlock)
+                    },
+                    .Err(.Closed { chunk }) => {
+                        let _ = chunk
+                        piped.transform.abort_core("Destination closed")
+                        return .Err(.Closed)
+                    },
+                    .Err(.Aborted { chunk, .. }) => {
+                        let _ = chunk
+                        piped.transform.abort_core("Destination aborted")
+                        return .Err(.Aborted)
+                    },
+                    .Err(.Released { chunk }) => {
+                        let _ = chunk
+                        return .Err(.Released)
+                    },
+                    .Err(.Failed { .. }) => {
+                        piped.transform.abort_core("Destination failed")
+                        return .Err(.Errored)
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn ReadableStream.pipe_through_transform(
+    move source: ReadableStream, move transform: TransformStream,
+) -> PipedReadable fails { StreamError } {
+    if source.local.is_none() {
+        transform.release()
+        fail .Unsupported
+    }
+    if source.locked() {
+        transform.release()
+        fail .Locked
+    }
+    let refusal = std.hot.try_with_box<TransformCore, Option<StreamError>>(transform.state) { core =>
+        if core.phase == .Failed { return .Some(.Errored) }
+        if core.phase == .Aborted { return .Some(.Aborted) }
+        if core.input_closed { return .Some(.Closed) }
+        if core.writable_locked || core.readable_locked { return .Some(.Locked) }
+        .None
+    }
+    let error: Option<StreamError> = refusal ?? .Some(.Released)
+    if error is .Some(code) {
+        transform.release()
+        fail code
+    }
+    transform.mark_piped()
+    PipedReadable { source, transform }
+}
+
+pub fn PipedReadable.cancel(move piped: PipedReadable, reason: str = "Cancelled") {
+    let PipedReadable { transform, .. } = move piped
+    transform.abort_core(reason)
+    transform.release()
+}
+
+pub fn PipedReadable.release(move piped: PipedReadable) {
+    let PipedReadable { transform, .. } = move piped
+    transform.abort_core("Released")
+    transform.release()
+}

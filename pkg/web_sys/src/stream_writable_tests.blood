@@ -1,0 +1,1187 @@
+namespace web_sys
+
+priv fn expect_writable_locked(stream: WritableStream) fails { StreamError } {
+    let result = try stream.get_writer()
+    match move result {
+        .Err(.Locked) => {},
+        .Ok(writer) => {
+            writer.release_lock()
+            fail .Invalid
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn expect_transform_writer_locked(stream: TransformStream) fails { StreamError } {
+    let result = try stream.get_writer()
+    match move result {
+        .Err(.Locked) => {},
+        .Ok(writer) => {
+            writer.release_lock()
+            fail .Invalid
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn expect_transform_reader_locked(stream: TransformStream) fails { StreamError } {
+    let result = try stream.get_reader()
+    match move result {
+        .Err(.Locked) => {},
+        .Ok(reader) => {
+            reader.release_lock()
+            fail .Invalid
+        },
+        .Err(error) => fail error,
+    }
+}
+
+priv fn writable_lock_held(stream: WritableStream) -> bool {
+    match move (try stream.get_writer()) {
+        .Err(.Locked) => true,
+        .Ok(writer) => {
+            writer.release_lock()
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn transform_writer_lock_held(stream: TransformStream) -> bool {
+    match move (try stream.get_writer()) {
+        .Err(.Locked) => true,
+        .Ok(writer) => {
+            writer.release_lock()
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn transform_reader_lock_held(stream: TransformStream) -> bool {
+    match move (try stream.get_reader()) {
+        .Err(.Locked) => true,
+        .Ok(reader) => {
+            reader.release_lock()
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn bulky_normal_transform(mut _state: Vec<u8>, _input: [u8], done: bool) -> TransformReply {
+    if done { return TransformReply.empty() }
+    let big = Vec.with_capacity(4096)
+    for _i in 0..32 { big.push_byte(0x5a) }
+    TransformReply.chunk(move big)
+}
+
+priv fn bulky_flush_transform(mut state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done {
+        let big = Vec.with_capacity(4096)
+        for _i in 0..32 { big.push_byte(0x5a) }
+        return TransformReply.chunk(move big)
+    }
+    state = Vec.with_capacity(4096)
+    state.push_bytes(input)
+    TransformReply.empty()
+}
+
+priv fn oversized_normal_transform(mut _state: Vec<u8>, _input: [u8], done: bool) -> TransformReply {
+    if done { return TransformReply.empty() }
+    let big = Vec.with_capacity(4096)
+    for _i in 0..2048 { big.push_byte(0x61) }
+    TransformReply.chunk(move big)
+}
+
+priv fn oversized_flush_transform(mut _state: Vec<u8>, _input: [u8], done: bool) -> TransformReply {
+    if done {
+        let big = Vec.with_capacity(4096)
+        for _i in 0..2048 { big.push_byte(0x61) }
+        return TransformReply.chunk(move big)
+    }
+    TransformReply.empty()
+}
+
+priv fn fail_on_three(mut _state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done { return TransformReply.empty() }
+    if !input.is_empty() && input[0] == 3u8 { return TransformReply.failed("boom") }
+    TransformReply.chunk(input.to_vec())
+}
+
+priv fn fail_flush(mut _state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done { return TransformReply.failed("flush failed") }
+    TransformReply.chunk(input.to_vec())
+}
+
+priv fn keep_last(mut state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done {
+        if state.is_empty() { return TransformReply.empty() }
+        let out = state.clone()
+        state.clear()
+        return TransformReply.chunk(move out)
+    }
+    state.clear()
+    state.push_bytes(input)
+    TransformReply.empty()
+}
+
+priv fn double_chunk(mut _state: Vec<u8>, input: [u8], done: bool) -> TransformReply {
+    if done { return TransformReply.empty() }
+    let out = Vec.with_capacity(input.len() * 2)
+    for b in input {
+        out.push(b)
+        out.push(b)
+    }
+    TransformReply.chunk(move out)
+}
+
+priv fn pool_chunks(count: u64, size: u64) -> Vec<Vec<u8>> {
+    let pool: Vec<Vec<u8>> = []
+    for _i in 0..count {
+        pool.push(Vec.filled<u8>(size, 0x5a))
+    }
+    move pool
+}
+
+priv fn fill_from_pool(writer: WritableStreamDefaultWriter, move chunks: Vec<Vec<u8>>) -> (u64, Vec<u8>) {
+    let count: u64 = 0
+    for chunk in move chunks {
+        match writer.try_write(move chunk) {
+            .Ok(()) => count += 1,
+            .Err(.WouldBlock { chunk }) => return (count, move chunk),
+            .Err(_) => {
+                assert false
+                return (count, [])
+            },
+        }
+    }
+    (count, [])
+}
+
+priv fn stall_repeat(writer: WritableStreamDefaultWriter, move chunk: Vec<u8>, rounds: u64) -> Vec<u8> {
+    let held = move chunk
+    for _i in 0..rounds {
+        match writer.try_write(move held) {
+            .Err(.WouldBlock { chunk: next }) => {
+                held = move next
+            },
+            _ => {
+                assert false
+                return []
+            },
+        }
+    }
+    move held
+}
+
+
+
+
+
+
+test "portable writable writer locks readiness queued writes close and ownership" {
+    let sink = WritableStream.new(8)
+    defer sink.release()
+    assert sink.capacity() == 8
+    assert sink.desired_size() == 8
+    assert !sink.locked()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    assert sink.locked()
+    expect_writable_locked(sink)?
+    assert (try sink.close()) is .Err(.Locked)
+    assert (try sink.abort("locked")) is .Err(.Locked)
+    assert writer.ready()
+    assert writer.desired_size() == 8
+
+    writer.write(std.bytes.of_str("abcd"))?
+    assert sink.buffered_bytes() == 4
+    assert sink.buffered_chunks() == 1
+    assert writer.desired_size() == 4
+    assert writer.ready()
+    assert writer.try_write(std.bytes.of_str("efgh")) == .Ok(())
+    assert !writer.ready()
+    assert writer.desired_size() == 0
+    let rejected = std.bytes.of_str("ijkl")
+    match writer.try_write(move rejected) {
+        .Err(.WouldBlock { chunk }) => assert chunk == std.bytes.of_str("ijkl"),
+        _ => assert false,
+    }
+    assert sink.buffered_bytes() == 8
+    assert sink.buffered_chunks() == 2
+
+    let first = sink.take_chunk()
+    assert first == .Some(std.bytes.of_str("abcd"))
+    assert writer.desired_size() == 4
+    assert writer.ready()
+    assert writer.try_write(std.bytes.of_str("ijkl")) == .Ok(())
+    assert (try writer.close()) is .Ok(())
+    assert !sink.locked()
+    assert !sink.is_closed()
+    assert !writer.ready()
+    match writer.try_write(std.bytes.of_str("z")) {
+        .Err(.Closed { chunk }) => assert chunk == std.bytes.of_str("z"),
+        _ => assert false,
+    }
+    assert sink.buffered_bytes() == 8
+
+    assert sink.take_chunk() == .Some(std.bytes.of_str("efgh"))
+    assert sink.take_chunk() == .Some(std.bytes.of_str("ijkl"))
+    assert sink.is_closed()
+    assert sink.buffered_bytes() == 0
+    assert sink.buffered_chunks() == 0
+    assert sink.take_chunk().is_none()
+}
+
+test "portable writable abort clears queue releases lock and propagates reason" {
+    let sink = WritableStream.new(16)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    assert writer.try_write(std.bytes.of_str("queued")) == .Ok(())
+    assert sink.buffered_bytes() == 6
+    writer.abort("stop")
+    assert !sink.locked()
+    assert sink.error_reason() == .Some("stop")
+    assert sink.buffered_bytes() == 0
+    assert sink.buffered_chunks() == 0
+    assert sink.desired_size() == 0
+    assert sink.take_chunk().is_none()
+    assert (try sink.close()) is .Err(.Aborted)
+    let late = std.bytes.of_str("late")
+    match writer.try_write(move late) {
+        .Err(.Aborted { chunk, reason }) => {
+            assert chunk == std.bytes.of_str("late")
+            assert reason == "stop"
+        },
+        _ => assert false,
+    }
+    let other = sink.get_writer()?
+    defer other.release_lock()
+    assert !other.ready()
+    match other.try_write(std.bytes.of_str("x")) {
+        .Err(.Aborted { reason, .. }) => assert reason == "stop",
+        _ => assert false,
+    }
+}
+
+test "portable transform writer reader locks readiness and bounded backpressure" {
+    let transform = TransformStream.new(TransformStream.identity, 4, 4)
+    defer transform.release()
+    assert transform.input_capacity() == 4
+    assert transform.output_capacity() == 4
+    let writer = transform.get_writer()?
+    defer writer.release_lock()
+    let reader = transform.get_reader()?
+    defer reader.release_lock()
+    assert transform.writable_locked()
+    assert transform.readable_locked()
+    expect_transform_writer_locked(transform)?
+    expect_transform_reader_locked(transform)?
+    assert writer.ready()
+    assert writer.desired_size() == 4
+    assert reader.read() is .Ok(.Pending)
+    writer.write(std.bytes.of_str("ab"))?
+    assert transform.buffered_output_bytes() == 2
+    assert transform.desired_output_size() == 2
+    assert writer.try_write(std.bytes.of_str("cd")) == .Ok(())
+    assert writer.try_write(std.bytes.of_str("ef")) == .Ok(())
+    assert transform.buffered_input_bytes() == 4
+    assert transform.desired_input_size() == 0
+    assert !writer.ready()
+    match writer.try_write(std.bytes.of_str("xyz")) {
+        .Err(.WouldBlock { chunk }) => assert chunk == std.bytes.of_str("xyz"),
+        _ => assert false,
+    }
+    assert reader.read() == .Ok(.Chunk(std.bytes.of_str("ab")))
+    assert reader.read() == .Ok(.Chunk(std.bytes.of_str("cd")))
+    assert reader.read() == .Ok(.Chunk(std.bytes.of_str("ef")))
+    assert reader.read() is .Ok(.Pending)
+    assert transform.buffered_output_bytes() == 0
+    assert transform.buffered_input_bytes() == 0
+    assert writer.ready()
+
+    assert (try writer.close()) is .Ok(())
+    assert transform.input_closed()
+    assert reader.read() is .Ok(.End)
+    assert transform.readable_done()
+    assert !transform.readable_locked()
+}
+
+test "portable transform flush and cancel in both directions" {
+    let transform = TransformStream.new(keep_last, 4, 4)
+    defer transform.release()
+    let writer = transform.get_writer()?
+    defer writer.release_lock()
+    let reader = transform.get_reader()?
+    defer reader.release_lock()
+    assert writer.try_write(std.bytes.of_str("ab")) == .Ok(())
+    assert writer.try_write(std.bytes.of_str("cd")) == .Ok(())
+    assert reader.read() is .Ok(.Pending)
+    assert (try writer.close()) is .Ok(())
+    assert reader.read() == .Ok(.Chunk(std.bytes.of_str("cd")))
+    assert reader.read() is .Ok(.End)
+
+    let aborted = TransformStream.new(TransformStream.identity, 4, 4)
+    defer aborted.release()
+    let aw = aborted.get_writer()?
+    defer aw.release_lock()
+    let ar = aborted.get_reader()?
+    defer ar.release_lock()
+    assert aw.try_write(std.bytes.of_str("abc")) == .Ok(())
+    aw.abort("writable stop")
+    assert !aborted.writable_locked() && !aborted.readable_locked()
+    assert aborted.error_reason() == .Some("writable stop")
+    assert aborted.buffered_output_bytes() == 0
+    assert ar.read() is .Err(.Aborted("writable stop"))
+
+    let cancelled = TransformStream.new(TransformStream.identity, 4, 4)
+    defer cancelled.release()
+    let cw = cancelled.get_writer()?
+    defer cw.release_lock()
+    let cr = cancelled.get_reader()?
+    defer cr.release_lock()
+    assert cw.try_write(std.bytes.of_str("abcd")) == .Ok(())
+    cr.cancel("readable stop")
+    assert !cancelled.writable_locked() && !cancelled.readable_locked()
+    assert cancelled.error_reason() == .Some("readable stop")
+    assert cancelled.buffered_input_bytes() == 0
+    assert cancelled.buffered_output_bytes() == 0
+    match cw.try_write(std.bytes.of_str("more")) {
+        .Err(.Aborted { chunk, reason }) => {
+            assert chunk == std.bytes.of_str("more")
+            assert reason == "readable stop"
+        },
+        _ => assert false,
+    }
+}
+
+test "portable transform failures overflow and failed flush propagate" {
+    let failing = TransformStream.new(TransformStream.failing, 4, 4)
+    defer failing.release()
+    let fw = failing.get_writer()?
+    defer fw.release_lock()
+    match fw.try_write(std.bytes.of_str("x")) {
+        .Err(.Failed { reason }) => assert reason == "transform failed",
+        _ => assert false,
+    }
+    assert failing.error_reason() == .Some("transform failed")
+    assert !failing.writable_locked() && !failing.readable_locked()
+    let fr = failing.get_reader()?
+    defer fr.release_lock()
+    assert fr.read() is .Err(.Failed("transform failed"))
+
+    let flush = TransformStream.new(fail_flush, 4, 4)
+    defer flush.release()
+    let fw2 = flush.get_writer()?
+    defer fw2.release_lock()
+    let fr2 = flush.get_reader()?
+    defer fr2.release_lock()
+    assert fw2.try_write(std.bytes.of_str("ok")) == .Ok(())
+    assert (try fw2.close()) is .Ok(())
+    assert fr2.read() == .Ok(.Chunk(std.bytes.of_str("ok")))
+    assert fr2.read() is .Err(.Failed("flush failed"))
+    assert flush.error_reason() == .Some("flush failed")
+
+    let small = TransformStream.new(double_chunk, 4, 4)
+    defer small.release()
+    let sw = small.get_writer()?
+    defer sw.release_lock()
+    match sw.try_write(std.bytes.of_str("abc")) {
+        .Err(.Failed { reason }) => assert reason == "Transform output exceeded output capacity",
+        _ => assert false,
+    }
+    assert small.error_reason() == .Some("Transform output exceeded output capacity")
+    assert small.buffered_output_bytes() == 0
+}
+
+test "portable pipeTo slow consumer backpressure and terminal release" {
+    let payload = Vec.filled<u8>(19, 0x41)
+    for i in 0..19u64 { payload[i] = (i + 1).to_u8() }
+    let source = ReadableStream.from_bytes(payload.clone())
+    let sink = WritableStream.new(4)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    let first = source.pipe_to(writer, 4)
+    assert first == .Ok(.Blocked)
+    assert sink.buffered_bytes() == 4
+    assert sink.buffered_chunks() == 1
+    assert source.length() == .Some(15)
+    assert sink.take_chunk() == .Some(payload[0..4].to_vec())
+
+    let collected: Vec<u8> = []
+    loop {
+        let step = source.pipe_to(writer, 4)
+        assert step == .Ok(.Blocked) || step == .Ok(.Done)
+        if step == .Ok(.Done) { break }
+        assert sink.buffered_bytes() <= 4
+        while sink.take_chunk() is .Some(chunk) {
+            collected.push_bytes(chunk)
+        }
+    }
+    while sink.take_chunk() is .Some(chunk) {
+        collected.push_bytes(chunk)
+    }
+    assert source.length() == .Some(0)
+    assert (try writer.close()) is .Ok(())
+    let expected = payload[4..19].to_vec()
+    assert collected == expected
+    assert sink.is_closed()
+}
+
+test "portable pipeTo decodes local text streams without splitting scalars" {
+    let source = ReadableStream.from_text("\u{feff}Aé🌍Z")
+    let sink = WritableStream.new(8)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    let out: Vec<u8> = []
+    loop {
+        let step = source.pipe_to(writer, 2)
+        if step == .Ok(.Done) { break }
+        assert step == .Ok(.Blocked)
+        while sink.take_chunk() is .Some(chunk) {
+            out.push_bytes(chunk)
+        }
+    }
+    while sink.take_chunk() is .Some(chunk) {
+        out.push_bytes(chunk)
+    }
+    assert out == std.bytes.of_str("Aé🌍Z")
+    assert source.length() == .Some(0)
+    assert (try writer.close()) is .Ok(())
+}
+
+test "portable pipeTo cancellation works in both directions and preserves bounded state" {
+    let source = ReadableStream.from_bytes([1u8, 2, 3, 4, 5, 6])
+    source.cancel()?
+    assert source.is_cancelled()
+    let sink = WritableStream.new(8)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    assert source.pipe_to(writer, 8) is .Err(.Aborted)
+    assert sink.error_reason() == .Some("Source cancelled")
+    assert sink.buffered_bytes() == 0
+
+    let upstream = ReadableStream.from_bytes([1u8, 2, 3, 4, 5, 6])
+    let abort_sink = WritableStream.new(8)
+    defer abort_sink.release()
+    let abort_writer = abort_sink.get_writer()?
+    defer abort_writer.release_lock()
+    abort_writer.abort("sink stop")
+    assert upstream.pipe_to(abort_writer, 8) is .Err(.Aborted)
+    assert upstream.is_cancelled()
+    assert upstream.length() == .Some(0)
+    assert abort_sink.error_reason() == .Some("sink stop")
+
+    let closed_source = ReadableStream.from_bytes([1u8, 2])
+    let closed_sink = WritableStream.new(8)
+    defer closed_sink.release()
+    let closed_writer = closed_sink.get_writer()?
+    defer closed_writer.release_lock()
+    assert (try closed_writer.close()) is .Ok(())
+    let closed_again = closed_sink.get_writer()?
+    defer closed_again.release_lock()
+    assert closed_source.pipe_to(closed_again, 8) is .Err(.Closed)
+    assert closed_source.is_cancelled()
+}
+
+test "portable pipeThrough slow consumer failed transform and cancellation" {
+    let payload = Vec.filled<u8>(17, 0x61)
+    for i in 0..17u64 { payload[i] = (65 + i % 26).to_u8() }
+    let source = ReadableStream.from_bytes(payload.clone())
+    let transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let piped = source.pipe_through_transform(transform)?
+    defer piped.release()
+    let sink = WritableStream.new(4)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    assert piped.pipe_to(writer, 4) == .Ok(.Blocked)
+    assert sink.buffered_bytes() == 4
+    assert sink.buffered_chunks() == 1
+    assert sink.take_chunk() == .Some(payload[0..4].to_vec())
+    let out: Vec<u8> = []
+    let previous: Vec<u8> = payload[0..4].to_vec()
+    out.push_bytes(previous)
+    loop {
+        let step = piped.pipe_to(writer, 4)
+        assert step == .Ok(.Blocked) || step == .Ok(.Done)
+        if step == .Ok(.Done) { break }
+        assert sink.buffered_bytes() <= 4
+        while sink.take_chunk() is .Some(chunk) {
+            out.push_bytes(chunk)
+        }
+    }
+    while sink.take_chunk() is .Some(chunk) {
+        out.push_bytes(chunk)
+    }
+    assert out == payload
+    assert (try writer.close()) is .Ok(())
+    assert sink.is_closed()
+
+    let fail_source = ReadableStream.from_bytes([1u8, 2, 3, 4])
+    let fail_transform = TransformStream.new(fail_on_three, 2, 4)
+    let fail_piped = fail_source.pipe_through_transform(fail_transform)?
+    defer fail_piped.release()
+    let fail_sink = WritableStream.new(4)
+    defer fail_sink.release()
+    let fail_writer = fail_sink.get_writer()?
+    defer fail_writer.release_lock()
+    assert fail_piped.pipe_to(fail_writer, 2) is .Err(.Errored)
+    assert fail_sink.error_reason() == .Some("boom")
+    assert fail_sink.buffered_bytes() == 0
+
+    let abort_source = ReadableStream.from_bytes([9u8, 8, 7])
+    let abort_transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let abort_piped = abort_source.pipe_through_transform(abort_transform)?
+    defer abort_piped.release()
+    let abort_sink = WritableStream.new(4)
+    defer abort_sink.release()
+    let abort_writer = abort_sink.get_writer()?
+    defer abort_writer.release_lock()
+    abort_writer.abort("downstream stop")
+    assert abort_piped.pipe_to(abort_writer, 4) is .Err(.Aborted)
+    assert abort_piped.read() is .Err(.Aborted("Destination failed"))
+
+    let cancel_source = ReadableStream.from_bytes([5u8, 6, 7])
+    let cancel_transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let cancel_piped = cancel_source.pipe_through_transform(cancel_transform)?
+    cancel_piped.cancel("consumer stopped")
+}
+
+test "portable stalled sink and transform buffering stay bounded with release" {
+    let sink = WritableStream.new(4096)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    let pool = pool_chunks(65, 64)
+    let before = std.perf.heap_bytes()
+    let (accepted, blocked) = fill_from_pool(writer, move pool)
+    assert accepted == 64
+    assert sink.buffered_bytes() == 4096
+    assert sink.buffered_chunks() == 64
+    assert writer.desired_size() == 0
+    assert !writer.ready()
+    let after_fill = std.perf.heap_bytes()
+    assert after_fill - before <= 64
+    let blocked2 = stall_repeat(writer, move blocked, 1000)
+    assert blocked2.len() == 64
+    let after_stall = std.perf.heap_bytes()
+    assert after_stall - after_fill <= 64
+    assert sink.buffered_bytes() == 4096
+    while sink.take_chunk() is .Some(_chunk) {}
+    assert sink.buffered_bytes() == 0
+    assert sink.buffered_chunks() == 0
+    assert (try writer.close()) is .Ok(())
+    assert sink.is_closed()
+
+    let small = WritableStream.new(256)
+    defer small.release()
+    let small_writer = small.get_writer()?
+    defer small_writer.release_lock()
+    let small_pool = pool_chunks(257, 1)
+    let small_before = std.perf.heap_bytes()
+    let (ones, small_blocked) = fill_from_pool(small_writer, move small_pool)
+    assert ones == 256
+    assert small.buffered_bytes() == 256
+    assert small.buffered_chunks() == 256
+    assert std.perf.heap_bytes() - small_before <= 64
+    let small_blocked2 = stall_repeat(small_writer, move small_blocked, 1000)
+    assert small_blocked2.len() == 1
+    assert std.perf.heap_bytes() - small_before <= 64
+    small_writer.abort("clear")
+    assert small.buffered_bytes() == 0
+    assert small.buffered_chunks() == 0
+    assert !small_writer.ready()
+    assert small.error_reason() == .Some("clear")
+
+    let data = Vec.filled<u8>(1024, 0x42)
+    let source = ReadableStream.from_bytes(data)
+    let transform = TransformStream.new(TransformStream.identity, 64, 64)
+    let piped = source.pipe_through_transform(transform)?
+    defer piped.release()
+    let sink2 = WritableStream.new(64)
+    defer sink2.release()
+    let writer2 = sink2.get_writer()?
+    defer writer2.release_lock()
+    assert piped.pipe_to(writer2, 64) == .Ok(.Blocked)
+    assert sink2.buffered_bytes() == 64
+    let after_blocked = std.perf.heap_bytes()
+    for _i in 0..1000 {
+        assert piped.pipe_to(writer2, 64) == .Ok(.Blocked)
+    }
+    assert std.perf.heap_bytes() - after_blocked <= 64
+    assert sink2.buffered_bytes() == 64
+    let count: u64 = 0
+    loop {
+        let step = piped.pipe_to(writer2, 64)
+        if step == .Ok(.Done) { break }
+        assert step == .Ok(.Blocked)
+        while sink2.take_chunk() is .Some(chunk) {
+            count += chunk.len()
+        }
+    }
+    while sink2.take_chunk() is .Some(chunk) { count += chunk.len() }
+    assert count == 1024
+    assert sink2.buffered_bytes() == 0
+    assert (try writer2.close()) is .Ok(())
+    assert sink2.is_closed()
+
+    let fail_transform = TransformStream.new(fail_on_three, 128, 128)
+    defer fail_transform.release()
+    let fail_writer2 = fail_transform.get_writer()?
+    defer fail_writer2.release_lock()
+    let _ = fail_writer2.try_write(Vec.filled<u8>(128, 3))
+    assert fail_transform.buffered_input_bytes() == 0
+    assert fail_transform.buffered_output_bytes() == 0
+    assert fail_transform.error_reason() == .Some("boom")
+    assert !fail_transform.writable_locked()
+    assert !fail_transform.readable_locked()
+}
+
+test "portable terminal release clears state and allocates nothing" {
+    let sink = WritableStream.new(64)
+    let .Ok(writer) = try sink.get_writer() else {
+        sink.release()
+        assert false
+        return
+    }
+    assert writer.try_write(std.bytes.of_str("payload")) == .Ok(())
+    assert sink.buffered_bytes() == 7
+    assert (try writer.close()) is .Ok(())
+    assert sink.buffered_bytes() == 7
+    writer.release_lock()
+    let before = std.perf.heap_bytes()
+    sink.release()
+    assert std.perf.heap_bytes() - before <= 0
+
+    let transform = TransformStream.new(TransformStream.identity, 16, 16)
+    let .Ok(tw) = try transform.get_writer() else {
+        transform.release()
+        assert false
+        return
+    }
+    let .Ok(tr) = try transform.get_reader() else {
+        tw.release_lock()
+        transform.release()
+        assert false
+        return
+    }
+    assert tw.try_write(std.bytes.of_str("abc")) == .Ok(())
+    tw.abort("done")
+    assert transform.buffered_input_bytes() == 0
+    assert transform.buffered_output_bytes() == 0
+    assert !transform.writable_locked()
+    assert !transform.readable_locked()
+    tw.release_lock()
+    let before_reader = std.perf.heap_bytes()
+    tr.release_lock()
+    assert std.perf.heap_bytes() - before_reader <= 0
+    let before_transform = std.perf.heap_bytes()
+    transform.release()
+    assert std.perf.heap_bytes() - before_transform <= 0
+
+    let source = ReadableStream.from_bytes(Vec.filled<u8>(64, 1))
+    let pipe_transform = TransformStream.new(TransformStream.identity, 16, 16)
+    let .Ok(piped) = try source.pipe_through_transform(pipe_transform) else {
+        assert false
+        return
+    }
+    let before_piped = std.perf.heap_bytes()
+    piped.release()
+    assert std.perf.heap_bytes() - before_piped <= 0
+}
+
+test "portable text pipe respects small sink rooms and preserves unfit scalars" {
+    let source = ReadableStream.from_text("abcd")
+    assert source.length() == .Some(4)
+    let sink = WritableStream.new(2)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    let out: Vec<u8> = []
+    assert source.pipe_to(writer, 64) == .Ok(.Blocked)
+    assert source.length() == .Some(2)
+    match sink.take_chunk() {
+        .Some(chunk) => {
+            assert chunk == std.bytes.of_str("ab")
+            out.push_bytes(chunk)
+        },
+        .None => assert false,
+    }
+    loop {
+        let step = source.pipe_to(writer, 64)
+        match step {
+            .Ok(.Blocked) => {
+                while sink.take_chunk() is .Some(chunk) {
+                    out.push_bytes(chunk)
+                }
+            },
+            .Ok(.Done) => break,
+            .Err(_) => {
+                assert false
+                break
+            },
+        }
+    }
+    while sink.take_chunk() is .Some(chunk) {
+        out.push_bytes(chunk)
+    }
+    assert out == std.bytes.of_str("abcd")
+    assert source.length() == .Some(0)
+    assert (try writer.close()) is .Ok(())
+
+    let text_source = ReadableStream.from_text("abcd")
+    let transform = TransformStream.new(TransformStream.identity, 2, 2)
+    let piped = text_source.pipe_through_transform(transform)?
+    defer piped.release()
+    let transformed: Vec<u8> = []
+    loop {
+        match piped.read() {
+            .Ok(.Chunk(chunk)) => {
+                assert chunk.len() <= 2
+                transformed.push_bytes(chunk)
+            },
+            .Ok(.Pending) => {
+                assert false
+                break
+            },
+            .Ok(.End) => break,
+            .Err(_) => {
+                assert false
+                break
+            },
+        }
+    }
+    assert transformed == std.bytes.of_str("abcd")
+
+    let wide = ReadableStream.from_text("🌍")
+    assert wide.length() == .Some(4)
+    let small_sink = WritableStream.new(2)
+    defer small_sink.release()
+    let small_writer = small_sink.get_writer()?
+    defer small_writer.release_lock()
+    assert wide.pipe_to(small_writer, 64) is .Err(.Overflow)
+    assert !wide.is_cancelled()
+    assert wide.length() == .Some(4)
+    assert small_sink.buffered_bytes() == 0
+    assert small_writer.ready()
+
+    let scalar = ReadableStream.from_text("🌍")
+    let room_sink = WritableStream.new(8)
+    defer room_sink.release()
+    let room_writer = room_sink.get_writer()?
+    defer room_writer.release_lock()
+    room_writer.write([1u8, 2, 3, 4, 5, 6, 7].to_vec())?
+    assert scalar.pipe_to(room_writer, 8) == .Ok(.Blocked)
+    assert scalar.length() == .Some(4)
+    assert room_sink.take_chunk() == .Some([1u8, 2, 3, 4, 5, 6, 7].to_vec())
+    assert scalar.pipe_to(room_writer, 8) == .Ok(.Done)
+    assert room_sink.take_chunk() == .Some(std.bytes.of_str("🌍"))
+    assert scalar.length() == .Some(0)
+
+    let unfit_source = ReadableStream.from_text("🌍")
+    let tiny_transform = TransformStream.new(TransformStream.identity, 2, 8)
+    let unfit_piped = unfit_source.pipe_through_transform(tiny_transform)?
+    defer unfit_piped.release()
+    assert unfit_piped.read() is .Err(.TooLarge)
+    let unfit_sink = WritableStream.new(8)
+    defer unfit_sink.release()
+    let unfit_writer = unfit_sink.get_writer()?
+    defer unfit_writer.release_lock()
+    assert unfit_piped.pipe_to(unfit_writer, 8) is .Err(.Overflow)
+}
+
+test "portable pipeThrough rejects closed transform input and pumps reject Closing sinks" {
+    let source = ReadableStream.from_text("abcd")
+    let transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let .Ok(closed_writer) = try transform.get_writer() else {
+        transform.release()
+        assert false
+        return
+    }
+    assert (try closed_writer.close()) is .Ok(())
+    closed_writer.release_lock()
+    let result = try source.pipe_through_transform(transform)
+    match move result {
+        .Err(.Closed) => {},
+        .Ok(piped) => {
+            piped.release()
+            assert false
+        },
+        .Err(_) => assert false,
+    }
+
+    let pipe_source = ReadableStream.from_bytes([1u8, 2, 3, 4])
+    let sink = WritableStream.new(4)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    writer.write([1u8, 2, 3, 4].to_vec())?
+    assert (try writer.close()) is .Ok(())
+    assert !sink.is_closed()
+    assert pipe_source.pipe_to(writer, 4) is .Err(.Closed)
+    assert pipe_source.is_cancelled()
+    assert pipe_source.length() == .Some(0)
+
+    let piped_source = ReadableStream.from_bytes([5u8, 6, 7, 8])
+    let pipe_transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let piped = piped_source.pipe_through_transform(pipe_transform)?
+    defer piped.release()
+    let sink2 = WritableStream.new(4)
+    defer sink2.release()
+    let writer2 = sink2.get_writer()?
+    defer writer2.release_lock()
+    writer2.write([1u8, 2, 3, 4].to_vec())?
+    assert (try writer2.close()) is .Ok(())
+    assert !sink2.is_closed()
+    assert piped.pipe_to(writer2, 4) is .Err(.Closed)
+    assert piped.read() is .Err(.Aborted("Destination failed"))
+}
+
+test "portable pipeTo prioritizes source lock and cancels or reads cached text length" {
+    let source = ReadableStream.from_text("abcd")
+    assert source.length() == .Some(4)
+    let reader = source.get_reader()?
+    defer reader.release_lock()
+    let sink = WritableStream.new(8)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    writer.abort("stop")
+    assert source.pipe_to(writer, 8) is .Err(.Locked)
+    assert !source.is_cancelled()
+    assert source.length() == .Some(4)
+    assert reader.read() == .Some("abcd")
+    assert source.length() == .Some(0)
+
+    let cancelled = ReadableStream.from_text("héllo🌍")
+    assert cancelled.length() == .Some(10)
+    let cancel_reader = cancelled.get_reader()?
+    defer cancel_reader.release_lock()
+    cancel_reader.cancel()
+    assert cancelled.is_cancelled()
+    assert cancelled.length() == .Some(0)
+    assert cancel_reader.read().is_none()
+
+    let discarded = ReadableStream.from_text("héllo🌍")
+    assert discarded.length() == .Some(10)
+    let discard_sink = WritableStream.new(8)
+    defer discard_sink.release()
+    let discard_writer = discard_sink.get_writer()?
+    defer discard_writer.release_lock()
+    discard_writer.abort("stop")
+    assert discarded.pipe_to(discard_writer, 8) is .Err(.Aborted)
+    assert discarded.is_cancelled()
+    assert discarded.length() == .Some(0)
+}
+
+test "portable queue bounds varint metadata for capacity 129" {
+    let sink = WritableStream.new(129)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    let pool: Vec<Vec<u8>> = []
+    for _i in 0..128 {
+        pool.push([])
+    }
+    pool.push(Vec.filled<u8>(128, 0x5a))
+    let before = std.perf.heap_bytes()
+    let (accepted, leftover) = fill_from_pool(writer, move pool)
+    let after = std.perf.heap_bytes()
+    assert accepted == 129
+    assert leftover.is_empty()
+    assert sink.buffered_bytes() == 128
+    assert sink.buffered_chunks() == 129
+    assert after - before <= 64
+    for _i in 0..128 {
+        match sink.take_chunk() {
+            .Some(chunk) => assert chunk.is_empty(),
+            .None => assert false,
+        }
+    }
+    match sink.take_chunk() {
+        .Some(chunk) => {
+            assert chunk.len() == 128
+            assert chunk[0] == 0x5a && chunk[127] == 0x5a
+        },
+        .None => assert false,
+    }
+    assert sink.buffered_bytes() == 0
+    assert (try writer.close()) is .Ok(())
+}
+
+test "portable stale writer release preserves reacquired locks" {
+    let closed_sink = WritableStream.new(8)
+    let .Ok(a) = try closed_sink.get_writer() else {
+        closed_sink.release()
+        assert false
+        return
+    }
+    assert (try a.close()) is .Ok(())
+    let .Ok(b) = try closed_sink.get_writer() else {
+        a.release_lock()
+        closed_sink.release()
+        assert false
+        return
+    }
+    assert closed_sink.locked()
+    assert writable_lock_held(closed_sink)
+    a.release_lock()
+    assert closed_sink.locked()
+    assert writable_lock_held(closed_sink)
+    b.release_lock()
+    assert !closed_sink.locked()
+    closed_sink.release()
+
+    let aborted_sink = WritableStream.new(8)
+    let .Ok(c) = try aborted_sink.get_writer() else {
+        aborted_sink.release()
+        assert false
+        return
+    }
+    c.abort("stop")
+    assert !aborted_sink.locked()
+    let .Ok(d) = try aborted_sink.get_writer() else {
+        c.release_lock()
+        aborted_sink.release()
+        assert false
+        return
+    }
+    assert aborted_sink.locked()
+    c.abort("stale")
+    assert aborted_sink.error_reason() == .Some("stop")
+    assert aborted_sink.locked()
+    c.release_lock()
+    assert aborted_sink.locked()
+    assert writable_lock_held(aborted_sink)
+    d.release_lock()
+    assert !aborted_sink.locked()
+    aborted_sink.release()
+}
+
+test "portable failed transform respects reacquired locks" {
+    let transform = TransformStream.new(TransformStream.failing, 4, 4)
+    let .Ok(a) = try transform.get_writer() else {
+        transform.release()
+        assert false
+        return
+    }
+    let .Ok(r1) = try transform.get_reader() else {
+        a.release_lock()
+        transform.release()
+        assert false
+        return
+    }
+    match a.try_write([1u8].to_vec()) {
+        .Err(.Failed { .. }) => {},
+        _ => assert false,
+    }
+    assert !transform.writable_locked() && !transform.readable_locked()
+    let .Ok(b) = try transform.get_writer() else {
+        a.release_lock()
+        r1.release_lock()
+        transform.release()
+        assert false
+        return
+    }
+    assert transform.writable_locked()
+    assert transform_writer_lock_held(transform)
+    a.release_lock()
+    assert transform.writable_locked()
+    assert transform_writer_lock_held(transform)
+    b.release_lock()
+    assert !transform.writable_locked()
+    let .Ok(r2) = try transform.get_reader() else {
+        r1.release_lock()
+        transform.release()
+        assert false
+        return
+    }
+    assert transform.readable_locked()
+    assert transform_reader_lock_held(transform)
+    r1.release_lock()
+    assert transform.readable_locked()
+    assert transform_reader_lock_held(transform)
+    r2.release_lock()
+    assert !transform.readable_locked()
+    transform.release()
+}
+
+test "portable transform compacts replies and flush backing capacity" {
+    let transform = TransformStream.new(bulky_normal_transform, 8, 64)
+    defer transform.release()
+    let writer = transform.get_writer()?
+    defer writer.release_lock()
+    let reader = transform.get_reader()?
+    defer reader.release_lock()
+    writer.write([1u8].to_vec())?
+    let output_cap = std.hot.try_with_box<TransformCore, u64>(transform.state) { core => core.output.cap() } ?? 0
+    assert output_cap >= 32 && output_cap <= 64
+    assert transform.buffered_output_bytes() == 32
+    let expected = Vec.filled<u8>(32, 0x5a)
+    assert reader.read() == .Ok(.Chunk(expected.clone()))
+
+    let flush = TransformStream.new(bulky_flush_transform, 8, 64)
+    defer flush.release()
+    let fw = flush.get_writer()?
+    defer fw.release_lock()
+    let fr = flush.get_reader()?
+    defer fr.release_lock()
+    fw.write([1u8, 2, 3].to_vec())?
+    let state_before = std.hot.try_with_box<TransformCore, u64>(flush.state) { core => core.state.cap() } ?? 0
+    assert state_before >= 4096
+    assert fr.read() is .Ok(.Pending)
+    assert (try fw.close()) is .Ok(())
+    let state_after = std.hot.try_with_box<TransformCore, u64>(flush.state) { core => core.state.cap() } ?? 999
+    let flush_cap = std.hot.try_with_box<TransformCore, u64>(flush.state) { core => core.output.cap() } ?? 0
+    assert state_after == 0
+    assert flush_cap >= 32 && flush_cap <= 64
+    assert fr.read() == .Ok(.Chunk(expected))
+    assert fr.read() is .Ok(.End)
+}
+
+test "portable transform rejects oversized replies before compacting" {
+    let transform = TransformStream.new(oversized_normal_transform, 4, 64)
+    defer transform.release()
+    let writer = transform.get_writer()?
+    defer writer.release_lock()
+    let before = std.perf.heap_bytes()
+    match writer.try_write([1u8].to_vec()) {
+        .Err(.Failed { reason }) => assert reason == "Transform output exceeded output capacity",
+        _ => assert false,
+    }
+    let after = std.perf.heap_bytes()
+    assert after - before <= 5500
+    assert transform.buffered_output_bytes() == 0
+    assert transform.error_reason() == .Some("Transform output exceeded output capacity")
+    assert transform.desired_output_size() == 0
+
+    let flush = TransformStream.new(oversized_flush_transform, 4, 64)
+    defer flush.release()
+    let fw = flush.get_writer()?
+    defer fw.release_lock()
+    let fr = flush.get_reader()?
+    defer fr.release_lock()
+    let size_before = std.perf.heap_bytes()
+    assert (try fw.close()) is .Err(.Errored)
+    let size_after = std.perf.heap_bytes()
+    assert size_after - size_before <= 5500
+    assert flush.error_reason() == .Some("Transform output exceeded output capacity")
+    assert flush.buffered_output_bytes() == 0
+    assert flush.desired_output_size() == 0
+    assert fr.read() is .Err(.Failed("Transform output exceeded output capacity"))
+}
+
+test "portable pipeTo reports known upstream terminal state before sink readiness" {
+    let failed_source = ReadableStream.from_bytes([1u8, 2, 3, 4])
+    let failed_transform = TransformStream.new(TransformStream.failing, 4, 4)
+    let failed_piped = failed_source.pipe_through_transform(failed_transform)?
+    defer failed_piped.release()
+    let failed_sink = WritableStream.new(4)
+    defer failed_sink.release()
+    let failed_writer = failed_sink.get_writer()?
+    defer failed_writer.release_lock()
+    failed_writer.write([9u8, 8, 7, 6].to_vec())?
+    assert failed_piped.read() is .Err(.Failed("transform failed"))
+    assert failed_piped.pipe_to(failed_writer, 4) is .Err(.Errored)
+    assert failed_sink.error_reason() == .Some("transform failed")
+    assert failed_sink.buffered_bytes() == 0
+
+    let cancel_source = ReadableStream.from_bytes([1u8, 2])
+    cancel_source.cancel()?
+    let cancel_transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let cancelled_piped = cancel_source.pipe_through_transform(cancel_transform)?
+    defer cancelled_piped.release()
+    let cancel_sink = WritableStream.new(4)
+    defer cancel_sink.release()
+    let cancel_writer = cancel_sink.get_writer()?
+    defer cancel_writer.release_lock()
+    cancel_writer.write([8u8, 7, 6, 5].to_vec())?
+    assert cancelled_piped.pipe_to(cancel_writer, 4) is .Err(.Aborted)
+    assert cancel_sink.error_reason() == .Some("Source cancelled")
+    assert cancel_sink.buffered_bytes() == 0
+}
+
+test "portable terminal transitions are idempotent and preserve independent locks" {
+    let closed = WritableStream.new(4)
+    defer closed.release()
+    assert (try closed.close()) is .Ok(())
+    assert closed.is_closed()
+    assert (try closed.abort("late")) is .Ok(())
+    assert closed.is_closed()
+    assert closed.error_reason().is_none()
+    assert (try closed.close()) is .Err(.Closed)
+
+    let transform = TransformStream.new(TransformStream.identity, 4, 4)
+    let .Ok(w1) = try transform.get_writer() else {
+        transform.release()
+        assert false
+        return
+    }
+    w1.abort("first")
+    w1.release_lock()
+    assert transform.error_reason() == .Some("first")
+    assert transform.desired_output_size() == 0
+    let .Ok(wb) = try transform.get_writer() else {
+        transform.release()
+        assert false
+        return
+    }
+    let .Ok(rb) = try transform.get_reader() else {
+        wb.release_lock()
+        transform.release()
+        assert false
+        return
+    }
+    assert transform.writable_locked() && transform.readable_locked()
+    wb.abort("second")
+    assert transform.error_reason() == .Some("first")
+    assert !transform.writable_locked()
+    assert transform.readable_locked()
+    assert transform_reader_lock_held(transform)
+    wb.release_lock()
+    rb.release_lock()
+    transform.release()
+
+    let failed = TransformStream.new(TransformStream.failing, 4, 4)
+    let .Ok(fw) = try failed.get_writer() else {
+        failed.release()
+        assert false
+        return
+    }
+    match fw.try_write([1u8].to_vec()) {
+        .Err(.Failed { .. }) => {},
+        _ => assert false,
+    }
+    assert failed.desired_output_size() == 0
+    let .Ok(fwb) = try failed.get_writer() else {
+        fw.release_lock()
+        failed.release()
+        assert false
+        return
+    }
+    let .Ok(fr) = try failed.get_reader() else {
+        fw.release_lock()
+        fwb.release_lock()
+        failed.release()
+        assert false
+        return
+    }
+    assert failed.writable_locked() && failed.readable_locked()
+    fr.cancel("late")
+    assert failed.error_reason() == .Some("transform failed")
+    assert !failed.readable_locked()
+    assert failed.writable_locked()
+    assert transform_writer_lock_held(failed)
+    fw.release_lock()
+    assert failed.writable_locked()
+    fwb.release_lock()
+    assert !failed.writable_locked()
+    fr.release_lock()
+    failed.release()
+}

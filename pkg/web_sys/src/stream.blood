@@ -17,11 +17,30 @@ pub struct ReadableStream {
     priv branched: std.cell.Cell<bool> = std.cell.Cell.new(false),
     priv callback: bool = false,
     priv state: Vec<u8> = [],
+    priv cancelled: std.cell.Cell<bool> = std.cell.Cell.new(false),
 }
 
 /// The host calls pull once per demand. None closes the stream.
 pub fn ReadableStream.new(move state: Vec<u8> = []) -> ReadableStream {
     ReadableStream { callback: true, source_id: std.sync.next_unique_id(), state: move state }
+}
+
+/// A local in-memory byte source for portable pipes and transforms.
+pub fn ReadableStream.from_bytes(move bytes: Vec<u8>) -> ReadableStream {
+    ReadableStream { local: .Some(move bytes), source_id: std.sync.next_unique_id() }
+}
+
+/// A local UTF-8 text source with the same initial BOM handling as `text_stream`.
+pub fn ReadableStream.from_text(move text: str) -> ReadableStream {
+    ReadableStream {
+        local: .Some(std.bytes.of_str(text)), text: true,
+        source_id: std.sync.next_unique_id(),
+    }
+}
+
+/// Whether this local stream was explicitly cancelled.
+pub fn ReadableStream.is_cancelled(source: ReadableStream) -> bool {
+    source.cancelled.get()
 }
 
 /// Declare the byte count for a live producer. The host checks it at delivery.
@@ -114,6 +133,7 @@ fn ReadableStream.copy_source(source: ReadableStream) -> ReadableStream {
         callback: source.callback,
         length_changed: source.length_changed,
         state: source.state.clone(),
+        cancelled: std.cell.Cell.new(source.cancelled.get()),
     }
 }
 
@@ -253,20 +273,24 @@ pub fn ReadableStreamTextReader.read(reader: ReadableStreamTextReader) -> Option
     if source.text {
         let cached = source.decoded_length.get()
         if cached is .Some(length) {
-            source.decoded_length.set(.Some(length - text.len()))
+            let remaining = if length >= text.len() { length - text.len() } else { 0 }
+            source.decoded_length.set(.Some(remaining))
         }
+    } else {
+        source.decoded_length.set(.None)
     }
     if text.is_empty() { .None } else { .Some(move text) }
 }
 
 priv fn ReadableStream.finish_local(source: ReadableStream, end: u64) {
     source.cursor.finish(end)
-    if source.text { source.decoded_length.set(.Some(0)) }
+    if source.text { source.decoded_length.set(.Some(0)) } else { source.decoded_length.set(.None) }
 }
 
 /// Discard the remaining text; the reader keeps its lock until release.
 pub fn ReadableStreamTextReader.cancel(reader: ReadableStreamTextReader) {
     let source = reader.source
+    source.cancelled.set(true)
     source.finish_local(source.cursor.position.get() + source.remaining().len())
 }
 
@@ -275,5 +299,6 @@ pub fn ReadableStreamTextReader.cancel(reader: ReadableStreamTextReader) {
 pub fn ReadableStream.cancel(source: ReadableStream) fails { BodyError } {
     if source.locked() { fail .Locked }
     if source.local.is_none() { fail .LiveBody }
+    source.cancelled.set(true)
     source.finish_local(source.cursor.position.get() + source.remaining().len())
 }
