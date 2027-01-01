@@ -1,4 +1,45 @@
-# Portable web API microbenchmarks
+# Browser bindings and portable web API benchmarks
+
+## Generated Wasm vs direct JavaScript
+
+From `pkg/web_sys`, run `node bench/browser.mjs` for a table or
+`node bench/browser.mjs --json` for raw pairs, summary, browser user agent
+and Wasm SHA-256. Use the same [local Chrome setup](../tests/README.md)
+as the correctness suite. This optional measurement has no speed threshold.
+
+One page measures Window, then a dedicated Worker. In each realm the runner
+checks two input variants against the same expected strings and bytes on
+both paths and verifies the exact generated import sequence. It instantiates
+a fresh, untraced Wasm instance for timing. Each operation creates fresh
+objects and checks the full result, returning a token summed by the loop.
+The runner verifies that sum after each batch.
+
+| Operation | Work per iteration |
+| --- | --- |
+| Scope | Return a token; the Wasm path includes `host.run` and export dispatch |
+| URL | Construct and read normalized origin and href |
+| URLSearchParams | Construct URL, get live params, read, append and read updated href |
+| Headers | Construct, set, append and read with different casing |
+| TextEncoder | Construct and encode one ASCII character and an emoji |
+
+`performance.now()` surrounds only synchronous loops. A pilot doubles the
+batch size until both sides take at least 2 ms or reach 524,288 iterations.
+After four warmup pairs, 12 equal-size pairs alternate AB/BA (A = direct JS,
+B = Blood Wasm). Startup, compilation, tracing, messages and reporting are
+outside the timers. The Wasm side includes one host invocation per operation,
+handle management, generated conversions and copies. Scope provides context;
+its cost is never subtracted.
+
+`jsNs` and `wasmNs` are median nanoseconds per operation derived from batch
+times. `deltaNs` and `ratio` are medians of paired B−A and B/A respectively;
+above 1 means Wasm took longer. `ratioMAD` is median absolute deviation of
+the ratios. Nonpositive timings exclude the pair and increment `invalid`.
+No valid pairs or a correctness failure aborts the run. Timer resolution,
+JIT and garbage collection affect these small workloads. Compare runs on
+the same machine and browser. Deltick's native timers cannot isolate these
+in-browser intervals.
+
+## Portable web API microbenchmarks
 
 Dev-only [Deltick](https://github.com/tobiasfoerg/deltick) `0.1.1` suite for the
 portable `web_sys` package. It stages the package's

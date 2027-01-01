@@ -17,7 +17,11 @@ import { symbols } from "../host/generated.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const output = resolve(process.argv[2] ?? join(root, "out/example.wasm"));
 const source = resolve(process.argv[3] ?? join(root, "examples/wasm/main.blood.in"));
-const entry = source === join(root, "tests/browser.blood.in") ? "web_test" : "web_example";
+const entry =
+  new Map([
+    [join(root, "tests/browser.blood.in"), "web_test"],
+    [join(root, "bench/browser.blood.in"), "web_bench"],
+  ]).get(source) ?? "web_example";
 const cwd = mkdtempSync(join(tmpdir(), "blood-web-sys-"));
 try {
   const env = { ...process.env };
