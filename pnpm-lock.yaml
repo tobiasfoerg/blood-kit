@@ -172,9 +172,15 @@ importers:
       '@commitlint/config-conventional':
         specifier: 21.3.0
         version: 21.3.0
+      '@webref/idl':
+        specifier: 3.88.3
+        version: 3.88.3(webidl2@24.5.0)
       vite-plus:
         specifier: 1.12.0
         version: 1.12.0(@vitest/ui@5.1.2)(jiti@2.7.0)
+      webidl2:
+        specifier: 24.5.0
+        version: 24.5.0
 
 packages:
 
@@ -784,6 +790,11 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@webref/idl@3.88.3':
+    resolution: {integrity: sha512-XoOB9wy0Wfhb8Np7NNn/zyrv0a7z/SJTIJM5VX+SauC5R+koj7FLvlxULlRwCp9z0q9hVbWd1FknjovG8Xag0g==}
+    peerDependencies:
+      webidl2: ^24.5.0
+
   '@yuku-toolchain/darwin-arm64@0.30.2':
     resolution: {integrity: sha512-OiAT1wBr+OE73Z4Q95CysZUwMhKPxhdJ5HpdmsUSjtbttTxgjebQb7KJFp6o4Zw0tkSDXkKLjnu8PajmG5aUdg==}
     cpu: [arm64]
@@ -1287,6 +1298,10 @@ packages:
       jsdom:
         optional: true
 
+  webidl2@24.5.0:
+    resolution: {integrity: sha512-fxOigKkIem1iAgQ9t4cFOP+kWEA8y6Be/uh50FpJh0FijoeeT/VMrOyJzNLUgjy0rGMEcHeReKDCqj0g9dIe9A==}
+    engines: {node: '>= 18'}
+
   why-is-node-running@3.2.1:
     resolution: {integrity: sha512-Tb2FUhB4vUsGQlfSquQLYkApkuPAFQXGFzxWKHHumVz2dK+X1RUm/HnID4+TfIGYJ1kTcwOaCk/buYCEJr6YjQ==}
     engines: {node: '>=20.11'}
@@ -1761,6 +1776,10 @@ snapshots:
   '@voidzero-dev/vite-plus-win32-x64-msvc@1.12.0':
     optional: true
 
+  '@webref/idl@3.88.3(webidl2@24.5.0)':
+    dependencies:
+      webidl2: 24.5.0
+
   '@yuku-toolchain/darwin-arm64@0.30.2':
     optional: true
 
@@ -2199,6 +2218,8 @@ snapshots:
       '@vitest/ui': 5.1.2(vitest@5.1.2)
     transitivePeerDependencies:
       - msw
+
+  webidl2@24.5.0: {}
 
   why-is-node-running@3.2.1: {}
 

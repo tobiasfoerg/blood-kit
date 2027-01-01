@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, phase3/events, phase3/streams]
+    branches: [main, phase3/events, phase3/streams, phase3/wpt]
     types: [opened, reopened, synchronize, edited]
 permissions:
   contents: read

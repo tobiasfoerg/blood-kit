@@ -1,9 +1,11 @@
 import { bindings } from "./bindings.mjs";
+import { extended } from "./extended.mjs";
 
 async function exercise() {
   const result = await bindings();
+  const extendedResult = await extended();
   const { observations } = await import("../oracle.mjs");
-  return { ...result, observations: await observations() };
+  return { ...result, extended: extendedResult, observations: await observations() };
 }
 
 if (typeof document === "undefined") {

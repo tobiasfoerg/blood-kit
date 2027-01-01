@@ -1,0 +1,145 @@
+namespace browser
+
+priv fn compare() -> bool needs { web_sys.WebHost, web_sys.WebHostExtras } fails { web_sys.HostError } {
+    let base = web_sys.HostURL.new("https://user:pass@example.org:8443/dir/page?old=1#frag")?
+    assert base.origin()? == "https://example.org:8443"
+    assert base.protocol()? == "https:"
+    assert base.username()? == "user"
+    assert base.password()? == "pass"
+    assert base.host()? == "example.org:8443"
+    assert base.hostname()? == "example.org"
+    assert base.port()? == "8443"
+    assert base.pathname()? == "/dir/page"
+    assert base.search()? == "?old=1"
+    assert base.hash()? == "#frag"
+    assert base.to_json()? == base.href()?
+    let resolved = web_sys.HostURL.with_base("../c d?x=1#top", "https://example.org:443/a/b")?
+    assert resolved.href()? == "https://example.org/c%20d?x=1#top"
+    assert resolved.host()? == "example.org"
+    assert resolved.port()? == ""
+    let plain = web_sys.HostURL.new("https://example.net/")?
+    assert plain.protocol()? == "https:"
+    assert plain.username()? == ""
+    assert plain.password()? == ""
+    assert plain.host()? == "example.net"
+    assert plain.hostname()? == "example.net"
+    assert plain.port()? == ""
+    assert plain.pathname()? == "/"
+    assert plain.search()? == ""
+    assert plain.hash()? == ""
+    let .Err(url_error) = try web_sys.HostURL.with_base("relative", "not a base") else { return false }
+    if url_error != .TypeError { return false }
+    let .Err(new_error) = try web_sys.HostURL.new("http://[") else { return false }
+    if new_error != .TypeError { return false }
+
+    let url = web_sys.HostURL.new("https://example.org/?a=1&b=2&a=3&empty=")?
+    assert url.origin()? == "https://example.org"
+    let params = url.search_params()?
+    assert params.size()? == 4
+    assert params.has("a")? == true
+    assert params.has("missing")? == false
+    assert params.has_value("a", "3")? == true
+    assert params.has_value("a", "9")? == false
+    assert params.has_value("empty", "")? == true
+    assert params.get_all("a")? == ["1", "3"]
+    assert params.get_all("missing")?.is_empty()
+    assert params.get("a")? == .Some("1")
+    assert params.get("missing")?.is_none()
+    params.append("a", "4")?
+    assert params.size()? == 5
+    assert params.get_all("a")? == ["1", "3", "4"]
+    params.delete_value("a", "3")?
+    assert params.size()? == 4
+    assert params.has_value("a", "3")? == false
+    assert params.get_all("a")? == ["1", "4"]
+    params.delete("b")?
+    assert params.has("b")? == false
+    assert params.size()? == 3
+    params.set("a", "x")?
+    assert params.get_all("a")? == ["x"]
+    assert params.size()? == 2
+    params.set("new", "")?
+    assert params.has_value("new", "")? == true
+    assert params.size()? == 3
+    params.append("a", "y")?
+    assert params.get_all("a")? == ["x", "y"]
+    assert url.href()? == "https://example.org/?a=x&empty=&new=&a=y"
+    params.sort()?
+    assert params.get_all("a")? == ["x", "y"]
+    assert url.href()? == "https://example.org/?a=x&a=y&empty=&new="
+    params.delete("a")?
+    assert params.size()? == 2
+    assert params.has("a")? == false
+    assert params.get_all("a")?.is_empty()
+    assert params.has_value("empty", "")? == true
+    assert url.href()? == "https://example.org/?empty=&new="
+
+    let headers = web_sys.HostHeaders.new()?
+    assert headers.has("x-example")? == false
+    headers.set("X-Example", "  first  ")?
+    assert headers.has("x-example")? == true
+    assert headers.get("X-EXAMPLE")? == .Some("first")
+    headers.append("x-example", "second")?
+    assert headers.get("x-example")? == .Some("first, second")
+    headers.delete("X-EXAMPLE")?
+    assert headers.has("x-example")? == false
+    assert headers.get("x-example")?.is_none()
+    assert headers.get_set_cookie()?.is_empty()
+    headers.set("Set-Cookie", "a=1; Path=/")?
+    headers.append("set-cookie", "b=2")?
+    assert headers.get_set_cookie()? == ["a=1; Path=/", "b=2"]
+    assert headers.has("SET-COOKIE")? == true
+    headers.delete("set-cookie")?
+    assert headers.get_set_cookie()?.is_empty()
+    let .Err(header_error) = try headers.has("bad name") else { return false }
+    if header_error != .TypeError { return false }
+    let .Err(delete_error) = try headers.delete("bad name") else { return false }
+    if delete_error != .TypeError { return false }
+
+    let encoder = web_sys.HostTextEncoder.new()?
+    assert encoder.encoding()? == "utf-8"
+    assert encoder.encode_empty()?.is_empty()
+    assert encoder.encode("")?.is_empty()
+    assert std.bytes.eq(encoder.encode("a😀")?, b"a\xf0\x9f\x98\x80")
+
+    let decoder = web_sys.HostTextDecoder.new()?
+    assert decoder.encoding()? == "utf-8"
+    assert decoder.fatal()? == false
+    assert decoder.ignore_bom()? == false
+    let utf16 = web_sys.HostTextDecoder.with_label("utf-16le")?
+    assert utf16.encoding()? == "utf-16le"
+    assert utf16.fatal()? == false
+    assert utf16.ignore_bom()? == false
+    let latin = web_sys.HostTextDecoder.with_label("latin1")?
+    assert latin.encoding()? == "windows-1252"
+    let .Err(decoder_error) = try web_sys.HostTextDecoder.with_label("x-unknown") else { return false }
+    if decoder_error != .Exception { return false }
+
+    let event = web_sys.HostEvent.new("custom")?
+    assert event.type_()? == "custom"
+    assert event.cancelable()? == false
+    assert event.default_prevented()? == false
+    assert event.bubbles()? == false
+    assert event.composed()? == false
+    event.prevent_default()?
+    assert event.default_prevented()? == false
+
+    let controller = web_sys.HostAbortController.new()?
+    let signal = controller.signal()?
+    assert signal.aborted()? == false
+    controller.abort()?
+    assert signal.aborted()? == true
+    let same_signal = controller.signal()?
+    assert same_signal.aborted()? == true
+    controller.abort()?
+    assert signal.aborted()? == true
+    true
+}
+
+@export("web_extended")
+pub fn extended() -> i32 {
+    provide { WebImports, WasmWeb, WebExtraImports, WasmWebExtras } {
+        if (try compare()) is .Ok(true) { return 1 }
+        0
+    }
+}

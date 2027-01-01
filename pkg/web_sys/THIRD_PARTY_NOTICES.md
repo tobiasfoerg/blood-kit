@@ -6,7 +6,7 @@ This repository contains original code licensed under the MIT License (see `LICE
 
 | Component | Where it appears | License |
 | --- | --- | --- |
-| WHATWG URL, Fetch and Encoding interface definitions | `idl/host.webidl` and generated bindings (see [pinned sources and changes](idl/README.md)) | BSD 3-Clause for portions incorporated into source code; CC BY 4.0 for the upstream works otherwise |
+| WHATWG URL, Fetch, Encoding and DOM interface definitions | [Selected declarations](idl/README.md) and generated bindings | BSD 3-Clause for portions incorporated into source code; CC BY 4.0 for the upstream works otherwise |
 | WHATWG Encoding Standard data and derived fixtures | `src/encoding_labels.blood`, `src/encoding_single_byte_indices.blood`, `src/encoding_multibyte_indices.blood`, `src/encoding_fixtures_tests.blood`, `src/encoding_multibyte_tests.blood`, and other derived encoding material | BSD 3-Clause for portions incorporated into source code; CC BY 4.0 for the upstream work otherwise |
 | Unicode Character Database 18.0.0 | `src/url_idna_properties.blood` | Unicode License V3 |
 | Web Platform Tests (WPT) test material | `src/encoding_wpt_tests.blood`, `src/json_response_tests.blood`, `src/headers_tests.blood` and the repository `wpt/` corpus | BSD 3-Clause |
@@ -16,6 +16,16 @@ The rest of the package is original code by Tobias Foerg (`tobiasfoerg`) under t
 ---
 
 ## 1. WHATWG interface definitions and Encoding Standard data
+
+The [URL](https://url.spec.whatwg.org/), [Fetch](https://fetch.spec.whatwg.org/),
+[Encoding](https://encoding.spec.whatwg.org/) and [DOM](https://dom.spec.whatwg.org/)
+standards by WHATWG supply the selected declarations. We resolve mixins, select
+arities and getters, rename methods and convert signatures into Blood, Wasm
+and JavaScript (`src/host_generated.blood`, `src/host_extras_generated.blood`,
+`host/{wasm,extended}.blood.in`, `host/{generated,extended}.mjs`).
+See [WebRef extract hashes](../../tools/webidl/provenance.json) and the
+[DOM license](https://github.com/whatwg/dom/blob/b86566b9cb3a6bd21feaf0ebc9e8c61a78f68111/LICENSE).
+License references identify terms; the extracts do not identify spec commits.
 
 The copyright statement and terms below also apply to the selected WebIDL declarations and derived bindings. Upstream licenses: [URL](https://github.com/whatwg/url/blob/a08ef586d5425254f5555838ab91ef80445b5843/LICENSE), [Fetch](https://github.com/whatwg/fetch/blob/a6bf6049c21a475a4eb11e747021201174f1d683/LICENSE), [Encoding](https://github.com/whatwg/encoding/blob/12e5ae955f719d0cbb597547af9e1c68b28db923/LICENSE).
 

@@ -11,7 +11,8 @@ For browser performance measurements, compare [Blood Wasm with direct
 JavaScript](pkg/web_sys/bench/README.md) or add [Rust `web-sys` as a third
 implementation](bench/browser-rust/README.md). Both benchmarks are optional.
 
-On Linux or macOS with Blood 0.0.30, Node 24, a Wasm linker and Chrome, run
+On Linux or macOS with Blood 0.0.30, Node 24, pnpm 12.5.1, a Wasm linker and
+Chrome, run `pnpm install --frozen-lockfile --ignore-scripts` and then
 `bash ci/portable.sh` from a clean checkout. It tests portable packages in
 an isolated workspace in both native modes, checks binding drift, compares
 Node behavior, exercises Wasm in a headless browser and a dedicated Worker,
@@ -23,6 +24,38 @@ The full workspace below requires macOS.
 `web_sys`. Pin both Git subdirectories to the same commit. The
 [greeting example](pkg/router/examples/greeting_tests.blood.in) runs without
 a Worker, server or additional capabilities.
+
+## Maintain WebIDL bindings
+
+Git consumers use checked-in bindings. Only maintainers need the WebRef
+corpus and WebIDL parser pinned in the root development dependencies.
+After installing the frozen lockfile, run these offline from the root:
+
+```sh
+node tools/webidl/generate.mjs --diff
+node tools/webidl/generate.mjs --check
+node tools/webidl/fixtures.mjs
+```
+
+See the [generator guide](tools/webidl/README.md), [coverage matrix](tools/webidl/coverage.md),
+[source hashes](tools/webidl/provenance.json), [binding signatures](pkg/web_sys/idl/README.md)
+and [roadmap](pkg/web_sys/SUPPORT.md). Use `node tools/webidl/generate.mjs --model`
+to inspect the full normalized model on standard output.
+
+For an upstream update, start on a clean branch. Pass the reviewed **exact**
+WebRef and parser versions, in that order. For example, to replay the initial pins:
+
+```sh
+node tools/webidl/update.mjs 3.88.3 24.5.0
+```
+
+This command can contact the package registry. It leaves the pins and lockfile
+in the checkout and reports drift without rewriting bindings. Review the
+integrity hashes, specification provenance, notices and proposed changes.
+Keep the existing 14 imports and four grants stable. Review any new host
+access separately. Run `node tools/webidl/generate.mjs` to write the outputs,
+inspect `git diff`, then run `bash ci/portable.sh` and `pnpm run check:tooling`.
+Commit the reviewed inputs, lockfile, generated code and documentation together.
 
 ## Build a Settings window
 

@@ -13,9 +13,22 @@ let next = 1;
 // Neither property names nor constructors are supplied by Wasm. Each
 // invocation receives a fresh table. IDs are never recycled by this module.
 export function createHost({ memory, capabilities = [] }) {
+  return createBridge({ memory, capabilities }, []);
+}
+
+// Used by the generated opt-in entry point. Tables are trusted JS code;
+// neither the instance nor the createHost options can supply extra operations.
+export function createBridge({ memory, capabilities = [], extensions = [] }, extraOperations) {
   const allowed = new Set(capabilities);
   for (const type of allowed)
     if (!interfaces.has(type)) throw new TypeError(`Unknown Web API: ${type}`);
+  const extraTypes = new Set(extraOperations.map(([, type]) => type));
+  const extended = new Set(extensions);
+  for (const type of extended)
+    if (!extraTypes.has(type)) throw new TypeError(`Unknown Web API extension: ${type}`);
+  const isHandle = (type) => interfaces.has(type) || extraTypes.has(type);
+  const granted = (type, extra) =>
+    (!interfaces.has(type) || allowed.has(type)) && (!extra || extended.has(type));
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const encoder = new TextEncoder();
   let handles;
@@ -46,10 +59,12 @@ export function createHost({ memory, capabilities = [] }) {
       }
     },
   };
-  for (const [symbol, type, member, result, arity, getter] of operations) {
+  for (const row of operations.concat(extraOperations)) {
+    const [symbol, type, member, result, arity, getter] = row;
+    const extra = extraOperations.includes(row);
     imports[symbol] = (...args) => {
       if (!handles) return invalid;
-      if (!allowed.has(type) || (interfaces.has(result) && !allowed.has(result)))
+      if (!granted(type, extra) || (isHandle(result) && !granted(result, extra)))
         return unavailable;
       const ctor = member === "constructor";
       const entry = ctor ? null : handles.get(args.shift());
@@ -74,9 +89,17 @@ export function createHost({ memory, capabilities = [] }) {
             : entry.value[member](...values);
         if (result === "undefined" || (result.endsWith("?") && value === null)) return 0;
         if (value == null) return unavailable;
-        if (interfaces.has(result)) return store(result, value);
+        if (isHandle(result)) return store(result, value);
+        if (result === "boolean") return typeof value === "boolean" ? Number(value) : badData;
+        if (result === "unsigned long") {
+          if (!Number.isInteger(value) || value < 0) return badData;
+          return value > 0x7fffffff ? full : value;
+        }
         if (value.length > limit) return full;
-        const bytes = result === "Uint8Array" ? value : encoder.encode(value);
+        const bytes =
+          result === "Uint8Array"
+            ? value
+            : encoder.encode(result.startsWith("sequence<") ? JSON.stringify(value) : value);
         return bytes.length > limit ? full : store("bytes", bytes);
       } catch (error) {
         return error instanceof TypeError ? typeError : exception;
