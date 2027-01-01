@@ -21,7 +21,8 @@ trap 'rm -rf "$tmp"' EXIT
 echo "Testing $url at $rev"
 
 # Keep example code and package API at the same revision even on a dirty tree.
-git archive "$rev" apps/glass-starter tests/updater_consumer apps/update-helper >"$tmp/examples.tar"
+git archive "$rev" apps/glass-starter updater/tests/updater_consumer updater/apps/update-helper \
+  pkg/glass/README.md updater/pkg/updater/README.md >"$tmp/examples.tar"
 tar -xf "$tmp/examples.tar" -C "$tmp"
 
 # Both guides supply a Workspace. Only Glass also supplies the Package;
@@ -39,7 +40,7 @@ manifest() {
       print
     }
     END { if (!found) exit 1 }
-  ' "$root/pkg/$1/README.md"
+  ' "$tmp/$1/README.md"
 }
 
 # Match the imported revision, even when the working tree has been renamed.
@@ -68,29 +69,37 @@ check_helper_symbols() {
 for app in glass-starter updater_consumer update-helper; do
   case "$app" in
     glass-starter) src=apps/glass-starter; entry=glass_starter.main ;;
-    updater_consumer) src=tests/updater_consumer; entry=consumer.main ;;
-    update-helper) src=apps/update-helper; entry=update_helper.main ;;
+    updater_consumer) src=updater/tests/updater_consumer; entry=consumer.main ;;
+    update-helper) src=updater/apps/update-helper; entry=update_helper.main ;;
   esac
   mkdir -p "$tmp/$app/app"
   (
     cd "$tmp/$app"
+    # A Blood store belongs to one workspace, including when a parent sets BLOOD_DB.
+    export BLOOD_DB="$tmp/$app-store"
     cp "$tmp/$src/"*.blood app/
     if [ "$app" = glass-starter ]; then
-      manifest glass Workspace >workspace.blood
-      manifest glass Package >app/package.blood
+      manifest pkg/glass Workspace >workspace.blood
+      manifest pkg/glass Package >app/package.blood
     else
-      manifest updater Workspace >workspace.blood
+      manifest updater/pkg/updater Workspace >workspace.blood
       # Retain the example's direct permissions; change only the source.
       awk -v url="$url" -v rev="$rev" '
         /Dep { name: "update(helper|r)"/ {
           name = $4
           gsub(/[",]/, "", name)
-          sub(/allow_ffi:/, "source: .Git { url: \"" url "\", rev: \"" rev "\", path: \"pkg/" name "\" }, allow_ffi:")
+          sub(/allow_ffi:/, "source: .Git { url: \"" url "\", rev: \"" rev "\", path: \"updater/pkg/" name "\" }, allow_ffi:")
         }
         { print }
       ' "$tmp/$src/package.blood" >app/package.blood
     fi
     blood pkg lock
+    if [ "$app" != glass-starter ]; then
+      for package in updater macarchive macidentity macprocess; do
+        grep -Fq "path: \"updater/pkg/$package\"" package.lock
+      done
+      if [ "$app" = update-helper ]; then grep -Fq 'path: "updater/pkg/updatehelper"' package.lock; fi
+    fi
     blood pkg fetch --offline
     blood check
     blood build "$entry" -o "$PWD/program"

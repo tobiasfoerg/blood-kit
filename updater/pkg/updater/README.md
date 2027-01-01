@@ -26,12 +26,19 @@ Replace `REV` with the reviewed full commit of an `updater-vX.Y.Z` release
 that supports schema 3. The shared `v0.1.0` predates this API. Until that
 release is available, use a reviewed source snapshot for offline testing.
 Keep the client, helper and macOS dependencies at the same Updater revision.
+When upgrading across the directory move, prefix all five Git paths with
+`updater/`: the `pkg/updater` and `pkg/updatehelper` dependencies and the
+`pkg/macarchive`, `pkg/macidentity` and `pkg/macprocess` grants or direct
+dependencies. Keep names and permissions unchanged. Update the client and
+helper pins together, run `blood pkg lock` in each consumer workspace and
+review the new paths before building. Older pins still use the old paths.
+
 Add this dependency to the app and to the separate helper executable:
 
 ```blood
 Dep {
     name: "updater"
-    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updater" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "updater/pkg/updater" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }
@@ -51,9 +58,9 @@ Workspace {
     toolchain: "0.0.30"
     members: ["app"]
     grants: [
-        Grant { via: ["updater", "macidentity"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macidentity" }, allow_ffi: true }
-        Grant { via: ["updater", "macarchive"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macarchive" }, allow_ffi: true }
-        Grant { via: ["updater", "macprocess"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/macprocess" }, allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
+        Grant { via: ["updater", "macidentity"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macidentity" }, allow_ffi: true }
+        Grant { via: ["updater", "macarchive"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macarchive" }, allow_ffi: true }
+        Grant { via: ["updater", "macprocess"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macprocess" }, allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
         Grant { via: ["updater", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["updater", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
@@ -66,7 +73,7 @@ additional dependency at the same revision:
 ```blood
 Dep {
     name: "updatehelper"
-    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updatehelper" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "updater/pkg/updatehelper" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }

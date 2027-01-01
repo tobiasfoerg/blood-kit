@@ -56,6 +56,12 @@ release_base() {
     git ls-tree --name-only "$base" -- releases/components.json > "$out/registry" || return
     [[ -s $out/registry ]] || { reject 'the initial split cannot be released'; return 1; }
     record="releases/$component/version.txt"
+    if [[ $component == updater ]]; then
+        record=updater/releases/version.txt
+        # Moving the inherited record adds a path without recording a version.
+        git ls-tree --name-only "$base" -- "$record" > "$out/previous" || return
+        [[ -s $out/previous ]] || { reject 'the Updater layout change cannot be released'; return 1; }
+    fi
     git diff --no-renames --name-only -z "$base" "$sha" > "$out/changes" || return
     while IFS= read -r -d '' path; do
         if [[ $path == "$record" ]]; then found=yes; fi
@@ -94,19 +100,19 @@ examples_only() (
     done < "$out/diff"
     [[ -z $kind ]] || return 1
     shopt -s dotglob nullglob
-    local dirs=(apps/*/)
+    local dirs=(apps/*/ updater/apps/*/)
     [[ ${#dirs[@]} == 4 && ${dirs[0]} == apps/glass-showcase/ &&
        ${dirs[1]} == apps/glass-starter/ && ${dirs[2]} == apps/settings-mock/ &&
-       ${dirs[3]} == apps/update-helper/ ]]
+       ${dirs[3]} == updater/apps/update-helper/ ]]
 )
 
 versions() (
     shopt -s dotglob nullglob
     local dir active
-    for dir in apps pkg tests; do
+    for dir in apps pkg tests updater/{apps,pkg,tests}; do
         [[ -d $dir && -r $dir && -x $dir ]] || { reject "missing or unreadable $dir"; return 1; }
     done
-    for dir in . apps/*/ pkg/*/ tests/*/; do
+    for dir in . apps/*/ pkg/*/ tests/*/ updater/{apps,pkg,tests}/*/; do
         active=$(cd "$dir" && blood --version) || return
         [[ $active == 'blood 0.0.30 '* ]] || { reject "wrong Blood version in $dir"; return 1; }
     done
@@ -114,7 +120,7 @@ versions() (
 
 verify() {
     local coverage='all apps' revision=$event
-    local targets=(apps/ tests/) native=(--engine native --release --slowest 5)
+    local targets=(apps/ tests/ updater/apps/ updater/tests/) native=(--engine native --release --slowest 5)
     report $'## Bloods verification\n\n| Suite | Seconds | Result |\n|---|---:|---|'
     suite Checkout checkout
     suite 'CI policy' bash ci/test_checks.sh
@@ -124,7 +130,7 @@ verify() {
     fi
     suite 'History and tag checks' bash releases/bloods.sh preview
     if examples_only; then
-        targets=(apps/glass-showcase/ apps/glass-starter/ apps/update-helper/ tests/)
+        targets=(apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/)
         coverage=examples
     fi
     if [[ $event == release ]]; then revision="$component-v$version"; fi
@@ -136,7 +142,7 @@ verify() {
     suite 'Type check' blood --frozen check
     suite Lint blood --frozen lint
     suite 'Entire workspace' blood --frozen test --slowest 5
-    suite 'Native packages' blood --frozen test pkg/ "${native[@]}"
+    suite 'Native packages' blood --frozen test pkg/ updater/pkg/ "${native[@]}"
     suite 'Native apps and fixtures' blood --frozen test "${targets[@]}" "${native[@]}"
     if [[ $event != pull_request ]]; then
         suite 'Glass seeds 0–99' blood --frozen test pkg/glass/ --seeds 0:100 "${native[@]}"

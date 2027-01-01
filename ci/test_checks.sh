@@ -44,15 +44,21 @@ for diff in '' 'M\0' "${guide%\\0}" 'D\0pkg/glass/README.md\0' 'A\0pkg/glass/REA
     'R100\0old\0new\0' "${guide}M" "${guide}M\\0\\xff\\0"; do
     rejects examples_only
 done
-for path in package.lock workspace.blood pkg/glass/macos.blood pkg/updater/client.blood \
-    apps/glass-starter/package.blood apps/settings-mock/main.blood apps/update-helper/main.blood \
+for path in package.lock workspace.blood pkg/glass/macos.blood updater/pkg/updater/client.blood updater/pkg/macarchive/package.blood \
+    apps/glass-starter/package.blood apps/settings-mock/main.blood updater/apps/update-helper/main.blood \
     tests/git-consumers.sh tests/glass_subscription/fixture_mac.m releases/components.json \
     .github/workflows/checks.yml ci/checks.sh $'pkg/glass/README.md\nother'; do
     diff="${guide}M\\0$path\\0"
     rejects examples_only
 done
 diff=$guide
-(cd "$work" && mkdir -p apps/{glass-starter,glass-showcase,update-helper,settings-mock,new} && rejects examples_only)
+(
+    cd "$work"
+    mkdir -p apps/{glass-starter,glass-showcase,settings-mock} updater/apps/update-helper
+    examples_only
+    mkdir updater/apps/new
+    rejects examples_only
+)
 (git() { return 1; }; rejects examples_only)
 echo 'ok allowlist, malformed paths, unknown apps and failed diff'
 
@@ -69,8 +75,10 @@ git() {
         remote) echo "${origin-https://github.com/tobiasfoerg/bloods.git}" ;;
         rev-list) [[ $* == 'rev-list --first-parent refs/remotes/origin/main' ]] || return 42
             echo "${history-$sha}" ;;
-        ls-tree) printf '%s' "${registry-releases/components.json}" ;;
-        diff) printf '%s\0' "${record_path-releases/updater/version.txt}" ;;
+        ls-tree)
+            if [[ $5 == updater/releases/version.txt ]]; then printf '%s' "${previous_record-$5}"
+            else printf '%s' "${registry-releases/components.json}"; fi ;;
+        diff) printf '%s\0' "${record_path-updater/releases/version.txt}" ;;
         *) return 42 ;;
     esac
 }
@@ -84,18 +92,19 @@ event=push
 for invalid in '' main 0000000000000000000000000000000000000000; do base=$invalid rejects checkout; done
 (
     cd "$work"
-    mkdir -p releases/updater
-    printf '0.2.0\n' > releases/updater/version.txt
+    mkdir -p updater/releases
+    printf '0.2.0\n' > updater/releases/version.txt
     component=updater version=0.2.0 event=release
     checkout
     mock_branch=main rejects checkout
     origin=fork rejects checkout
     history=$base rejects checkout
     registry='' rejects checkout
+    previous_record='' rejects checkout
     record_path=releases/glass/version.txt rejects checkout
     version=0.2.1 rejects checkout
     component=../escape rejects checkout
-    printf '0.2.0\n\n' > releases/updater/version.txt
+    printf '0.2.0\n\n' > updater/releases/version.txt
     rejects checkout
 )
 (
@@ -137,15 +146,15 @@ for tier in pull_request push schedule release; do
     [[ $(grep -cx clean "$calls") == 3 ]]
     for cmd in 'bash ci/test_checks.sh' 'bash releases/test_bloods.sh' 'bash releases/bloods.sh preview' \
         'blood pkg fetch' 'blood --frozen pkg lock' 'blood --frozen check' 'blood --frozen lint' \
-        'blood --frozen test --slowest 5' 'blood --frozen test pkg/ --engine native --release --slowest 5' \
+        'blood --frozen test --slowest 5' 'blood --frozen test pkg/ updater/pkg/ --engine native --release --slowest 5' \
         'sh tests/git-consumers.sh' 'git diff --exit-code HEAD -- package.lock'; do
         grep -Fxq "$cmd" "$calls"
     done
     if [[ $tier == schedule ]]; then rejects grep 'bloods.sh check' "$calls"
     else grep -Fxq "bash releases/bloods.sh check $base" "$calls"; fi
-    apps='apps/ tests/'
+    apps='apps/ tests/ updater/apps/ updater/tests/'
     if [[ $tier == pull_request ]]; then
-        apps='apps/glass-showcase/ apps/glass-starter/ apps/update-helper/ tests/'
+        apps='apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/'
         rejects grep -F -- '--seeds' "$calls"
     else grep -Fq -- '--seeds 0:100' "$calls"; fi
     grep -Fxq "blood --frozen test $apps --engine native --release --slowest 5" "$calls"

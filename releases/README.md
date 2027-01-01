@@ -1,5 +1,9 @@
 # Component releases
 
+Updater owns five packages in `updater/pkg/`, the helper in `updater/apps/`
+and the consumer in `updater/tests/`. Their former paths count for historical
+diffs only. Stage all seven manifests together with `updater/releases/`.
+
 `router-vX.Y.Z` covers `pkg/router` and starts without an inherited version.
 Changes to `web_sys` require router review and a fresh paired Git test.
 Only direct router changes advance its version. Pin both packages at the
@@ -39,7 +43,8 @@ Resolve the approved tag to its full commit and pin that SHA for every
 package in the component. Review package paths, revisions, hashes and grants
 in the consumer lock. Blood 0.0.26 reports `0.1.0` for the original manifests
 without an explicit version. Each proposal writes the new version into all
-owned `package.blood` files, `releases/<id>/version.txt` and the component
+owned `package.blood` files, `releases/<id>/version.txt` (for Updater,
+`updater/releases/version.txt`) and the component
 changelog. A matching `blood pkg info` version alone cannot identify the
 reviewed source. Keep one root workspace lock; a component version change
 alone does not change the workspace's external dependencies.

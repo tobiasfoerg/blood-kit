@@ -1,1 +1,9 @@
-Workspace { toolchain: "0.0.30", members: ["pkg/*", "apps/*", "tests/*"] }
+Workspace {
+    toolchain: "0.0.30"
+    members: [
+        "pkg/*", "apps/*", "tests/*",
+        "updater/pkg/updater", "updater/pkg/updatehelper",
+        "updater/pkg/macarchive", "updater/pkg/macidentity", "updater/pkg/macprocess",
+        "updater/apps/update-helper", "updater/tests/updater_consumer"
+    ]
+}
