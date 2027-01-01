@@ -1,0 +1,66 @@
+namespace web_sys
+
+/// WHATWG Encoding TextEncoder. It only produces UTF-8.
+@derive(Copy)
+pub struct TextEncoder {}
+
+/// Progress of `encode_into`: UTF-16 code units read and UTF-8 bytes written.
+@derive(Copy)
+pub struct TextEncoderEncodeIntoResult {
+    pub read: u64,
+    pub written: u64,
+}
+
+pub fn TextEncoder.new() -> TextEncoder { TextEncoder {} }
+
+pub fn TextEncoder.encoding(_encoder: TextEncoder) -> str { "utf-8" }
+
+/// Encodes `input` as UTF-8 into a fresh byte vector.
+pub fn TextEncoder.encode(_encoder: TextEncoder, input: str = "") -> Vec<u8> {
+    std.bytes.of_str(input)
+}
+
+// Counts UTF-16 code units in valid UTF-8 without decoding scalars:
+// continuation bytes contribute none, and a 4-byte lead contributes one extra.
+priv fn utf16_units(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let units: u64 = 0
+    let at: u64 = 0
+    let cont_mask = std.simd.u8x32.splat(0xc0)
+    let cont_tag = std.simd.u8x32.splat(0x80)
+    let four_tag = std.simd.u8x32.splat(0xf0)
+    let high = std.simd.u8x32.splat(0x80)
+    while at + 32 <= n {
+        let v = std.simd.u8x32.load(bytes, at)
+        if (v >= high).bitmask() == 0 {
+            units += 32
+        } else {
+            let cont = ((v & cont_mask) == cont_tag).bitmask().to_u64().popcount()
+            let four = (v >= four_tag).bitmask().to_u64().popcount()
+            units += (32 - cont) + four
+        }
+        at += 32
+    }
+    while at < n {
+        let b = bytes[at]
+        if (b & 0xc0) != 0x80 {
+            units += if b >= 0xf0 { 2 } else { 1 }
+        }
+        at += 1
+    }
+    units
+}
+
+/// Encodes complete scalar values into `destination` until the next one does
+/// not fit. Bytes after `written` are left untouched.
+pub fn TextEncoder.encode_into(
+    _encoder: TextEncoder,
+    input: str,
+    mut destination: [u8],
+) -> TextEncoderEncodeIntoResult {
+    // Blood strings are already UTF-8. Copy the largest whole-scalar prefix.
+    let prefix = input[0..input.floor_char_boundary(destination.len())]
+    let written = std.slice.copy_bytes(mut destination, prefix)
+    let read = utf16_units(prefix)
+    TextEncoderEncodeIntoResult { read, written }
+}

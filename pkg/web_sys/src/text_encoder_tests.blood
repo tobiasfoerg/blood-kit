@@ -1,0 +1,204 @@
+namespace web_sys
+
+@budget(max_heap_allocs: 0)
+priv fn encode_prefix(input: str, mut buffer: [u8]) -> TextEncoderEncodeIntoResult {
+    TextEncoder.new().encode_into(input, mut buffer)
+}
+
+test "encode_into can resume at the written byte offset without splitting a scalar" {
+    let input = "🌍abcé😀\u{0}more text after the inline string limit"
+    let buffer: [u8; 5] = [0; 5]
+    let output = std.bytes.Bytes.new()
+    let at = 0
+    let units = 0
+    while at < input.len() {
+        let progress = encode_prefix(input[at..input.len()], mut buffer)
+        assert progress.written > 0
+        output.push_bytes(buffer[0..progress.written])
+        at += progress.written
+        units += progress.read
+    }
+    assert output.to_str()? == input
+    assert units == std.utf16.utf8_to_utf16(input).len()
+}
+
+test "TextEncoder reports utf-8 and encodes scalar ranges" {
+    let encoder = TextEncoder.new()
+    assert encoder.encoding() == "utf-8"
+    assert encoder.encode() == []
+    assert encoder.encode("").is_empty()
+    assert encoder.encode("A\u{0}\u{7F}") == [65, 0, 127]
+    assert encoder.encode("\u{80}\u{7FF}") == [194, 128, 223, 191]
+    assert encoder.encode("\u{800}\u{D7FF}\u{E000}\u{FFFF}") == [
+        224, 160, 128, 237, 159, 191, 238, 128, 128, 239, 191, 191,
+    ]
+    assert encoder.encode("\u{10000}\u{1F600}\u{10FFFF}") == [
+        240, 144, 128, 128, 240, 159, 152, 128, 244, 143, 191, 191,
+    ]
+    assert encoder.encode("\u{FEFF}a\u{FFFD}") == [239, 187, 191, 97, 239, 191, 189]
+}
+
+test "encode returns independent fresh byte vectors" {
+    let encoder = TextEncoder.new()
+    let first = encoder.encode("abc")
+    first.push(0)
+    assert first == [97, 98, 99, 0]
+    assert encoder.encode("abc") == [97, 98, 99]
+    let empty = encoder.encode()
+    empty.push(1)
+    assert encoder.encode().is_empty()
+}
+
+test "encode_into reads UTF-16 code units and writes UTF-8 bytes" {
+    let encoder = TextEncoder.new()
+    let all: [u8; 8] = [170; 8]
+    let full = encoder.encode_into("Aé😀B", mut all)
+    assert full.read == 5
+    assert full.written == 8
+    assert all == [65, 195, 169, 240, 159, 152, 128, 66]
+
+    let padded: [u8; 9] = [170; 9]
+    let exact = encoder.encode_into("Aé😀B", mut padded)
+    assert exact.read == 5
+    assert exact.written == 8
+    assert padded == [65, 195, 169, 240, 159, 152, 128, 66, 170]
+}
+
+test "encode_into stops before a scalar that does not fit" {
+    let encoder = TextEncoder.new()
+
+    let two: [u8; 2] = [170; 2]
+    let first = encoder.encode_into("Aé😀B", mut two)
+    assert first.read == 1
+    assert first.written == 1
+    assert two == [65, 170]
+
+    let four: [u8; 4] = [170; 4]
+    let before_astral = encoder.encode_into("Aé😀B", mut four)
+    assert before_astral.read == 2
+    assert before_astral.written == 3
+    assert four == [65, 195, 169, 170]
+
+    let seven: [u8; 7] = [170; 7]
+    let through_astral = encoder.encode_into("Aé😀B", mut seven)
+    assert through_astral.read == 4
+    assert through_astral.written == 7
+    assert seven == [65, 195, 169, 240, 159, 152, 128]
+
+    let short_bmp: [u8; 2] = [170; 2]
+    let bmp = encoder.encode_into("€", mut short_bmp)
+    assert bmp.read == 0 && bmp.written == 0
+    assert short_bmp == [170, 170]
+
+    let short_astral: [u8; 3] = [170; 3]
+    let astral = encoder.encode_into("😀", mut short_astral)
+    assert astral.read == 0 && astral.written == 0
+    assert short_astral == [170, 170, 170]
+}
+
+test "encode_into handles empty inputs and destinations" {
+    let encoder = TextEncoder.new()
+    let none: [u8; 0] = []
+    let no_source = encoder.encode_into("", mut none)
+    assert no_source.read == 0 && no_source.written == 0
+
+    let no_room = encoder.encode_into("A", mut none)
+    assert no_room.read == 0 && no_room.written == 0
+
+    let one: [u8; 1] = [170]
+    let no_dest_source = encoder.encode_into("", mut one)
+    assert no_dest_source.read == 0 && no_dest_source.written == 0
+    assert one == [170]
+}
+
+test "encode_into counts ASCII across SIMD blocks" {
+    let encoder = TextEncoder.new()
+    for len in [1u64, 15, 31, 32, 33, 63, 64, 65, 95, 128, 129] {
+        let source = std.text.repeat("a", len)
+        let buffer = Vec.zeroed_u8(len)
+        let result = encoder.encode_into(source, mut buffer)
+        assert result.read == len && result.written == len
+        assert std.text.from_utf8_slice(buffer)? == source
+        let short = Vec.zeroed_u8(len - 1)
+        let prefix = encoder.encode_into(source, mut short)
+        assert prefix.read == len - 1 && prefix.written == len - 1
+    }
+}
+
+test "encode_into counts mixed scalars across SIMD blocks and preserves suffix" {
+    let sources: Vec<str> = [
+        std.text.repeat("Aé日😀A", 13),
+        std.text.repeat("é", 41),
+        std.text.repeat("日本", 21),
+        std.text.repeat("🌍", 31),
+    ]
+    assert sources.len() == 4
+    for source in sources {
+        let total_units = std.utf16.utf8_to_utf16(source).len()
+        let cap = 0
+        while cap <= source.len() + 2 {
+            let buffer = Vec.zeroed_u8(cap)
+            for i in 0..cap { buffer[i] = 170 }
+            let result = encode_prefix(source, mut buffer)
+            assert result.written == source.floor_char_boundary(cap)
+            assert result.read == std.utf16.utf8_to_utf16(source[0..result.written]).len()
+            assert std.text.from_utf8_slice(buffer[0..result.written])? == source[0..result.written]
+            for i in result.written..cap { assert buffer[i] == 170 }
+            if cap >= source.len() {
+                assert result.read == total_units
+            }
+            cap += 1
+        }
+    }
+}
+
+test "encode_into counts replacement scalars from malformed UTF-8" {
+    let raw = Vec.new<u8>()
+    let pattern: [u8; 21] = [
+        0x61u8, 0x62u8, 0xC3u8, 0xA9u8, 0xE6u8, 0x97u8, 0xA5u8,
+        0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0xFFu8, 0x80u8, 0xE2u8,
+        0x82u8, 0xC0u8, 0xAFu8, 0x7Fu8, 0xEFu8, 0xBFu8, 0xBDu8,
+    ]
+    for _ in 0..4 {
+        for b in pattern { raw.push(b) }
+    }
+    let source = std.text.from_utf8_lossy(raw.view_of())
+    assert source.contains("\u{FFFD}")
+    let total_units = std.utf16.utf8_to_utf16(source).len()
+    let cap = 0
+    while cap <= source.len() + 2 {
+        let buffer = Vec.zeroed_u8(cap)
+        for i in 0..cap { buffer[i] = 170 }
+        let result = encode_prefix(source, mut buffer)
+        assert result.written == source.floor_char_boundary(cap)
+        assert result.read == std.utf16.utf8_to_utf16(source[0..result.written]).len()
+        assert std.text.from_utf8_slice(buffer[0..result.written])? == source[0..result.written]
+        for i in result.written..cap { assert buffer[i] == 170 }
+        if cap >= source.len() {
+            assert result.read == total_units
+        }
+        cap += 1
+    }
+}
+
+test "encode_into handles huge inputs and final scalar cutoffs" {
+    let sources: Vec<str> = [
+        std.text.repeat("a", 4194307),
+        std.text.repeat("Aé日😀", 419431),
+    ]
+    assert sources.len() == 2
+    for source in sources {
+        let total_units = std.utf16.utf8_to_utf16(source).len()
+        for cap in [source.len(), source.len() - 1, source.len() - 2, source.len() - 3, source.len() - 4] {
+            let buffer = Vec.zeroed_u8(cap)
+            let result = encode_prefix(source, mut buffer)
+            let boundary = source.floor_char_boundary(cap)
+            assert result.written == boundary
+            assert result.read == std.utf16.utf8_to_utf16(source[0..boundary]).len()
+            if cap == source.len() {
+                assert result.read == total_units
+                assert std.text.from_utf8_slice(buffer)? == source
+            }
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace showcase
+
+priv fn assert_observation(id: str, expected: str) fails { std.Malformed, web_sys.HeaderError, web_sys.TextDecoderError } {
+    for obs in run_cases()? {
+        if obs.id == id {
+            assert obs.value == expected
+            return
+        }
+    }
+    assert false
+}
+
+test "url_resolve observation matches native reference" {
+    assert_observation("url_resolve", r#"href=https://example.com/a/search?q=one+two&lang=en#top|origin=https://example.com|protocol=https:|hostname=example.com|host=example.com|port=|pathname=/a/search|search=?q=one+two&lang=en|hash=#top"#)?
+}
+
+test "url_canonical observation matches native reference" {
+    assert_observation("url_canonical", r#"username=us%20er|password=p%40ss|href=https://us%20er:p%40ss@[2001:db8::1]:8443/root?q=a#top|origin=https://[2001:db8::1]:8443|protocol=https:|hostname=[2001:db8::1]|host=[2001:db8::1]:8443|port=8443|pathname=/root|search=?q=a|hash=#top"#)?
+}
+
+test "url_idna observation matches native reference" {
+    assert_observation("url_idna", r#"href=https://xn--bcher-kva.example/caf%C3%A9?q=it%27s#frag|origin=https://xn--bcher-kva.example|protocol=https:|hostname=xn--bcher-kva.example|host=xn--bcher-kva.example|port=|pathname=/caf%C3%A9|search=?q=it%27s|hash=#frag"#)?
+}
+
+test "url_setters observation matches native reference" {
+    assert_observation("url_setters", r#"href=http://example.com:8080/v2/items?a=1&b=two+words#new|origin=http://example.com:8080|protocol=http:|hostname=example.com|host=example.com:8080|port=8080|pathname=/v2/items|search=?a=1&b=two+words|hash=#new"#)?
+}
+
+test "url_can_parse observation matches native reference" {
+    assert_observation("url_can_parse", r#"absolute=true|relative=true|invalid=false|parsed=true|missing=false"#)?
+}
+
+test "url_parse_error observation matches native reference" {
+    assert_observation("url_parse_error", r#"Malformed"#)?
+}
+
+test "url_set_href_error_preserves observation matches native reference" {
+    assert_observation("url_set_href_error_preserves", r#"Malformed|href=https://example.org/keep?x=1#frag"#)?
+}
+
+test "params_parse observation matches native reference" {
+    assert_observation("params_parse", r#"size=7|b=hello world|all_a=1,2|string=a=1&a=2&b=hello+world&empty=&flag=&bad=%25ZZ&utf=%C3%A9|entries=a=1 ; a=2 ; b=hello world ; empty= ; flag= ; bad=%ZZ ; utf=é"#)?
+}
+
+test "params_live_url observation matches native reference" {
+    assert_observation("params_live_url", r#"initial=https://example.org/p?b=2&a=1&b=1#frag -> append=https://example.org/p?b=2&a=1&b=1&a=3#frag -> delete_value=https://example.org/p?b=2&a=1&a=3#frag -> sort=https://example.org/p?a=1&a=3&b=2#frag -> set=https://example.org/p?a=9&b=2#frag -> delete_all=https://example.org/p?b=2#frag -> encoded=https://example.org/p?b=2&x=a+b%26c%3Dd#frag"#)?
+}
+
+test "params_set_search observation matches native reference" {
+    assert_observation("params_set_search", r#"href=https://example.org/p?q=it%27s&z=%2f&sp=a%20b#frag|search=?q=it%27s&z=%2f&sp=a%20b|q=it's -> cleared=https://example.org/p#frag"#)?
+}
+
+test "params_from_entries observation matches native reference" {
+    assert_observation("params_from_entries", r#"entries=b=2 ; a=x y ; a=1|string=b=2&a=x+y&a=1 -> sorted=a=x+y&a=1&b=2"#)?
+}
+
+test "params_from_record observation matches native reference" {
+    assert_observation("params_from_record", r#"string=2=two&10=ten&q=search&a=a|entries=2=two ; 10=ten ; q=search ; a=a"#)?
+}
+
+test "headers_new observation matches native reference" {
+    assert_observation("headers_new", r#"entries=accept: text/plain, application/json|set-cookie: a=1|set-cookie: b=2|x-trace: req-42|keys=accept,set-cookie,set-cookie,x-trace|get=text/plain, application/json|set_cookie=a=1,b=2"#)?
+}
+
+test "headers_mutations observation matches native reference" {
+    assert_observation("headers_mutations", r#"initial=x-a: 1, 2|x-b: b -> append=x-a: 1, 2, 3|x-b: b -> set=x-a: final|x-b: b -> delete=x-a: final|has_missing=false"#)?
+}
+
+test "headers_invalid_name observation matches native reference" {
+    assert_observation("headers_invalid_name", r#"InvalidName"#)?
+}
+
+test "headers_invalid_value observation matches native reference" {
+    assert_observation("headers_invalid_value", r#"InvalidValue"#)?
+}
+
+test "encoder_encode observation matches native reference" {
+    assert_observation("encoder_encode", r#"encoding=utf-8|bytes=636166c3a920f09f8c8d0a"#)?
+}
+
+test "encoder_encode_into observation matches native reference" {
+    assert_observation("encoder_encode_into", r#"read=3|written=3|bytes=6361662e"#)?
+}
+
+test "decoder_stream observation matches native reference" {
+    assert_observation("decoder_stream", r#"first_len=0|joined=🌍|pending_len=0|flushed=�"#)?
+}
+
+test "decoder_bom_and_legacy observation matches native reference" {
+    assert_observation("decoder_bom_and_legacy", r#"bom=hi|keep_bom_prefix=true|keep_bom_body=hi|win1252=€é|utf16le=hi"#)?
+}
+
+test "decoder_fatal_and_unsupported observation matches native reference" {
+    assert_observation("decoder_fatal_and_unsupported", r#"fatal=InvalidData|after=ok|unsupported=UnsupportedEncoding"#)?
+}
+
+test "blob observation matches native reference" {
+    assert_observation("blob", r#"basic=size:13,type:text/plain; charset=utf-8,text:"café\r\nline 2"|parts=size:14,type:text/plain,text:"café\r\nline 2!"|slice=size:4,type:text/html; charset=utf-8,text:"ne 2"|bom=size:5,text:"hi""#)?
+}

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Keep the macOS packages and their native dependencies out of this workspace.
+set -euo pipefail
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bloods-portable.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+unset BLOOD_DB BLOOD_PKG_ALLOW_LOCAL
+if [[ -n ${CHROME_BIN:-} && ! -x $CHROME_BIN ]]; then
+    echo "CHROME_BIN must point to an executable Chrome browser" >&2
+    exit 1
+fi
+export BLOOD_TOOLCHAIN_AUTO=0
+mkdir "$tmp/pkg"
+cp workspace.blood "$tmp/"
+cp -R pkg/web_sys "$tmp/pkg/"
+(
+    cd "$tmp"
+    blood pkg lock
+    blood --frozen check
+    blood --frozen lint
+    blood --frozen test --engine native --dev
+    blood --frozen test --engine native --release
+    cd pkg/web_sys
+    node scripts/generate.mjs --check
+    node scripts/native.mjs --test
+    node tests/compare.mjs
+    node tests/browser.mjs
+)
+node pkg/web_sys/tests/consumer.mjs

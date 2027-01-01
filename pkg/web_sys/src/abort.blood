@@ -1,0 +1,285 @@
+namespace web_sys
+
+/// A settled reason or a flat set of generation-checked cancellation sources.
+/// Linked copies must stay on the owning thread and within the sources' scopes.
+pub struct AbortSignal {
+    priv cause: Option<AbortCause> = .None,
+    priv sources: Vec<u64> = [],
+    priv request: bool = false,
+    priv target: u64 = 0,
+}
+
+priv struct AbortCause {
+    reason: str,
+    timed_out: bool = false,
+}
+
+@derive(Copy, std.Eq)
+priv enum AbortSourceKind { Controller, InvocationController, Timer, Request }
+
+priv struct AbortState {
+    order: u64 = 0,
+    reason: Option<str> = .None,
+    kind: AbortSourceKind = .Controller,
+    listeners: Vec<AbortDispatch> = [],
+    live_listeners: u64 = 0,
+}
+
+priv const ABORT_SCOPE_COMPACT_FLOOR: u64 = 32
+
+/// Keep linked signals alive after their controllers close. Close the scope
+/// after all users of its signals (including request and stream handoffs).
+pub linear struct AbortScope {
+    priv sources: Vec<u64> = [],
+    priv listeners: Vec<ScopedAbortListener> = [],
+    priv compact_at: u64 = ABORT_SCOPE_COMPACT_FLOOR,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+pub linear struct AbortController {
+    pub signal: AbortSignal,
+    priv owner: u64,
+    priv kind: AbortSourceKind,
+    priv _pin: std.Pinned = std.Pinned {},
+}
+
+pub struct AbortError {
+    pub reason: str,
+}
+
+pub fn AbortScope.new() -> AbortScope { AbortScope {} }
+
+pub fn AbortScope.controller(mut scope: AbortScope) -> AbortController {
+    let controller = new_controller(.Controller)
+    scope.sources.push(controller.owner)
+    controller
+}
+
+pub fn AbortScope.close(move scope: AbortScope) {
+    let AbortScope { sources, .. } = move scope
+    for source in sources { std.hot.box_drop<AbortState>(source) }
+}
+
+/// The invocation owns the source. Native callers without a host use
+/// `AbortScope.controller()` and close the scope after the last signal user.
+pub fn AbortController.new() -> AbortController needs { AbortTimer } {
+    AbortController.for_invocation()
+}
+
+priv fn new_controller(kind: AbortSourceKind) -> AbortController {
+    let owner = std.hot.box_new(AbortState { kind })
+    AbortController { signal: AbortSignal { sources: [owner] }, owner, kind }
+}
+
+pub fn AbortController.close(move controller: AbortController) {
+    let AbortController { .. } = move controller
+}
+
+pub fn AbortController.abort(controller: AbortController, reason: str = "AbortError") {
+    abort_source(controller.owner, reason, controller.kind)
+}
+
+/// Abort and run this scope's named callbacks before returning.
+pub fn AbortScope.abort(mut scope: AbortScope, controller: AbortController, reason: str = "AbortError") {
+    controller.abort(reason)
+    scope.dispatch()
+}
+
+priv fn abort_source(source: u64, reason: str, kind: AbortSourceKind) {
+    let listeners = std.hot.try_with_box_mut<AbortState, Vec<AbortDispatch>>(source) { state =>
+        if state.kind != kind || state.reason.is_some() { return [] }
+        state.order = std.sync.next_unique_id()
+        state.reason = .Some(reason.clone())
+        state.live_listeners = 0
+        std.mem.take(mut state.listeners)
+    }
+    if listeners is .Some(pending) { dispatch(pending, reason, kind == .Timer, source) }
+}
+
+/// Create an already-settled signal without a controller.
+pub fn AbortSignal.abort(reason: str = "AbortError") -> AbortSignal {
+    AbortSignal { cause: .Some(AbortCause { reason: reason.clone() }) }
+}
+
+/// Mark a signal from the incoming host request. The host follows disconnects
+/// for asynchronous operations; this value contains the status at entry.
+pub fn AbortSignal.from_request(aborted: bool) -> AbortSignal {
+    if aborted { AbortSignal.abort() } else { AbortSignal { request: true } }
+}
+
+/// Whether host operations using this signal should follow the incoming request.
+pub fn AbortSignal.follows_request(signal: AbortSignal) -> bool {
+    signal.request && !signal.aborted()
+}
+
+/// The host owns every ID passed to this service until invocation cleanup.
+pub service AbortTimer {
+    /// Deliver through `fire_timeout` in a later turn, even at zero milliseconds.
+    fn schedule(milliseconds: u64, id: u64)
+    /// Return zero until the incoming request's source has been registered.
+    fn request_id() -> u64
+    /// Register the source and deliver disconnects through `fire_request`.
+    fn watch_request(id: u64)
+    /// Retain the source even if the `AbortController` itself closes.
+    fn retain_controller(id: u64)
+}
+
+/// Create a controller whose signal remains valid until host invocation cleanup.
+pub fn AbortController.for_invocation() -> AbortController needs { AbortTimer } {
+    let controller = new_controller(.InvocationController)
+    AbortTimer.retain_controller(controller.owner)
+    controller
+}
+
+pub fn release_controller(id: u64) {
+    release_source(id, .InvocationController)
+}
+
+/// Schedule a host timeout. Use `timed_out()` to distinguish timer
+/// cancellation from a user reason named `"TimeoutError"`.
+pub fn AbortSignal.timeout(milliseconds: u64) -> AbortSignal needs { AbortTimer } {
+    let id = std.hot.box_new(AbortState { kind: .Timer })
+    AbortTimer.schedule(milliseconds, id)
+    AbortSignal { sources: [id] }
+}
+
+/// Deliver a host timer on the owning thread. Late or repeated delivery is harmless.
+pub fn fire_timeout(id: u64) {
+    abort_source(id, "TimeoutError", .Timer)
+}
+
+/// Dispose of a timer after all of its host operations and callbacks have ended.
+pub fn release_timeout(id: u64) {
+    release_source(id, .Timer)
+}
+
+/// Open or reuse the invocation's incoming request source.
+pub fn open_request(aborted: bool) -> AbortSignal needs { AbortTimer } {
+    let id = AbortTimer.request_id()
+    if id == 0 {
+        if aborted { return AbortSignal.abort() }
+        id = std.hot.box_new(AbortState { kind: .Request })
+        AbortTimer.watch_request(id)
+    } else if aborted {
+        fire_request(id)
+    }
+    AbortSignal { sources: [id], request: true }
+}
+
+pub fn fire_request(id: u64) {
+    abort_source(id, "AbortError", .Request)
+}
+
+pub fn release_request(id: u64) {
+    release_source(id, .Request)
+}
+
+priv fn source_is(source: u64, kind: AbortSourceKind) -> bool {
+    let matches = std.hot.try_with_box<AbortState, bool>(source) { state => state.kind == kind }
+    matches ?? false
+}
+
+priv fn release_source(id: u64, kind: AbortSourceKind) {
+    if source_is(id, kind) {
+        let _ = std.hot.try_box_drop<AbortState>(id)
+    }
+}
+
+/// Active timer sources for host operations that need to follow the same timers.
+pub fn AbortSignal.timer_ids(signal: AbortSignal) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if signal.aborted() { return ids }
+    for source in signal.sources {
+        if source_is(source, .Timer) { ids.push(source) }
+    }
+    ids
+}
+
+/// Keep invocation-owned sources live through command serialization. A
+/// lexical scope can end as the handler returns, so omit its unsettled links.
+pub fn AbortSignal.for_host(signal: AbortSignal) -> AbortSignal {
+    let cause = signal.settlement()
+    if cause.is_some() { return AbortSignal { cause: move cause } }
+    let sources: Vec<u64> = []
+    for source in signal.sources {
+        if !source_is(source, .Controller) { sources.push(source) }
+    }
+    let target: u64 = if sources.is_empty() { 0 } else { std.sync.next_unique_id() }
+    AbortSignal { sources: move sources, request: signal.request, target }
+}
+
+/// Already aborted inputs win in list order. Otherwise the first controller
+/// to abort wins, even if several abort before the first read. Nested
+/// combinations leave siblings alone; an empty list never aborts, and each
+/// distinct source is followed once. Does not retain controllers.
+pub fn AbortSignal.any(signals: [AbortSignal]) -> AbortSignal {
+    let sources: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let request = false
+    for signal in signals {
+        let cause = signal.settlement()
+        if cause.is_some() { return AbortSignal { cause: move cause } }
+        request = request || signal.request
+        for source in signal.sources {
+            if seen.insert(source) { sources.push(source) }
+        }
+    }
+    let target: u64 = if sources.is_empty() { 0 } else { std.sync.next_unique_id() }
+    AbortSignal { sources: move sources, request, target }
+}
+
+/// Request construction and cloning create a dependent signal.
+fn AbortSignal.dependent(signal: AbortSignal) -> AbortSignal {
+    let cause = signal.settlement()
+    if cause.is_some() { return AbortSignal { cause: move cause } }
+    let target: u64 = if signal.sources.is_empty() { 0 } else { std.sync.next_unique_id() }
+    AbortSignal { sources: signal.sources.clone(), request: signal.request, target }
+}
+
+pub fn AbortSignal.aborted(signal: AbortSignal) -> bool {
+    if signal.cause.is_some() { return true }
+    for source in signal.sources {
+        let cancelled = std.hot.try_with_box<AbortState, bool>(source) { state =>
+            state.reason.is_some()
+        }
+        if cancelled ?? true { return true }
+    }
+    false
+}
+
+priv fn AbortSignal.settlement(signal: AbortSignal) -> Option<AbortCause> {
+    if signal.sources.is_empty() { return signal.cause.clone() }
+    let first = std.u64.MAX
+    let result: Option<AbortCause> = .None
+    for source in signal.sources {
+        let current = std.hot.try_with_box<AbortState, (u64, Option<AbortCause>)>(source) { state =>
+            if state.order <= first && state.reason is .Some(reason) {
+                (state.order, .Some(AbortCause { reason: reason.clone(), timed_out: state.kind == .Timer }))
+            } else {
+                (state.order, .None)
+            }
+        }
+        // A closed owner's slot may already belong to another controller.
+        let .Some((order, cause)) = move current else { return .Some(AbortCause { reason: "AbortError" }) }
+        if cause.is_some() {
+            first = order
+            result = move cause
+        }
+    }
+    result
+}
+
+pub fn AbortSignal.reason(signal: AbortSignal) -> Option<str> {
+    let .Some(cause) = signal.settlement() else { return .None }
+    let AbortCause { reason, .. } = move cause
+    .Some(move reason)
+}
+
+/// Whether the reason was supplied by a timeout that won the abort race.
+pub fn AbortSignal.timed_out(signal: AbortSignal) -> bool {
+    if signal.settlement() is .Some(cause) { cause.timed_out } else { false }
+}
+
+pub fn AbortSignal.throw_if_aborted(signal: AbortSignal) fails { AbortError } {
+    if signal.reason() is .Some(reason) { fail AbortError { reason: reason.clone() } }
+}

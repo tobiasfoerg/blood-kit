@@ -1,0 +1,110 @@
+namespace web_sys
+
+// Repeated sets can share a lookup table as long as existing positions
+// stay intact. The original list remains the source of truth for order.
+struct FieldIndex {
+    edits: u16 = 0,
+    warmup: u16 = FIELD_INDEX_WARMUP,
+    capacity: u16 = 0,
+    buckets: u16 = 0,
+    links: Vec<u16> = [],
+}
+
+priv const FIELD_INDEX_WARMUP: u16 = 64
+priv const FIELD_INDEX_MAX_WARMUP: u16 = 512
+priv const FIELD_INDEX_MIN_LENGTH: u64 = 256
+priv const FIELD_INDEX_MAX_LENGTH: u64 = 16384
+priv const FIELD_INDEX_NAME_LIMIT: u64 = 64
+// Both sentinels sort after every valid position.
+const FIELD_INDEX_MISSING: u64 = std.u64.MAX
+const FIELD_INDEX_SCAN: u64 = std.u64.MAX - 1
+
+fn FieldIndex.reset(mut index: FieldIndex) {
+    if index.edits == 0 { return }
+    if index.capacity != 0 {
+        index.capacity = 0
+        index.links = []
+        // Back off after structural edits repeatedly drop the table.
+        index.warmup = std.num.min(index.warmup * 2, FIELD_INDEX_MAX_WARMUP)
+    }
+    index.edits = 0
+}
+
+// One link per reserved position, followed by at most 4,097 bucket heads.
+// Use an odd bucket count: sequential short names can cluster in the low
+// bits when the list length is a power of two. Positions are one-based.
+priv fn field_buckets(capacity: u64) -> u64 {
+    std.num.min(capacity / 2, FIELD_INDEX_MAX_LENGTH / 4) | 1
+}
+
+priv fn FieldIndex.bucket(index: FieldIndex, name: str) -> u64 {
+    index.capacity.to_u64() + std.Hash.hash(name) % index.buckets.to_u64()
+}
+
+priv fn FieldIndex.warm(mut index: FieldIndex, length: u64, name: str) -> bool {
+    if length < FIELD_INDEX_MIN_LENGTH || length > FIELD_INDEX_MAX_LENGTH || name.len() > FIELD_INDEX_NAME_LIMIT {
+        return false
+    }
+    index.edits += 1
+    index.edits > index.warmup
+}
+
+priv fn FieldIndex.allocate(mut index: FieldIndex, capacity: u64) {
+    // Drop the old table before allocating the new one. The cap bounds
+    // the table to about 40 KiB even when positions are growing.
+    index.links = []
+    let buckets = field_buckets(capacity)
+    index.links = Vec.filled(capacity + buckets, 0)
+    index.capacity = capacity.to_u16()
+    index.buckets = buckets.to_u16()
+}
+
+// True reserves a table for the caller to populate with `add`.
+fn FieldIndex.start(mut index: FieldIndex, length: u64, name: str) -> bool {
+    if index.capacity != 0 || !index.warm(length, name) { return false }
+    index.allocate(length)
+    true
+}
+
+// The position is new, so it can be linked without disturbing earlier slots.
+// When full, double the reservation and let the caller rebuild from the list.
+fn FieldIndex.insert(mut index: FieldIndex, i: u64, name: str) -> bool {
+    if i < FIELD_INDEX_MIN_LENGTH - 1 { return false }
+    if i < index.capacity.to_u64() {
+        index.add(i, name)
+        return false
+    }
+    if i >= FIELD_INDEX_MAX_LENGTH {
+        index.reset()
+        return false
+    }
+    let length = i + 1
+    if index.capacity == 0 && !index.warm(length, name) { return false }
+    index.allocate(std.num.min(length * 2, FIELD_INDEX_MAX_LENGTH))
+    true
+}
+
+fn FieldIndex.add(mut index: FieldIndex, i: u64, name: str) {
+    if name.len() > FIELD_INDEX_NAME_LIMIT { return }
+    let bucket = index.bucket(name)
+    index.links[i] = index.links[bucket]
+    index.links[bucket] = (i + 1).to_u16()
+}
+
+// Return the position of a unique match. A terminated chain proves
+// absence; unindexed names, duplicates and crowded chains require a scan.
+fn FieldIndex.lookup(index: FieldIndex, name: str, matches: (u64) -> bool) -> u64 {
+    if index.capacity == 0 || name.len() > FIELD_INDEX_NAME_LIMIT { return FIELD_INDEX_SCAN }
+    let link = index.links[index.bucket(name)]
+    let found = FIELD_INDEX_MISSING
+    for _ in 0..32 {
+        if link == 0 { return found }
+        let i = link.to_u64() - 1
+        if matches(i) {
+            if found != FIELD_INDEX_MISSING { return FIELD_INDEX_SCAN }
+            found = i
+        }
+        link = index.links[i]
+    }
+    if link == 0 { found } else { FIELD_INDEX_SCAN }
+}

@@ -1,0 +1,93 @@
+namespace web_sys
+
+priv fn live_upload() -> Request {
+    let req = Request {
+        method: "POST", url: "https://example.org/upload", redirect: .Manual,
+        body: BufferedBody { live: ReadableStream { invocation: 73 } },
+    }
+    req.headers.freeze()
+    req
+}
+
+test "request validation and failed whole-body reads leave the upload available for an early reply" {
+    let req = live_upload()
+    assert (try Request.new(req, RequestInit { method: .Some("HEAD") })).err() is .Some(.BodyNotAllowed)
+    assert (try Request.new(req, RequestInit { mode: .Some(.NoCors) })).err() is .Some(.InvalidMode)
+    assert (try req.json<str>()).err() is .Some(.LiveBody)
+    let err = provide { TestFileClock } { (try req.form_data()).err() }
+    assert err is .Some(.LiveBody)
+    assert !req.body_used()
+    let reply = Response.new(.Stream(req.stream()?))?
+    assert req.body_used()
+    assert !reply.body_used()
+    assert reply.body.live.invocation == 73
+    assert !reply.body.live.branched.get()
+    assert !reply.body.live.text
+    assert (try req.try_clone()).err() is .Some(.Used)
+    assert (try Request.new(req)).err() is .Some(.BodyUsed)
+    assert (try req.json<str>()).err() is .Some(.Used)
+}
+
+test "inheriting a live upload transfers once without creating a tee" {
+    let req = live_upload()
+    let inherited = Request.new(req)?
+    assert req.body_used()
+    assert !inherited.body_used()
+    assert inherited.redirect == .Manual
+    inherited.headers.set("x-trace", "upstream")?
+    assert (try req.headers.set("x-trace", "original")) is .Err(.Immutable)
+    let forwarded = Request.new(inherited)?
+    assert inherited.body_used()
+    let source = forwarded.text_stream()?
+    assert source.invocation == 73
+    assert source.text
+    assert !source.branched.get()
+    assert (try forwarded.bytes()).err() is .Some(.Used)
+}
+
+test "request inheritance preserves an existing tee and the sibling's transfer choice" {
+    let req = live_upload()
+    let sibling = req.try_clone()?
+    let inherited = Request.new(req)?
+    assert req.body_used()
+    assert !sibling.body_used()
+    let decoded = inherited.text_stream()?
+    let binary = sibling.stream()?
+    assert decoded.branched.get()
+    assert binary.branched.get()
+    assert decoded.invocation == binary.invocation
+    assert decoded.text
+    assert !binary.text
+}
+
+test "replacing a live body with empty buffered bytes does not transfer or branch the source" {
+    let req = live_upload()
+    let buffered = Request.new(req, RequestInit { body: .Bytes([]) })?
+    assert !buffered.body.is_null()
+    assert (try buffered.stream()).err() is .Some(.UnsupportedStream)
+    assert !buffered.body_used()
+    let text_copy = buffered.try_clone()?
+    let empty = text_copy.text_stream()?
+    let reader = empty.get_reader()?
+    assert reader.read().is_none()
+    reader.release_lock()
+    assert text_copy.body_used()
+    assert buffered.bytes()?.is_empty()
+    assert (try buffered.stream()).err() is .Some(.Used)
+    assert !req.body_used()
+    assert !req.stream()?.branched.get()
+}
+
+test "a buffered upload decodes a scalar across the 64 KiB boundary and preserves raw bytes" {
+    let bytes: Vec<u8> = Vec.with_capacity(65539)
+    for _i in 0..65535 { bytes.push('a') }
+    for b in std.bytes.of_str("🌍") { bytes.push(b) }
+    let req = Request.new("https://example.org/upload", RequestInit {
+        method: .Some("POST"), body: .Bytes(bytes.clone()),
+    })?
+    let copy = req.try_clone()?
+    let text = req.text()?
+    assert text.len() == bytes.len()
+    assert text.ends_with("🌍")
+    assert copy.bytes()? == bytes
+}

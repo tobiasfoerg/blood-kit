@@ -1,0 +1,531 @@
+namespace web_sys
+
+test "form bodies percent-decode raw bytes before UTF-8 decoding" {
+    // Both halves of é can be supplied literally or via a percent escape.
+    let res = Response.new(.Bytes([
+        '%', 'C', '3', 169, '=', 195, '%', 'A', '9', '&', 'x', '=', '%', 'z', '+', 255,
+    ]), ResponseInit {
+        headers: Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?,
+    })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.keys() == ["é", "x"]
+    let .Some(.Text(value)) = form.get("é") else {
+        assert false
+        return
+    }
+    assert value == "é"
+    let .Some(.Text(malformed)) = form.get("x") else {
+        assert false
+        return
+    }
+    assert malformed == "%z �"
+}
+
+test "null bodies are reusable but even empty bytes are consumed on decode failure" {
+    let none = Response.new()?
+    assert none.text()?.is_empty()
+    assert none.bytes()?.is_empty()
+    assert !none.body_used()
+    let empty = Response.new(.Bytes([]))?
+    assert (try empty.read_json()).err() is .Some(.InvalidJson)
+    assert empty.body_used()
+    assert (try empty.try_clone()).err() is .Some(.Used)
+    assert (try empty.array_buffer()).err() is .Some(.Used)
+}
+
+test "form parsing joins raw and escaped UTF-8 and treats leading question marks as data" {
+    let res = Response.new(.Bytes([
+        '?', 'x', '=', 239, '%', 'B', 'F', 189, '&',
+        'y', '=', 'a', 226, '%', '8', '2', '&',
+        'z', '=', 255, '&',
+        'e', '=', 226, '%', '8', '2', 172,
+    ]), ResponseInit {
+        headers: Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?,
+    })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.keys() == ["?x", "y", "z", "e"]
+    assert form.get_view("?x") is .Some(.Text("�"))
+    assert form.get_view("y") is .Some(.Text("a�"))
+    assert form.get_view("z") is .Some(.Text("�"))
+    assert form.get_view("e") is .Some(.Text("€"))
+    assert URLSearchParams.new("?x=%EF%BF%BD").get("x") == .Some("�")
+}
+
+test "raw form values replace malformed UTF-8 at the 64-byte decode cutoff" {
+    let headers = Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?
+    for len in 63..66 {
+        let prefix = std.text.repeat("x", len - 3)
+        let body = std.bytes.Bytes.new()
+        body.push_str("bad=")
+        body.push_str(prefix)
+        body.push_bytes([255, 226, 130])
+        body.push_str("&valid=")
+        body.push_str(prefix)
+        body.push_str("€")
+        let res = Response.new(.Bytes(body.into_vec()), ResponseInit { headers: headers.clone() })?
+        let form = provide { TestFileClock } { res.form_data()? }
+        let .Some(.Text(bad)) = form.get_view("bad") else {
+            assert false
+            return
+        }
+        let .Some(.Text(valid)) = form.get_view("valid") else {
+            assert false
+            return
+        }
+        assert bad == "${prefix}��"
+        assert valid == "${prefix}€"
+    }
+}
+
+test "long form fields validate joined UTF-8 across literal and scalar runs" {
+    let headers = Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?
+    // Put the next '%' immediately before, at and after the 128-byte scalar limit.
+    for offset in 127..130 {
+        let prefix = std.text.repeat("x", offset - 3)
+        let body = std.bytes.Bytes.new()
+        body.push_str("valid=%20x+")
+        body.push_str(prefix)
+        body.push_bytes([226, 130])
+        body.push_str("%AC&invalid=%20x+")
+        body.push_str(prefix)
+        body.push_bytes([226, 130])
+        body.push_str("%2G+%E2")
+        body.push_byte(130)
+        body.push_str("&mixed=%20")
+        body.push_str(prefix)
+        body.push_str("%E2")
+        body.push_bytes([130, 172])
+        body.push_str(prefix)
+        body.push_byte(226)
+        body.push_str("%82")
+        body.push_byte(172)
+        let res = Response.new(.Bytes(body.into_vec()), ResponseInit { headers: headers.clone() })?
+        let form = provide { TestFileClock } { res.form_data()? }
+        let valid = " x ${prefix}€"
+        let invalid = " x ${prefix}�%2G �"
+        let mixed = " ${prefix}€${prefix}€"
+        assert form.get_view("valid") is .Some(.Text(value)) && value == valid
+        assert form.get_view("invalid") is .Some(.Text(value)) && value == invalid
+        assert form.get_view("mixed") is .Some(.Text(value)) && value == mixed
+    }
+}
+
+test "text strips one BOM and replaces invalid UTF-8 while binary readers preserve it" {
+    let data: Vec<u8> = [239, 187, 191, 97, 255]
+    let res = Response.new(.Bytes(data.clone()))?
+    assert res.try_clone()?.array_buffer()? == data
+    assert res.text()? == "a�"
+}
+
+test "owned text bodies preserve UTF-8, NUL, BOM and consumption" {
+    let tail = std.text.repeat("é", 4096)
+    let value = "\u{feff}\u{0}$tail"
+    let expected = std.bytes.of_str(value)
+    let response = Response.new(.Text(move value))?
+    assert response.headers.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert !response.body_used()
+    assert response.try_clone()?.bytes()? == expected
+    assert response.text()? == "\u{0}$tail"
+    assert response.body_used()
+    assert (try response.bytes()).err() is .Some(.Used)
+
+    let empty = std.text.with_capacity(128 * 1024)
+    let response = Response.new(.Text(move empty))?
+    assert response.headers.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert response.body.stream_length() == .Some(0)
+    assert response.bytes()?.is_empty()
+    assert response.body_used()
+}
+
+test "text bodies do not retain oversized reserved string buffers" {
+    let large_reserve: u64 = 128 * 1024
+    for (len, reserved) in [(13u64, large_reserve), (4096, 8192), (8192, large_reserve)] {
+        let value = std.text.with_capacity(reserved)
+        value.push(std.text.repeat("x", len))
+        let expected = std.bytes.of_str(value)
+        let request = Request.new("https://example.org/", RequestInit {
+            method: .Some("POST"),
+            headers: .Some(Headers.new([("Content-Type", "application/custom")])?),
+            body: .Text(move value),
+        })?
+        assert request.headers.get("content-type")? == .Some("application/custom")
+        if request.body.data is .Some(stored) {
+            assert stored.cap() < reserved
+        } else {
+            assert false
+        }
+        assert request.bytes()? == expected
+        assert request.body_used()
+    }
+}
+
+test "prepared large text response fits the constructor allocation budget" {
+    let value = std.text.repeat("x", 1024 * 1024)
+    let expected = std.bytes.of_str(value)
+    let before_allocs = std.perf.heap_allocs()
+    let before_bytes = std.perf.heap_bytes()
+    let response = Response.new(.Text(move value))?
+    // The VM copies string backing storage; this budget is for native reuse.
+    if std.perf.steps() == 0 {
+        assert std.perf.heap_allocs() - before_allocs <= 1
+        assert std.perf.heap_bytes() - before_bytes <= 1024
+    }
+    assert response.bytes()? == expected
+}
+
+test "prepared byte response transfers its buffer without allocating" {
+    let value = Vec.filled(1024 * 1024, 97u8)
+    let before = std.perf.heap_allocs()
+    let response = Response.new(.Bytes(move value))?
+    if std.perf.steps() == 0 {
+        assert std.perf.heap_allocs() == before
+    }
+    assert response.bytes()? == Vec.filled(1024 * 1024, 97u8)
+}
+
+test "text body reuse respects the size cutoff and both slack limits" {
+    for (len, reserved, copies) in [
+        (4095u64, 4095u64, true),
+        (4096, 4096, false),
+        (4097, 4097, false),
+        // The 8 KiB block leaves 249 or 248 spare bytes, around len / 32.
+        (7943, 8192, true),
+        (7944, 8192, false),
+        // The 256 KiB block leaves 4097 or 4096 spare bytes.
+        (258047, 262144, true),
+        (258048, 262144, false),
+    ] {
+        let value = std.text.repeat("x", reserved)
+        if reserved > len {
+            std.text.clear(mut value)
+            value.push(std.text.repeat("x", len))
+        }
+        let expected = std.bytes.of_str(value)
+        let before = std.perf.heap_bytes()
+        let (body, _) = extract(.Text(move value))?
+        if std.perf.steps() == 0 {
+            assert (std.perf.heap_bytes() - before >= len) == copies
+        }
+        assert body.buffer().to_vec() == expected
+    }
+}
+
+test "form serialization preserves duplicate fields, literal plus and leading question marks" {
+    let params = URLSearchParams.new("??k=one+two&x=%2B&x=%zz")
+    assert params.get("?k") == .Some("one two")
+    assert params.get_all("x") == ["+", "%zz"]
+    assert params.to_string() == "%3Fk=one+two&x=%2B&x=%25zz"
+    let res = Response.new(.URLSearchParams(move params))?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.keys() == ["?k", "x", "x"]
+    let raw = Response.new(.Text("?field=value"), ResponseInit {
+        headers: Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?,
+    })?
+    assert provide { TestFileClock } { raw.form_data()?.has("?field") }
+}
+
+test "multipart round trip retains file bytes, name and normalized type" {
+    let form = FormData.new()
+    provide { TestFileClock } {
+        form.append("field", .Text("one"))
+        form.append("field", .Text("two"))
+        form.append_blob("upload", Blob.new([0, 255, 13, 10], "Application/Octet-Stream"), .Some("data.bin"))
+    }
+    let res = Response.new(.FormData(move form))?
+    let parsed = provide { TestFileClock } { res.form_data()? }
+    assert parsed.keys() == ["field", "field", "upload"]
+    assert parsed.get_all("field").len() == 2
+    let .Some(.File(file)) = parsed.get("upload") else {
+        assert false
+        return
+    }
+    assert file.name == "data.bin"
+    assert file.type_ == "application/octet-stream"
+    assert file.bytes() == [0, 255, 13, 10]
+    assert file.slice(-3, -1).bytes() == [255, 13]
+}
+
+test "blob type serializes parsed MIME parameters without quotes unless needed" {
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", " Text/HTML ; Charset=\"UTF-8\" ; Note=\"a;b\" ; Bad Name=ignored "),
+        ])?,
+    })?
+    assert res.blob()?.type_() == "text/html;charset=UTF-8;note=\"a;b\""
+}
+
+test "blob MIME extraction keeps first duplicate parameter and ignores malformed parameters" {
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/plain; bad name=x; charset=\"utf-8\"; charset=latin1; orphan"),
+        ])?,
+    })?
+    assert res.blob()?.type_ == "text/plain;charset=utf-8"
+}
+
+test "blob MIME extraction preserves parameter order and charset with many parameters" {
+    let raw = "Text/Plain;CHARSET=\u{7f}"
+    let params = ""
+    for i in 0u64..80 {
+        raw.push(";X-$i=One")
+        params.push(";x-$i=One")
+    }
+    raw.push(";Charset=MiXeD;CHARSET=ignored, text/plain;Keep=\"a;b\"")
+    raw.push(params)
+    raw.push(";KEEP=duplicate;X-79=duplicate")
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([("Content-Type", raw)])?,
+    })?
+    // Both comma-separated values get their own parameter lookup.
+    assert res.blob()?.type_() == "text/plain;keep=\"a;b\"${params};charset=MiXeD"
+}
+
+test "blob MIME quoted parameters retain sparse escapes and Latin-1 exactly" {
+    let filler = std.text.repeat("A,é;\tY", 97)
+    let raw = "TeXt/Plain;Charset=\"First\", text/plain;NOTE=\"$filler\\\"$filler\\\\$filler\";invalid=\"$filler\x7f\";T=\"a\\b\";E=\"\""
+    let res = Response.new(.Bytes([0, 195, 169]), ResponseInit { headers: Headers.new([("Content-Type", raw)])? })?
+    let blob = res.blob()?
+    assert blob.type_() == "text/plain;note=\"$filler\\\"$filler\\\\$filler\";t=ab;e=\"\";charset=First"
+    assert blob.bytes() == [0, 195, 169]
+
+    let truncated = Response.new(.Empty, ResponseInit { headers: Headers.new([("Content-Type", "text/plain;note=\"$filler\\")])? })?
+    assert truncated.blob()?.type_() == "text/plain;note=\"$filler\\\\\""
+}
+
+test "multipart decoding keeps an escaped and case-sensitive quoted boundary" {
+    let prefix = std.text.repeat("aB", 24)
+    let boundary = "$prefix+,MiXeD"
+    let raw = "multipart/form-data;BOUNDARY=\"$prefix\\+,MiXeD\";boundary=ignored"
+    let res = Response.new(.Text("--$boundary\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nok\r\n--$boundary--\r\n"), ResponseInit {
+        headers: Headers.new([("Content-Type", raw)])?,
+    })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.get("x") is .Some(.Text("ok"))
+}
+
+test "multipart decoding keeps the first valid boundary with many MIME parameters" {
+    let mime = "multipart/form-data;BOUNDARY="
+    for i in 0u64..80 { mime.push(";X-$i=One") }
+    mime.push(";Boundary=\"MiXeD\";BOUNDARY=ignored")
+    let res = Response.new(.Text("--MiXeD\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nok\r\n--MiXeD--\r\n"), ResponseInit {
+        headers: Headers.new([("Content-Type", mime)])?,
+    })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.get("x") is .Some(.Text("ok"))
+}
+
+test "blob MIME extraction carries charset only across matching essences" {
+    let inherited = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/html;charset=\"shift_jis\";charset=latin1, text/html;x=y"),
+        ])?,
+    })?
+    assert inherited.blob()?.type_ == "text/html;x=y;charset=shift_jis"
+    let reset = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/html;charset=gbk, application/json; q=1"),
+        ])?,
+    })?
+    assert reset.blob()?.type_ == "application/json;q=1"
+}
+
+test "blob MIME extraction skips wildcard and unparsable list members" {
+    let wildcard = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/html;charset=gbk, */*"),
+        ])?,
+    })?
+    assert wildcard.blob()?.type_ == "text/html;charset=gbk"
+    let invalid = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([("Content-Type", "*/*, not/a/type, invalid")])?,
+    })?
+    assert invalid.blob()?.type_.is_empty()
+}
+
+test "blob MIME extraction skips long malformed members without losing quoted commas or charset" {
+    let junk = ""
+    for _ in 0..256 { junk.push("0123456789abcdef") }
+    let quoted = "note=\"café, \\\"x\\\\\""
+    let response = Response.new(.Bytes([0, 255]), ResponseInit {
+        headers: Headers.new([(
+            "Content-Type",
+            "Text/Plain;charset=MiXeD, ${junk} \"ignore, application/json, end\", text/plain;${quoted}, ${junk}",
+        )])?,
+    })?
+    let blob = response.blob()?
+    assert blob.type_() == "text/plain;${quoted};charset=MiXeD"
+    assert blob.bytes() == [0, 255]
+}
+
+test "blob MIME extraction handles dense delimiters and quotes in a field list" {
+    let raw = "application/something;charset=MiXeD,"
+    for _ in 0..64 { raw.push(",,,,a,abcdefgh,") }
+    for _ in 0..64 { raw.push("\"\"\"\\\",application/json\"") }
+    raw.push(",application/something;note=\"café, \\\"x\\\\\", invalid\", application/xml\\")
+    let response = Response.new(.Empty, ResponseInit {
+        headers: Headers.new([("Content-Type", raw)])?,
+    })?
+    // The final unterminated quoted span hides the comma before application/xml.
+    assert response.blob()?.type_() == "application/something;note=\"café, \\\"x\\\\\";charset=MiXeD"
+
+    let commas = std.text.repeat(",", 4096)
+    let repeated = Response.new(.Empty, ResponseInit {
+        headers: Headers.new([(
+            "Content-Type",
+            "${commas}text/plain;charset=Utf-8${commas}text/plain;note=\"a,,,b\"${commas}",
+        )])?,
+    })?
+    assert repeated.blob()?.type_() == "text/plain;note=\"a,,,b\";charset=Utf-8"
+}
+
+test "discarded MIME parameter values do not allocate their bytes" {
+    let raw = "text/plain;note=first;NOTE=\""
+    for _ in 0..6554 { raw.push("0123456789") }
+    raw.push("\";other=a;OTHER=")
+    for _ in 0..6554 { raw.push("0123456789") }
+    raw.push(";tail=ok")
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([("Content-Type", raw)])?,
+    })?
+    let before = std.perf.heap_bytes()
+    let blob = res.blob()?
+    let allocated = std.perf.heap_bytes() - before
+    assert blob.type_ == "text/plain;note=first;other=a;tail=ok"
+    assert allocated < 8192
+}
+
+test "discarded MIME values skip escapes and UTF-8 without breaking continuation" {
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "Text/Plain;Note=\"first\";NOTE=\"café, \\\"quoted; \\\\\";Next=ok, */*"),
+        ])?,
+    })?
+    assert res.blob()?.type_ == "text/plain;note=first;next=ok"
+    let invalid_name = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/plain;bad name=\"café; \\\"x\\\"\";charset=utf-8"),
+        ])?,
+    })?
+    assert invalid_name.blob()?.type_ == "text/plain;charset=utf-8"
+    let truncated = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([("Content-Type", "text/plain;note=first;NOTE=\"abc\\")])?,
+    })?
+    assert truncated.blob()?.type_ == "text/plain;note=first"
+}
+
+test "repeated Content-Type lines combine before MIME extraction" {
+    let res = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/plain;charset=First;note=old"),
+            ("content-type", "text/plain;note=\"a,b\";Note=ignored"),
+        ])?,
+    })?
+    assert res.blob()?.type_ == "text/plain;note=\"a,b\";charset=First"
+    let split = Response.new(.Bytes([]), ResponseInit {
+        headers: Headers.new([
+            ("Content-Type", "text/plain;note=\"a"),
+            ("content-type", "b\";x=y"),
+        ])?,
+    })?
+    assert split.blob()?.type_ == "text/plain;note=\"a, b\";x=y"
+}
+
+test "text decodes UTF-8 regardless of Content-Type charset while blob keeps charset" {
+    let res = Response.new(.Bytes([195, 169]), ResponseInit {
+        headers: Headers.new([("Content-Type", "Text/Plain; Charset=ISO-8859-1")])?,
+    })?
+    let copy = res.try_clone()?
+    assert copy.text()? == "é"
+    assert res.blob()?.type_() == "text/plain;charset=ISO-8859-1"
+}
+
+test "Fetch blobs retain case-sensitive parameters through Request and Response reuse" {
+    let form = FormData.new()
+    provide { TestFileClock } {
+        form.append("name", .Text("Amir"))
+        form.append_blob("upload", Blob.new([0, 255, 13, 10]), .Some("file.bin"))
+    }
+    let response = Response.new(.FormData(move form))?
+    let blob = response.blob()?
+    assert blob.type_().contains("BloodFormDataBoundary")
+    let request = Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Blob(blob.clone()),
+    })?
+    assert provide { TestFileClock } { request.form_data()?.keys() == ["name", "upload"] }
+    let parsed = provide { TestFileClock } { Response.new(.Blob(move blob))?.form_data()? }
+    let .Some(.File(file)) = parsed.get("upload") else {
+        assert false
+        return
+    }
+    assert file.bytes() == [0, 255, 13, 10]
+    let params = Response.new(.URLSearchParams(URLSearchParams.new("x=1")))?
+    assert params.blob()?.type_() == "application/x-www-form-urlencoded;charset=UTF-8"
+    let made = Blob.new([], "Text/Plain;Charset=UTF-8")
+    assert made.type_() == "text/plain;charset=utf-8"
+}
+
+@budget(max_heap_allocs: 85)
+priv fn parse_long_urlencoded_form(response: Response) -> FormData fails { BodyError } {
+    provide { TestFileClock } { response.form_data()? }
+}
+
+test "urlencoded form parsing moves decoded names and values into ordered entries" {
+    let name = std.text.repeat("東京é🙂", 8)
+    let value = std.text.repeat("Québec☃", 8)
+    let raw = "?${name}=${value}"
+    let keys: Vec<str> = ["?${name}"]
+    for i in 1..32 {
+        raw.push("&&${name}=${value}$i")
+        keys.push(name.clone())
+    }
+    raw.push("&=empty+name&missing&%26=%3D&bad=%E2%82%zz")
+    keys.push("")
+    keys.push("missing")
+    keys.push("&")
+    keys.push("bad")
+    let res = Response.new(.Text(move raw), ResponseInit {
+        headers: Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?,
+    })?
+    let form = parse_long_urlencoded_form(res)?
+    assert res.body_used()
+    assert form.keys() == keys
+    let .Some(.Text(first)) = form.get_view("?${name}") else {
+        assert false
+        return
+    }
+    assert first == value
+    let duplicates = form.get_all(name)
+    assert duplicates.len() == 31
+    for i in 0..duplicates.len() {
+        let .Text(text) = duplicates[i] else {
+            assert false
+            return
+        }
+        assert text == "${value}${i + 1}"
+    }
+    assert form.get_view("") is .Some(.Text("empty name"))
+    assert form.get_view("missing") is .Some(.Text(""))
+    assert form.get_view("&") is .Some(.Text("="))
+    assert form.get_view("bad") is .Some(.Text("�%zz"))
+}
+
+test "compacted percent escapes preserve names, small strings and malformed UTF-8" {
+    let encoded = std.text.repeat("%41", 1024)
+    let decoded = std.text.repeat("A", 1024)
+    let small = std.text.repeat("%42", 22)
+    let short = std.text.repeat("B", 22)
+    let mixed = std.text.repeat("%ff%e2%82%41", 24)
+    let repaired = std.text.repeat("��A", 24)
+    let raw = "$encoded=$small&$small=$encoded&$encoded=$mixed&$mixed=%2%+"
+    let res = Response.new(.Text(raw), ResponseInit {
+        headers: Headers.new([("Content-Type", "application/x-www-form-urlencoded")])?,
+    })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    assert form.keys() == [decoded.clone(), short.clone(), decoded.clone(), repaired.clone()]
+    let values = form.get_all(decoded)
+    assert values.len() == 2
+    assert values[0] is .Text(text) && text == short
+    assert values[1] is .Text(text) && text == repaired
+    assert form.get_view(short) is .Some(.Text(text)) && text == decoded
+    assert form.get_view(repaired) is .Some(.Text("%2% "))
+}

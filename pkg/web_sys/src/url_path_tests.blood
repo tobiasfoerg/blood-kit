@@ -1,0 +1,215 @@
+namespace web_sys
+
+test "pathname setter keeps authority and encodes query and fragment delimiters as path data" {
+    let url = URL.new("https://user:pass@real.test:8443/old?keep=1#frag")?
+    url.set_pathname("//foreign.test/a?b#c")
+    assert url.pathname() == "//foreign.test/a%3Fb%23c"
+    assert url.href() == "https://user:pass@real.test:8443//foreign.test/a%3Fb%23c?keep=1#frag"
+
+    url.set_pathname("\\\\foreign.test\\other")
+    assert url.href() == "https://user:pass@real.test:8443//foreign.test/other?keep=1#frag"
+
+    url.set_pathname("https://foreign.test/absolute")
+    assert url.href() == "https://user:pass@real.test:8443/https://foreign.test/absolute?keep=1#frag"
+}
+
+test "pathname setter normalizes segments and encodes without trimming" {
+    let url = URL.new("https://example.test/old?#")?
+    url.set_pathname(" \tA/./x/%2e%2E/é\\B^{}\u{0}%2f%zz \r\n")
+    assert url.pathname() == "/%20A/%C3%A9/B%5E%7B%7D%00%2f%zz%20"
+    assert url.href() == "https://example.test/%20A/%C3%A9/B%5E%7B%7D%00%2f%zz%20?#"
+
+    url.set_pathname("")
+    assert url.href() == "https://example.test/?#"
+}
+
+test "relative pathname setter agrees with the parser across ASCII path bytes" {
+    let url = URL.new("https://user:pass@real.test:8443/old?keep=%2f#frag")?
+    for cp in 0u64..128 {
+        let character = std.text.Builder.new()
+        character.push_scalar(cp.to_u32())
+        let byte = character.finish()
+        let input = "accounts${byte}/asset${byte}"
+        let escaped = url_strip_tabs(input).replace("?", "%3F").replace("#", "%23")
+        let reference = std.url.resolve("https://path.invalid/", "/./${escaped}?")?
+        url.set_pathname(input)
+        assert url.pathname() == reference.path
+        assert url.href() == "https://user:pass@real.test:8443${reference.path}?keep=%2f#frag"
+    }
+}
+
+test "relative pathname setter preserves escapes and literal runs around encoded bytes" {
+    let url = URL.new("https://example.test/old?keep=old#frag")?
+    url.params.set("keep", "new value")
+    for n in [15u64, 16, 17, 31, 32, 33, 63, 64, 65, 4096] {
+        let run = std.text.repeat("A", n)
+        url.set_pathname("account/${run}%2f?#é${run}🚲/%zz/% ")
+        let expected = "/account/${run}%2f%3F%23%C3%A9${run}%F0%9F%9A%B2/%zz/%%20"
+        assert url.pathname() == expected
+        assert url.href() == "https://example.test${expected}?keep=new+value#frag"
+    }
+}
+
+test "relative pathname setter preserves parser rules for structural path bytes" {
+    let https = URL.new("https://example.test/old")?
+    let hostless = URL.new("other:/old")?
+    https.set_pathname("a\\b/%2\te%2E/file%2E.svg")
+    hostless.set_pathname("a\\b/%2\te%2E/file%2E.svg")
+    assert https.pathname() == "/a/file%2E.svg"
+    assert hostless.pathname() == "/file%2E.svg"
+
+    https.set_pathname("a\\b%2f")
+    hostless.set_pathname("a\\b%2f")
+    assert https.pathname() == "/a/b%2f"
+    assert hostless.href() == "other:/a\\b%2f"
+}
+
+test "relative pathname setter finds dot segments at scan boundaries" {
+    let url = URL.new("https://example.test/old?#")?
+    for n in [15u64, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 127, 128, 129, 4096] {
+        let run = std.text.repeat("A", n)
+        for parent in ["..", ".%2E", "%2e.", "%2E%2e", "%2\te%2E"] {
+            url.set_pathname("${run}/${parent}/new")
+            assert url.href() == "https://example.test/new?#"
+        }
+        url.set_pathname("${run}/%2F/a./%%/%2eX")
+        assert url.href() == "https://example.test/${run}/%2F/a./%%/%2eX?#"
+    }
+
+    let repeated = std.text.repeat("a.%41/%2F/%%/", 4096)
+    url.set_pathname("${repeated}last/..\t")
+    assert url.pathname() == "/${repeated}"
+}
+
+test "rooted special pathname setter agrees with relative path normalization" {
+    let paths = [
+        "/", "//", "///external.test", "//user:pass@external.test:4321/asset",
+        "/asset%20name", "/a%2fb/%zz/%", "/é/文件/🚲", "/a?b#c",
+        "/a\\b", "/\\external.test\\c", "/a\tb\r\n/c", "/a\u{0} \u{7f} ",
+        "/./", "/a/..", "/a/%2e", "/a/%2E%2e/b", "/a/.%2E/b", "/a/%2E./b",
+        "/a/%2e.name/%2E%2ez",
+    ]
+    for scheme in ["http", "https", "ftp", "ws", "wss"] {
+        let url = URL.new("${scheme}://user:pass@real.test:8443/old?keep=%2f#frag")?
+        let origin = url.origin()
+        for path in paths {
+            let input = url_strip_tabs(path).replace("?", "%3F").replace("#", "%23")
+            let reference = std.url.resolve("https://path.invalid/", "/.${input}?")?
+            url.set_pathname(path)
+            assert url.pathname() == reference.path
+            assert url.href() == "${scheme}://user:pass@real.test:8443${reference.path}?keep=%2f#frag"
+            assert url.origin() == origin
+        }
+    }
+}
+
+test "rooted pathname setter keeps delimiters, file drives, and tab-stripped escapes" {
+    let query = URL.new("https://example.test/old?keep=1#frag")?
+    query.set_pathname("/a?b")
+    assert query.pathname() == "/a%3Fb"
+    assert query.href() == "https://example.test/a%3Fb?keep=1#frag"
+
+    let fragment = URL.new("https://example.test/old?keep=1#frag")?
+    fragment.set_pathname("/a#b")
+    assert fragment.pathname() == "/a%23b"
+    assert fragment.href() == "https://example.test/a%23b?keep=1#frag"
+
+    let https = URL.new("https://example.test/old?keep=1#frag")?
+    https.set_pathname("/D|/../x")
+    assert https.pathname() == "/x"
+    assert https.href() == "https://example.test/x?keep=1#frag"
+
+    let file = URL.new("file://server/share?keep=1#frag")?
+    file.set_pathname("/D|/../x")
+    assert file.pathname() == "/D:/x"
+    assert file.href() == "file://server/D:/x?keep=1#frag"
+
+    let escaped = URL.new("https://example.test/old?keep=1#frag")?
+    escaped.set_pathname("/a/%2\te%2E/b")
+    assert escaped.pathname() == "/b"
+    assert escaped.href() == "https://example.test/b?keep=1#frag"
+}
+
+test "rooted pathname setter keeps escapes at long segment boundaries" {
+    let url = URL.new("https://example.test/old?#")?
+    let path = "/assets"
+    for _ in 0..1021u64 { path.push("/collection/item") }
+    path.push("/%2F/%C3%A9/%zz")
+    url.set_pathname(path)
+    assert url.pathname() == path
+    assert url.href() == "https://example.test${path}?#"
+
+    url.set_pathname("${path}/%2E%2e")
+    let shortened = path[0..path.len() - 3]
+    assert url.pathname() == "${shortened}"
+    assert url.href() == "https://example.test${shortened}?#"
+}
+
+test "pathname setter preserves non-special backslashes and distinguishes empty lists" {
+    let authority = URL.new("other://host/old?x#")?
+    authority.set_pathname("\\a\\b")
+    assert authority.href() == "other://host/\\a\\b?x#"
+    authority.set_pathname("\t\n")
+    assert authority.pathname() == ""
+    assert authority.href() == "other://host?x#"
+
+    let hostless = URL.new("other:/old?x#")?
+    hostless.set_pathname("//foreign.test/a")
+    assert hostless.pathname() == "//foreign.test/a"
+    assert hostless.href() == "other:/.//foreign.test/a?x#"
+    hostless.set_pathname("")
+    assert hostless.pathname() == "/"
+    assert hostless.href() == "other:/?x#"
+}
+
+test "pathname setter applies file drive rules without carrying over the old drive or host" {
+    let local = URL.new("file:///C:/old")?
+    local.set_pathname("D|\\tmp\\..\\..\\new?x#f")
+    assert local.href() == "file:///D:/new%3Fx%23f"
+    local.set_pathname("relative")
+    assert local.href() == "file:///relative"
+
+    let remote = URL.new("file://server/share?old#frag")?
+    remote.set_pathname("//foreign.test/path")
+    assert remote.href() == "file://server//foreign.test/path?old#frag"
+    remote.set_pathname("D|/x")
+    assert remote.href() == "file://server/D:/x?old#frag"
+}
+
+test "hash setter percent-encodes fragments even on opaque URLs" {
+    let url = URL.new("mailto:person@example.test?#old")?
+    url.set_pathname("/ignored")
+    assert url.pathname() == "person@example.test"
+    assert url.href() == "mailto:person@example.test?#old"
+
+    url.set_hash("#new#x\t\n ?é^{}\u{0}%2f%zz `<>\" ")
+    assert url.hash() == "#new#x%20?%C3%A9^{}%00%2f%zz%20%60%3C%3E%22%20"
+    assert url.href() == "mailto:person@example.test?#new#x%20?%C3%A9^{}%00%2f%zz%20%60%3C%3E%22%20"
+    url.set_hash("")
+    assert url.href() == "mailto:person@example.test?"
+}
+
+test "hash setter distinguishes bare delimiters and removes the leading hash before stripping tabs" {
+    let url = URL.new("https://example.test/path?")?
+    url.set_hash("#")
+    assert url.hash() == ""
+    assert url.href() == "https://example.test/path?#"
+    url.set_hash("\t#")
+    assert url.hash() == "##"
+    url.set_hash("\t\r\n")
+    assert url.href() == "https://example.test/path?#"
+    url.set_hash("")
+    assert url.hash() == ""
+    assert url.href() == "https://example.test/path?"
+}
+
+test "pathname and hash setters preserve edits to the live query" {
+    let url = URL.new("https://example.test/old?keep=old&remove=1#old")?
+    url.params.set("keep", "new value")
+    url.set_pathname("/new")
+    assert url.href() == "https://example.test/new?keep=new+value&remove=1#old"
+    url.params.delete("remove")
+    url.set_hash("new")
+    assert url.search() == "?keep=new+value"
+    assert url.href() == "https://example.test/new?keep=new+value#new"
+}

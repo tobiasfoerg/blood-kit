@@ -1,0 +1,279 @@
+namespace web_sys
+
+/// A transferable stream source. No references into an invocation's stack
+/// survive a return to the host. A callback owns only its explicit byte state.
+pub struct ReadableStream {
+    priv invocation: u64 = 0,
+    priv source_id: u64 = 0,
+    priv branch_id: u64 = 0,
+    priv transform_id: u64 = 0,
+    priv exact_length: Option<u64> = .None,
+    priv length_changed: bool = false,
+    priv decode_output: bool = false,
+    priv decoded_length: std.cell.Cell<Option<u64>> = std.cell.Cell.new(.None),
+    priv local: Option<Vec<u8>> = .None,
+    priv cursor: ByteCursor = ByteCursor {},
+    priv text: bool = false,
+    priv branched: std.cell.Cell<bool> = std.cell.Cell.new(false),
+    priv callback: bool = false,
+    priv state: Vec<u8> = [],
+}
+
+/// The host calls pull once per demand. None closes the stream.
+pub fn ReadableStream.new(move state: Vec<u8> = []) -> ReadableStream {
+    ReadableStream { callback: true, source_id: std.sync.next_unique_id(), state: move state }
+}
+
+/// Declare the byte count for a live producer. The host checks it at delivery.
+/// Set it after the final transform or `text_stream()`, which clear earlier
+/// declarations. Copies and tee branches retain it; a local stream always uses
+/// the actual remaining output size.
+pub fn ReadableStream.with_length(move source: ReadableStream, length: u64) -> ReadableStream {
+    if source.local.is_none() {
+        if source.exact_length is .Some(previous) && previous != length {
+            source.length_changed = true
+        }
+        source.exact_length = .Some(length)
+    }
+    source
+}
+
+/// Output bytes, after any decoding or transform, when known.
+pub fn ReadableStream.length(source: ReadableStream) -> Option<u64> {
+    if source.local.is_none() { return source.exact_length }
+    if source.text { return .Some(source.remaining_text_length()) }
+    .Some(source.remaining().len())
+}
+
+/// An unmodified host source can be handed off directly in its own invocation.
+/// Zero denotes the incoming request. Only the host can claim an ID, once.
+pub fn ReadableStream.native_source(source: ReadableStream, invocation: u64) -> Option<u64> {
+    if invocation == 0 || source.invocation != invocation || source.local.is_some() ||
+        source.locked() || source.cursor.used.get() || source.branched.get() ||
+        source.text || source.callback || source.decode_output { return .None }
+    .Some(source.source_id)
+}
+
+/// Declared output length for a live stream, or actual remaining size for a
+/// local stream. Returns `None` for a null body, distinct from an empty body.
+pub fn BufferedBody.stream_length(body: BufferedBody) -> Option<u64> {
+    if body.data is .Some(bytes) { return .Some(bytes.len()) }
+    body.live.length()
+}
+
+/// Transform a live input, decoding text first when supplied by `text_stream`.
+/// Local, generated callback and buffered bodies fail with `UnsupportedStream`.
+/// Clears any earlier length declaration. The final call has an empty input and
+/// done=true so the transform can flush retained bytes.
+pub fn ReadableStream.pipe_through(
+    move source: ReadableStream,
+    move state: Vec<u8> = [],
+) -> ReadableStream fails { BodyError } {
+    if source.invocation == 0 || source.callback { fail .UnsupportedStream }
+    source.callback = true
+    // Equal callback state does not imply shared execution. Copy this token
+    // when teeing a transform; assign separate tokens after a tee.
+    source.transform_id = std.sync.next_unique_id()
+    source.exact_length = .None
+    source.length_changed = false
+    source.state = move state
+    source
+}
+
+fn ReadableStream.active(source: ReadableStream) -> bool {
+    source.invocation != 0 || source.callback || source.local.is_some()
+}
+
+// Copy only the unread local tail. For a nonempty tail whose cursor is already
+// past zero, retain one preceding byte so the nonzero start remains distinct
+// from a fresh stream (initial-BOM stripping applies only at cursor zero).
+// Drained or cancelled local streams copy zero bytes and stay active.
+fn ReadableStream.copy_local(source: ReadableStream) -> (Option<Vec<u8>>, ByteCursor) {
+    let .Some(data) = source.local else {
+        return (.None, ByteCursor { position: std.cell.Cell.new(source.cursor.position.get()) })
+    }
+    let start = source.cursor.position.get()
+    if start == 0 {
+        return (.Some(data.clone()), ByteCursor { position: std.cell.Cell.new(0) })
+    }
+    if start >= data.len() {
+        return (.Some([]), ByteCursor {})
+    }
+    let tail = data[(start - 1)..data.len()].to_vec()
+    (.Some(move tail), ByteCursor { position: std.cell.Cell.new(1) })
+}
+
+fn ReadableStream.copy_source(source: ReadableStream) -> ReadableStream {
+    let (local, cursor) = source.copy_local()
+    ReadableStream {
+        invocation: source.invocation, text: source.text,
+        source_id: source.source_id, branch_id: source.branch_id, decode_output: source.decode_output,
+        transform_id: source.transform_id, exact_length: source.exact_length,
+        local, cursor,
+        branched: std.cell.Cell.new(source.branched.get()),
+        callback: source.callback,
+        length_changed: source.length_changed,
+        state: source.state.clone(),
+    }
+}
+
+fn ReadableStream.tee_branch(source: ReadableStream) -> ReadableStream {
+    source.branched.set(true)
+    let other = source.copy_source()
+    other.branch_id = std.sync.next_unique_id()
+    other
+}
+
+/// The Server can open both branches together, or forward a single branch.
+/// Branches have independent cursors and share a transform identity, so an
+/// upstream callback runs once. Attaching separate transforms after tee
+/// creates independent callbacks even when their state matches.
+pub fn ReadableStream.tee(move source: ReadableStream) -> (ReadableStream, ReadableStream) {
+    let other = source.tee_branch()
+    // Both branches start undisturbed at the parent's current position.
+    source.cursor.used.set(false)
+    (move source, move other)
+}
+
+/// Transfer a live host source; buffered or null bodies fail with
+/// `UnsupportedStream`.
+pub fn BufferedBody.stream(body: BufferedBody) -> ReadableStream fails { BodyError } {
+    body.take_stream(false)?
+}
+
+// The original stream is locked only after validation succeeds.
+fn BufferedBody.take_stream(body: BufferedBody, decode: bool) -> ReadableStream fails { BodyError } {
+    body.check_available()?
+    if !body.live.active() {
+        if !decode { fail .UnsupportedStream }
+        body.disturb()?
+        return ReadableStream {
+            local: .Some(body.buffer().to_vec()), text: true, source_id: std.sync.next_unique_id(),
+        }
+    }
+    body.disturb()?
+    let stream = body.live.copy_source()
+    if decode {
+        stream.exact_length = .None
+        stream.length_changed = false
+        if stream.callback { stream.decode_output = true } else { stream.text = true }
+    }
+    stream
+}
+
+fn ReadableStream.remaining(source: ReadableStream) -> [u8] from { source } {
+    let .Some(data) = source.local else { return b"" }
+    data[source.cursor.position.get()..data.len()]
+}
+
+fn ReadableStream.into_local_bytes(move source: ReadableStream) -> Vec<u8> {
+    let start = source.cursor.position.get()
+    let ReadableStream { local, text, .. } = move source
+    let .Some(data) = move local else { return [] }
+    if !text { return data[start..data.len()].to_vec() }
+    let decoded = if start == 0 {
+        // Only a fresh stream strips its first BOM. Valid UTF-8 keeps the
+        // tightly sized buffer created by take_stream or copy_local.
+        let bytes = std.bytes.Bytes.from_vec(move data)
+        bytes.consume(bom_length(bytes.view_of()))
+        bytes.into_str_lossy()
+    } else {
+        // A tee after a read can start with a literal BOM. Decode only the tail.
+        std.text.from_utf8_lossy(data[start..data.len()])
+    }
+    let out = std.text.into_bytes(move decoded).into_vec()
+    // Keep at most the three spare bytes left by a removed UTF-8 BOM.
+    // Lossy conversion may otherwise retain a much larger growth buffer.
+    if out.cap() - out.len() > 3 { return out.view_of().to_vec() }
+    move out
+}
+
+// Exact byte length of lossy UTF-8 decoding, without allocating. Each malformed
+// maximal subpart decodes to one three-byte replacement character.
+priv fn lossy_utf8_length(bytes: [u8]) -> u64 {
+    let out = bytes.len()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let tail = bytes[pos..bytes.len()]
+        try {
+            std.bytes.validate_utf8(tail)?
+            return out
+        } catch {
+            std.Malformed { at } => {
+                let err = std.num.min(at, tail.len())
+                let bad_start = std.bytes.utf8_rewind_incomplete(tail, err)
+                let bad_end = std.num.max(err, bad_start + 1)
+                out += 3 - (bad_end - bad_start)
+                pos += bad_end
+            }
+        }
+    }
+    out
+}
+
+priv fn ReadableStream.remaining_text_length(source: ReadableStream) -> u64 {
+    let cached = source.decoded_length.get()
+    if cached is .Some(length) { return length }
+    let bytes = source.remaining()
+    let start = if source.cursor.position.get() == 0 { bom_length(bytes) } else { 0 }
+    let length = lossy_utf8_length(bytes[start..bytes.len()])
+    source.decoded_length.set(.Some(length))
+    length
+}
+
+pub linear struct ReadableStreamTextReader {
+    priv source: view ReadableStream,
+}
+
+pub fn ReadableStream.locked(source: ReadableStream) -> bool { source.cursor.lock.get() }
+
+/// Acquire a reader for a local text stream. Release once to preserve unread
+/// text; the first read or cancellation marks it used. Live or callback
+/// streams fail with `LiveBody`; this reader is for local decoded output only.
+pub fn ReadableStream.get_reader(source: ReadableStream) -> ReadableStreamTextReader from { source } fails { BodyError } {
+    if source.local.is_none() { fail .LiveBody }
+    source.cursor.acquire()?
+    ReadableStreamTextReader { source }
+}
+
+pub fn ReadableStreamTextReader.release_lock(move reader: ReadableStreamTextReader) {
+    let ReadableStreamTextReader { source } = move reader
+    source.cursor.lock.set(false)
+}
+
+pub fn ReadableStreamTextReader.read(reader: ReadableStreamTextReader) -> Option<str> {
+    let source = reader.source
+    source.cursor.used.set(true)
+    let bytes = source.remaining()
+    if bytes.is_empty() { return .None }
+    let end = if bytes.len() <= 65536 { bytes.len() } else { std.bytes.utf8_safe_prefix_len(bytes, 65536) }
+    let start = source.cursor.position.get()
+    source.cursor.position.set(start + end)
+    let text = if start == 0 { decode_text(bytes[0..end]) } else { std.text.from_utf8_lossy(bytes[0..end]) }
+    if source.text {
+        let cached = source.decoded_length.get()
+        if cached is .Some(length) {
+            source.decoded_length.set(.Some(length - text.len()))
+        }
+    }
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+priv fn ReadableStream.finish_local(source: ReadableStream, end: u64) {
+    source.cursor.finish(end)
+    if source.text { source.decoded_length.set(.Some(0)) }
+}
+
+/// Discard the remaining text; the reader keeps its lock until release.
+pub fn ReadableStreamTextReader.cancel(reader: ReadableStreamTextReader) {
+    let source = reader.source
+    source.finish_local(source.cursor.position.get() + source.remaining().len())
+}
+
+/// Discard the remaining local text stream and mark it used. Fails `Locked`
+/// while a reader holds the stream and `LiveBody` for live or callback streams.
+pub fn ReadableStream.cancel(source: ReadableStream) fails { BodyError } {
+    if source.locked() { fail .Locked }
+    if source.local.is_none() { fail .LiveBody }
+    source.finish_local(source.cursor.position.get() + source.remaining().len())
+}

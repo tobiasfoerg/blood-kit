@@ -5,7 +5,13 @@ const ignored = [".blood/**", "node_modules/**", "target/**"];
 export default defineConfig({
   fmt: {
     singleQuote: false,
-    ignorePatterns: [...ignored, "**/*.md", "pnpm-lock.yaml", ".release-please-manifest.json"],
+    ignorePatterns: [
+      ...ignored,
+      "pkg/web_sys/host/generated.mjs",
+      "**/*.md",
+      "pnpm-lock.yaml",
+      ".release-please-manifest.json",
+    ],
   },
   lint: { ignorePatterns: ignored },
   staged: {

@@ -1,0 +1,170 @@
+// Adapted from web-platform-tests at 268d47fe0e5c674060fc32e088cf956d754715b0:
+// https://github.com/web-platform-tests/wpt/tree/268d47fe0e5c674060fc32e088cf956d754715b0/encoding
+// Sources: iso-2022-jp-decoder.any.js, textdecoder-eof.any.js,
+// textdecoder-mistakes.any.js, and legacy-mb-schinese/gb18030/gb18030-decoder.any.js.
+// Copyright © web-platform-tests contributors (BSD 3-Clause License).
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+// 1. Redistributions of source code must retain the above copyright notice,
+//    this list of conditions and the following disclaimer.
+// 2. Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+// 3. Neither the name of the copyright holder nor the names of its
+//    contributors may be used to endorse or promote products derived from
+//    this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+namespace web_sys
+
+test "WPT ISO-2022-JP decoder byte vectors" {
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24], "\u{fffd}\u{24}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x50], "\u{fffd}\u{24}P")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x42, 0x50], "P")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x42, 0x1b, 0x28, 0x42, 0x50], "\u{fffd}P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x28, 0x42, 0x50], "PP")?
+    check_multibyte_splits("iso-2022-jp", [0x5c, 0x5d, 0x7e], "\\]~")?
+    check_multibyte_splits("iso-2022-jp", [0x0d, 0x0e, 0x0f, 0x10], "\u{d}\u{fffd}\u{fffd}\u{10}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x4a, 0x5c, 0x5d, 0x7e], "¥]‾")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x4a, 0x0d, 0x0e, 0x0f, 0x10], "\u{d}\u{fffd}\u{fffd}\u{10}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x4a, 0x1b, 0x1b, 0x28, 0x49, 0x50], "\u{fffd}ﾐ")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x50], "ﾐ")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x1b, 0x24, 0x40, 0x50, 0x50], "\u{fffd}佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x1b, 0x50], "\u{fffd}ﾐ")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x1b, 0x24, 0x50], "\u{fffd}､ﾐ")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x50, 0x1b, 0x28, 0x49, 0x50], "ﾐﾐ")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x28, 0x49, 0x0d, 0x0e, 0x0f, 0x10], "\u{fffd}\u{fffd}\u{fffd}\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x50, 0x50], "佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x42, 0x50, 0x50], "佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x42, 0x1b, 0x50, 0x50], "\u{fffd}佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x1b, 0x24, 0x40], "\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x1b, 0x24, 0x40, 0x50, 0x50], "\u{fffd}佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x1b, 0x24, 0x42, 0x50, 0x50], "\u{fffd}佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x1b, 0x24, 0x50, 0x50], "\u{fffd}ば\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x50, 0x1b, 0x24, 0x40, 0x50, 0x50], "\u{fffd}佩")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x20, 0x50], "\u{fffd}\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x1b, 0x24, 0x40, 0x50, 0x20], "\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b], "P\u{fffd}")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x24], "P\u{fffd}\u{24}")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x50], "P\u{fffd}P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x28, 0x42], "P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x28, 0x4a], "P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x28, 0x49], "P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x24, 0x40], "P")?
+    check_multibyte_splits("iso-2022-jp", [0x50, 0x1b, 0x24, 0x42], "P")?
+}
+
+test "WPT GB18030 and GBK decoder byte vectors" {
+    for label in ["gb18030", "gbk"] {
+        check_multibyte_splits(label, [115], "s")?
+        check_multibyte_splits(label, [0x80], "€")?
+        check_multibyte_splits(label, [0xff], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x28], "\u{fffd}(")?
+        check_multibyte_splits(label, [0x81, 0x40], "丂")?
+        check_multibyte_splits(label, [0x81, 0x7e], "亊")?
+        check_multibyte_splits(label, [0x81, 0x7f], "\u{fffd}\u{7f}")?
+        check_multibyte_splits(label, [0x81, 0x80], "亐")?
+        check_multibyte_splits(label, [0x81, 0xfe], "侢")?
+        check_multibyte_splits(label, [0x81, 0xff], "\u{fffd}")?
+        check_multibyte_splits(label, [0xfe, 0x40], "兀")?
+        check_multibyte_splits(label, [0xfe, 0xfe], "\u{e4c5}")?
+        check_multibyte_splits(label, [0xfe, 0xff], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x30], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x30, 0xfe], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x30, 0xff], "\u{fffd}0\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x30, 0xfe, 0x29], "\u{fffd}0\u{fffd})")?
+        check_multibyte_splits(label, [0xfe, 0x39, 0xfe, 0x39], "\u{fffd}")?
+        check_multibyte_splits(label, [0x81, 0x35, 0xf4, 0x36], "Ḿ")?
+        check_multibyte_splits(label, [0x81, 0x35, 0xf4, 0x37], "\u{e7c7}")?
+        check_multibyte_splits(label, [0x81, 0x35, 0xf4, 0x38], "Ṁ")?
+        check_multibyte_splits(label, [0x84, 0x31, 0xa4, 0x39], "\u{ffff}")?
+        check_multibyte_splits(label, [0x84, 0x31, 0xa5, 0x30], "\u{fffd}")?
+        check_multibyte_splits(label, [0x8f, 0x39, 0xfe, 0x39], "\u{fffd}")?
+        check_multibyte_splits(label, [0x90, 0x30, 0x81, 0x30], "\u{10000}")?
+        check_multibyte_splits(label, [0xe3, 0x32, 0x9a, 0x35], "\u{10ffff}")?
+        check_multibyte_splits(label, [0xe3, 0x32, 0x9a, 0x36], "\u{fffd}")?
+        check_multibyte_splits(label, [0x83, 0x36, 0xc8, 0x30], "\u{e7c8}")?
+        check_multibyte_splits(label, [0xa1, 0xad], "…")?
+        check_multibyte_splits(label, [0xa1, 0xab], "～")?
+        check_multibyte_splits(label, [0xa3, 0xa0], "　")?
+        check_multibyte_splits(label, [0xa6, 0xd9], "︐")?
+        check_multibyte_splits(label, [0xa6, 0xda], "︒")?
+        check_multibyte_splits(label, [0xa6, 0xdb], "︑")?
+        check_multibyte_splits(label, [0xa6, 0xdc], "︓")?
+        check_multibyte_splits(label, [0xa6, 0xdd], "︔")?
+        check_multibyte_splits(label, [0xa6, 0xde], "︕")?
+        check_multibyte_splits(label, [0xa6, 0xdf], "︖")?
+        check_multibyte_splits(label, [0xa6, 0xec], "︗")?
+        check_multibyte_splits(label, [0xa6, 0xed], "︘")?
+        check_multibyte_splits(label, [0xa6, 0xf3], "︙")?
+        check_multibyte_splits(label, [0xfe, 0x59], "龴")?
+        check_multibyte_splits(label, [0xfe, 0x61], "龵")?
+        check_multibyte_splits(label, [0xfe, 0x66], "龶")?
+        check_multibyte_splits(label, [0xfe, 0x67], "龷")?
+        check_multibyte_splits(label, [0xfe, 0x6d], "龸")?
+        check_multibyte_splits(label, [0xfe, 0x7e], "龹")?
+        check_multibyte_splits(label, [0xfe, 0x90], "龺")?
+        check_multibyte_splits(label, [0xfe, 0xa0], "龻")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x90, 0x37], "龴")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x90, 0x38], "龵")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x90, 0x39], "龶")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x91, 0x30], "龷")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x91, 0x31], "龸")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x91, 0x32], "龹")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x91, 0x33], "龺")?
+        check_multibyte_splits(label, [0x82, 0x35, 0x91, 0x34], "龻")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x82, 0x36], "︐")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x82, 0x37], "︑")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x82, 0x38], "︒")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x82, 0x39], "︓")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x30], "︔")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x31], "︕")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x32], "︖")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x33], "︗")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x34], "︘")?
+        check_multibyte_splits(label, [0x84, 0x31, 0x83, 0x35], "︙")?
+    }
+}
+
+test "WPT ISO-2022-JP resets mode on a final chunk or empty flush" {
+    for fatal in [false, true] {
+        let d = TextDecoder.new("iso-2022-jp", TextDecoderOptions { fatal })?
+        assert d.decode([0x1b, 0x28], true)? == ""
+        assert d.decode([0x49, 0x21])? == "｡"
+        assert d.decode([0x21])? == "!"
+        assert d.decode([0x1b, 0x28, 0x49], true)? == ""
+        assert d.decode()? == ""
+        assert d.decode([0x21])? == "!"
+    }
+}
+
+test "WPT multibyte EOF, replacement and JIS0212 reset vectors" {
+    check_multibyte_splits("big5", [0x81, 0x40], "�@")?
+    check_multibyte_splits("big5", [0x81, 0x81], "�")?
+    check_multibyte_splits("big5", [0x87, 0x87, 0x40], "�@")?
+    check_multibyte_splits("shift_jis", [0x85, 0x85], "�")?
+    check_multibyte_splits("shift_jis", [0x81, 0x87], "∞")?
+    check_multibyte_splits("euc-kr", [0x81, 0x41], "갂")?
+    check_multibyte_splits("euc-jp", [0x8f, 0xa2, 0xaf, 0xa1, 0xa1], "˘\u{3000}")?
+    check_multibyte_splits("euc-jp", [0x8f, 0xa2, 0x20, 0xa1, 0xa1], "� \u{3000}")?
+    check_multibyte_splits("euc-jp", [0x8f, 0xa2, 0xa0, 0xa1, 0xa1], "�\u{3000}")?
+    for label in ["gbk", "gb18030"] {
+        let fatal = TextDecoder.new(label, TextDecoderOptions { fatal: true })?
+        assert fatal.decode([0x84, 0x31, 0xa4, 0x37])? == "�"
+        assert (try fatal.decode([0x84, 0x31, 0xa5, 0x30])).err() is .Some(.InvalidData)
+    }
+}

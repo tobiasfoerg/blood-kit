@@ -14,4 +14,5 @@ example `fix(glass): restore keyboard focus`.
 Run `blood pkg fetch` before staging Blood changes. The hook runs Blood
 0.0.30 check and lint offline against staged source paths. Manifest changes
 trigger workspace checks. Keep running the [full native checks](../README.md#check-bloods)
-separately. Neither package requires Node or pnpm at runtime.
+separately. Native packages require neither Node nor pnpm at runtime. Check generated
+Web bindings with `node pkg/web_sys/scripts/generate.mjs --check`.

@@ -1,0 +1,9 @@
+Package {
+    name: "web_sys_bench"
+    ffi: Ffi {}
+    entry: "web_sys_bench.main"
+    deps: [
+        Dep { name: "deltick", allow_ffi: true }
+        Dep { name: "web_sys", caps: [] }
+    ]
+}

@@ -15,7 +15,7 @@ def registry:
   | require(type == "object" and length > 0; "empty registry")
   | keys as $names
   | require(all(to_entries[];
-      (.key | test("\\A[a-z][a-z0-9-]*\\z")) and
+      (.key | test("\\A[a-z][a-z0-9_-]*\\z")) and
       (.value |
         (keys - ["paths","depends","inherits"] == []) and
         (if has("inherits") then (.inherits|type == "boolean") else true end) and

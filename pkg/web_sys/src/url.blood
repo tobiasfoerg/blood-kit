@@ -1,0 +1,302 @@
+namespace web_sys
+
+/// The URL owns its live query list. Mutate it directly with `url.params.set(...)`.
+pub struct URL {
+    priv inner: std.url.Url,
+    priv authority: bool,
+    /// Live query list; mutations update `search()` and `href()` immediately.
+    /// Reads preserve the original query spelling until the first list update.
+    pub params: URLSearchParams,
+}
+
+/// Parses `input`, resolving it against `base` when supplied.
+pub fn URL.new(input: str, base: Option<str> = .None) -> URL fails { std.Malformed } {
+    let parsed = url_parse_with_base(input, base)?
+    let authority = parsed.text.starts_with("${parsed.scheme}://")
+    let params = match parsed.query {
+        .Some(query) => query_list(query),
+        .None => URLSearchParams.new(),
+    }
+    parsed.query = .None
+    let url = URL { inner: move parsed, authority, params: move params }
+    url.refresh()
+    url
+}
+
+priv fn url_parse_with_base(input: str, base: Option<str>) -> std.url.Url fails { std.Malformed } {
+    match base {
+        .None => parse_url(input)?,
+        .Some(base_url) => {
+            let parsed_base = parse_url(base_url)?
+            if url_has_plain_absolute_authority(input) { return parse_url(input)? }
+            let resolved = parsed_base.resolve(input)?
+            url_idna_validate_authority(input, resolved, parsed_base.scheme)?
+            resolved
+        },
+    }
+}
+
+// Literal HTTP(S) slashes enter the same authority state with or without a
+// base. Use std.url.parse's fast path for plain domains followed by a path;
+// leave credentials, ports, IP literals and non-ASCII authorities to resolve.
+// Requiring a leading letter in every label also excludes numeric final labels.
+fn url_has_plain_absolute_authority(input: str) -> bool {
+    let start: u64 = if input.starts_with("https://") { 8 }
+        else if input.starts_with("http://") { 7 }
+        else { return false }
+    let bytes: [u8] = input
+    let label_start = true
+    for i in start..input.len() {
+        let b = bytes[i]
+        if b == '/' { return !label_start }
+        if b >= 'a' && b <= 'z' {
+            label_start = false
+        } else if label_start {
+            return false
+        } else if b == '.' {
+            label_start = true
+        } else if (b < '0' || b > '9') && b != '-' {
+            return false
+        }
+    }
+    false
+}
+
+// Shared by the URL and Fetch constructors.
+pub fn parse_url(input: str) -> std.url.Url fails { std.Malformed } {
+    if input.len() >= 1024 {
+        if url_idna_parse_long_http(input) is .Some(parsed) { return parsed }
+    }
+    let parsed = std.url.parse(input)?
+    url_idna_validate_authority(input, parsed, "")?
+    parsed
+}
+
+fn url_special(scheme: str) -> bool {
+    match scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" | "file" => true,
+        _ => false,
+    }
+}
+
+fn url_strip_tabs(value: str) -> str {
+    value.replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+fn URL.has_authority(url: URL) -> bool { url.authority || !url.inner.host.is_empty() }
+
+fn URL.opaque_path(url: URL) -> bool {
+    !url.has_authority() && !url.inner.path.starts_with("/")
+}
+
+// Cache only the part before '?' and '#'. The URL serializer distinguishes
+// a missing authority from an empty host, even for paths beginning with //.
+fn URL.refresh(mut url: URL) {
+    let prefix = url.protocol()
+    if url.has_authority() {
+        url.authority = true
+        prefix.push("//")
+        if !url.inner.userinfo.is_empty() {
+            prefix.push(url.inner.userinfo)
+            prefix.push("@")
+        }
+        prefix.push(url.host())
+    } else if url.inner.path.starts_with("//") {
+        prefix.push("/.")
+    }
+    prefix.push(url.inner.path)
+    url.inner.text = move prefix
+}
+
+/// Replacing href requires an absolute URL. A failed parse leaves the URL intact.
+pub fn URL.set_href(mut url: URL, value: str) fails { std.Malformed } {
+    let next = URL.new(value)?
+    url = move next
+}
+
+/// Parses `input`, returning `.None` for invalid input or base.
+pub fn URL.parse(input: str, base: Option<str> = .None) -> Option<URL> {
+    (try URL.new(input, base)).ok()
+}
+
+/// Whether `input` parses against `base`.
+pub fn URL.can_parse(input: str, base: Option<str> = .None) -> bool {
+    (try url_parse_with_base(input, base)).is_ok()
+}
+
+/// Canonical serialized URL.
+pub fn URL.href(url: URL) -> str {
+    let out = url.inner.text.clone()
+    if url.params.original is .Some(query) {
+        out.push("?")
+        out.push(query)
+    } else if url.params.size() > 0 {
+        out.push("?")
+        out.push(url.params.to_string())
+    }
+    if url.inner.fragment is .Some(fragment) {
+        out.push("#")
+        out.push(fragment)
+    }
+    out
+}
+
+/// The URL stringifier returns the same serialized value as href.
+pub fn URL.to_string(url: URL) -> str { url.href() }
+
+/// Serialized origin, or `"null"` for an opaque origin.
+pub fn URL.origin(url: URL) -> str { url.inner.origin() }
+
+/// Scheme followed by `:`.
+pub fn URL.protocol(url: URL) -> str { "${url.inner.scheme}:" }
+
+/// Percent-encoded username.
+pub fn URL.username(url: URL) -> str { url.inner.username().clone() }
+
+/// Percent-encoded password.
+pub fn URL.password(url: URL) -> str { url.inner.password().clone() }
+
+/// Serialized host, including brackets for IPv6 literals.
+pub fn URL.hostname(url: URL) -> str { url.inner.host.clone() }
+
+/// Serialized host plus a non-default port when present.
+pub fn URL.host(url: URL) -> str {
+    match url.inner.port {
+        .Some(port) => "${url.inner.host}:${port}",
+        .None => url.inner.host.clone(),
+    }
+}
+
+/// Non-default port, or the empty string when absent.
+pub fn URL.port(url: URL) -> str {
+    match url.inner.port {
+        .Some(port) => "${port}",
+        .None => "",
+    }
+}
+
+/// Serialized URL path.
+pub fn URL.pathname(url: URL) -> str { url.inner.path.clone() }
+
+/// `?` plus query, or the empty string for an absent or empty query.
+pub fn URL.search(url: URL) -> str {
+    match url.params.original {
+        .Some(query) => if query.is_empty() { "" } else { "?${query}" },
+        .None => if url.params.size() == 0 { "" } else { "?${url.params.to_string()}" },
+    }
+}
+
+/// `#` plus fragment, or the empty string for an absent or empty fragment.
+pub fn URL.hash(url: URL) -> str {
+    match url.inner.fragment {
+        .Some(fragment) => if fragment.is_empty() { "" } else { "#${fragment}" },
+        .None => "",
+    }
+}
+
+/// Borrow the current list for reads. Use `url.params` for exclusive mutation.
+pub fn URL.search_params(url: URL) -> view URLSearchParams { url.params }
+
+priv fn query_list(query: str) -> URLSearchParams {
+    URLSearchParams { pairs: parse_form_pairs(query), original: .Some(query.clone()) }
+}
+
+/// Query state override: only a leading '?' is a delimiter; '#' is data.
+/// A bare `"?"` retains a trailing delimiter in `href()`; `""` removes it.
+pub fn URL.set_search(mut url: URL, value: str) {
+    if value.is_empty() {
+        url.params = URLSearchParams.new()
+        return
+    }
+    let start: u64 = if value.starts_with("?") { 1 } else { 0 }
+    let set: UrlEncodeSet = if url_special(url.inner.scheme) { .SpecialQuery } else { .Query }
+    url.params = query_list(encode_url_part(value[start..value.len()], set))
+}
+
+@derive(Copy)
+enum UrlEncodeSet { Query, SpecialQuery, Fragment, Userinfo }
+
+priv const URL_COMMON_STOPS: std.bytes.ByteSet =
+    std.bytes.ByteSet.range(127, 255).union(std.bytes.ByteSet.ascii_ctrl_or(b" \"<>"))
+priv const URL_QUERY_STOPS: std.bytes.ByteSet = URL_COMMON_STOPS.union(std.bytes.ByteSet.of(b"#"))
+priv const URL_SPECIAL_QUERY_STOPS: std.bytes.ByteSet = URL_COMMON_STOPS.union(std.bytes.ByteSet.of(b"#'"))
+priv const URL_FRAGMENT_STOPS: std.bytes.ByteSet = URL_COMMON_STOPS.union(std.bytes.ByteSet.of(b"`"))
+
+fn encode_url_part(value: str, set: UrlEncodeSet) -> str {
+    let len = value.len()
+    if len < 32 { return encode_url_part_scalar(value, set, 0) }
+    let stops = match set {
+        .Query => URL_QUERY_STOPS,
+        .SpecialQuery => URL_SPECIAL_QUERY_STOPS,
+        .Fragment => URL_FRAGMENT_STOPS,
+        .Userinfo => return encode_url_part_scalar(value, set, 0),
+    }
+    let bytes: [u8] = value
+    let start = stops.find_first(bytes, 0) ?? len
+    if start == len {
+        let unchanged = std.text.Builder.from_str(value)
+        return unchanged.finish()
+    }
+    // Sample past the first few stops. Short tails and dense input keep
+    // the scalar path without restarting the scanner throughout the tail.
+    if len - start < 128 || stops.find_first(bytes[start + 32..start + 48], 0).is_some() {
+        return encode_url_part_scalar(value, set, start)
+    }
+    encode_url_part_runs(value, set, stops, start)
+}
+
+@inline(always)
+priv fn encode_url_part_scalar(value: str, set: UrlEncodeSet, start: u64) -> str {
+    let len = value.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    if start > 0 { out.push_str_range(value, 0, start) }
+    encode_url_part_range(mut out, value, set, start, len)
+    out.into_str_lossy()
+}
+
+priv fn encode_url_part_runs(value: str, set: UrlEncodeSet, stops: std.bytes.ByteSet, start: u64) -> str {
+    let len = value.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    if start > 0 { out.push_str_range(value, 0, start) }
+    encode_url_part_range(mut out, value, set, start, start + 1)
+    let at = start + 1
+    while at < len {
+        let stop = stops.find_first(value, at) ?? len
+        let clean = stop - at
+        if clean > 0 { out.push_str_range(value, at, clean) }
+        if stop == len { break }
+        // Nearby stops indicate dense input. Use a scalar batch rather than
+        // restarting the scan for each escape or stripped byte.
+        let end = stop + if clean < 16 { std.num.min(128, len - stop) } else { 1 }
+        encode_url_part_range(mut out, value, set, stop, end)
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+// Query and fragment state overrides skip tabs and newlines. Credential
+// setters encode them instead. Existing percent escapes pass through unchanged.
+@inline(always)
+priv fn encode_url_part_range(mut out: std.bytes.Bytes, value: str, set: UrlEncodeSet, start: u64, end: u64) {
+    for i in start..end {
+        let b = value.byte(i)
+        if !(set is .Userinfo) && (b == '\t' || b == '\n' || b == '\r') { continue }
+        let extra = match set {
+            .Query => b == '#',
+            .SpecialQuery => b == '#' || b == 39,
+            .Fragment => b == '`',
+            .Userinfo => match b {
+                '#' | '/' | ':' | ';' | '=' | '?' | '@' | '[' | '\\' | ']'
+                | '^' | '`' | '{' | '|' | '}' => true,
+                _ => false,
+            },
+        }
+        if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || extra {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}

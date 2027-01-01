@@ -1,0 +1,154 @@
+namespace web_sys
+
+@derive(Copy)
+pub struct TextDecoderOptions {
+    pub fatal: bool = false,
+    pub ignore_bom: bool = false,
+}
+
+@derive(Copy, std.Eq)
+pub enum TextDecoderError { UnsupportedEncoding, InvalidData }
+
+/// Incremental decoder. Its state owns any bytes carried across chunks.
+@derive(Copy)
+pub struct TextDecoder {
+    priv encoding_id: Encoding,
+    priv options: TextDecoderOptions,
+    priv bom_seen: bool = false,
+    priv pending: [u8; 4] = [0; 4],
+    priv count: u64 = 0,
+    priv utf16: Utf16State = Utf16State {},
+    priv multibyte: MultibyteState = MultibyteState {},
+}
+
+/// Accepts Encoding Standard labels for decoding, except replacement.
+pub fn TextDecoder.new(
+    label: str = "utf-8",
+    options: TextDecoderOptions = TextDecoderOptions {},
+) -> TextDecoder fails { TextDecoderError } {
+    let .Some(encoding_id) = encoding_for_label(label) else { fail .UnsupportedEncoding }
+    // The replacement encoding is never a valid TextDecoder encoding.
+    if encoding_id is .Replacement { fail .UnsupportedEncoding }
+    TextDecoder { encoding_id, options }
+}
+
+pub fn TextDecoder.encoding(decoder: TextDecoder) -> str { encoding_name(decoder.encoding_id) }
+pub fn TextDecoder.fatal(decoder: TextDecoder) -> bool { decoder.options.fatal }
+pub fn TextDecoder.ignore_bom(decoder: TextDecoder) -> bool { decoder.options.ignore_bom }
+
+priv fn bom_length(input: [u8]) -> u64 {
+    if input.len() >= 3 && input[0] == 0xef && input[1] == 0xbb && input[2] == 0xbf { 3 }
+    else { 0 }
+}
+
+// Fetch and File API one-shot reads use the same default BOM and error policy.
+fn decode_text(input: [u8]) -> str {
+    std.text.from_utf8_lossy(input[bom_length(input)..input.len()])
+}
+
+priv fn decode_utf8_part(mut decoder: TextDecoder, input: [u8], stream: bool) -> str fails { TextDecoderError } {
+    let end = if stream { std.bytes.utf8_safe_prefix_len(input, input.len()) } else { input.len() }
+    decoder.count = input.len() - end
+    for i in 0..decoder.count { decoder.pending[i] = input[end + i] }
+    if end == 0 { return "" }
+    let start = if !decoder.bom_seen && !decoder.ignore_bom() { bom_length(input) } else { 0 }
+    decoder.bom_seen = true
+    if decoder.fatal() {
+        return std.text.from_utf8_slice(input[start..end]) catch { _ => fail .InvalidData }
+    }
+    std.text.from_utf8_lossy(input[start..end])
+}
+
+priv fn decode_utf8(mut decoder: TextDecoder, input: [u8], stream: bool) -> str fails { TextDecoderError } {
+    let at = 0
+    let output = ""
+    if decoder.count != 0 {
+        // Join only the leading continuation bytes, never the entire chunk.
+        // A non-continuation forces the previous prefix to finish now.
+        let prefix = decoder.pending
+        let n = decoder.count
+        while n < 4 && at < input.len() && (input[at] & 0xc0) == 0x80 {
+            prefix[n] = input[at]
+            n += 1
+            at += 1
+        }
+        output = decode_utf8_part(mut decoder, prefix[0..n], stream && at == input.len())?
+    }
+    if at < input.len() {
+        let rest = decode_utf8_part(mut decoder, input[at..input.len()], stream)?
+        if output.is_empty() { output = move rest }
+        else { output.push(rest) }
+    }
+    output
+}
+
+priv fn append_decode_error(mut output: str, fatal: bool) fails { TextDecoderError } {
+    if fatal { fail .InvalidData }
+    output.push("�")
+}
+
+priv fn reset_text_decoder(mut decoder: TextDecoder) {
+    decoder.bom_seen = false
+    decoder.count = 0
+    decoder.utf16 = Utf16State {}
+    decoder.multibyte = MultibyteState {}
+}
+
+priv fn iso_2022_jp_ascii_chunk(mut state: MultibyteState, input: [u8]) -> Option<str> {
+    // ASCII mode excludes pending escapes and trail bytes. Leave short
+    // chunks to the scalar decoder.
+    let n = input.len()
+    if n < 16 || !(state.decoder_state is .Ascii) { return .None }
+    // ESC changes state; SO and SI are errors even in ASCII mode.
+    if std.bytes.find_byte3(input, 0, n, 0x1b, 0x0e, 0x0f) != n { return .None }
+    let .Ok(text) = try std.bytes.to_str_ascii(input) else { return .None }
+    // Each emitted byte clears the flag used to detect consecutive shifts.
+    state.output_seen = false
+    .Some(text)
+}
+
+// Copy an ASCII-only chunk when the encoding maps ASCII directly and has no
+// pending prefix. A pending multibyte prefix may consume ASCII as a trail
+// byte or replay it after an error.
+priv fn ascii_chunk(mut decoder: TextDecoder, input: [u8]) -> Option<str> {
+    if input.is_empty() || input[0] >= 0x80 { return .None }
+    let eligible = match decoder.encoding_id {
+        .Ibm866 | .Iso88592 | .Iso88593 | .Iso88594 | .Iso88595 | .Iso88596 |
+        .Iso88597 | .Iso88598 | .Iso88598I | .Iso885910 | .Iso885913 | .Iso885914 |
+        .Iso885915 | .Iso885916 | .Koi8R | .Koi8U | .Macintosh | .Windows874 |
+        .Windows1250 | .Windows1251 | .Windows1252 | .Windows1253 | .Windows1254 |
+        .Windows1255 | .Windows1256 | .Windows1257 | .Windows1258 | .MacCyrillic |
+        .UserDefined => true,
+        .Gbk | .Gb18030 | .Big5 | .EucJp | .ShiftJis | .EucKr =>
+            decoder.multibyte.leading == 0 && decoder.multibyte.first == 0,
+        .Iso2022Jp => return iso_2022_jp_ascii_chunk(mut decoder.multibyte, input),
+        _ => false,
+    }
+    if !eligible { return .None }
+    if (try std.bytes.to_str_ascii(input)) is .Ok(ascii) { .Some(ascii) } else { .None }
+}
+
+/// Set `stream` on intermediate chunks. Calling `decode()` with no input
+/// flushes any incomplete scalar. Both a flush and a fatal error reset state.
+pub fn TextDecoder.decode(
+    mut decoder: TextDecoder, input: [u8] = b"", stream: bool = false,
+) -> str fails { TextDecoderError } {
+    errdefer { reset_text_decoder(mut decoder) }
+    let fatal = decoder.fatal()
+    let output = match ascii_chunk(mut decoder, input) {
+        .Some(text) => text,
+        .None => match decoder.encoding_id {
+            .Utf8 => decode_utf8(mut decoder, input, stream)?,
+            .Utf16Le | .Utf16Be => decode_utf16(mut decoder, input, stream)?,
+            .UserDefined => decode_user_defined(input),
+            .Replacement => fail .UnsupportedEncoding,
+            .ShiftJis => decode_shift_jis(mut decoder, input, stream)?,
+            .Gbk | .Gb18030 | .Big5 | .EucJp | .EucKr =>
+                decode_multibyte(mut decoder, input, stream, true)?,
+            .Iso2022Jp => decode_multibyte(mut decoder, input, stream)?,
+            encoding => decode_single_byte(encoding, input, fatal)?,
+        },
+    }
+    if !stream { reset_text_decoder(mut decoder) }
+    output
+}

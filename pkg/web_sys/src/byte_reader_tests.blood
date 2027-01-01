@@ -1,0 +1,252 @@
+namespace web_sys
+
+priv fn reader_error(body: BufferedBody) -> Option<BodyError> {
+    let reader = body.get_reader() catch { err => return .Some(err) }
+    reader.release_lock()
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_into(reader: ReadableStreamBYOBReader, mut dst: [u8]) -> u64 fails { BYOBError } {
+    reader.read(mut dst)?
+}
+
+test "a reader locks the body before disturbing it" {
+    let res = Response.new(.Text("abc"))?
+    let reader = res.body().get_reader()?
+    assert res.body().locked()
+    assert reader_error(res.body()) is .Some(.Locked)
+    assert !res.body_used()
+    assert (try res.text()).err() is .Some(.Locked)
+    assert (try res.try_clone()).err() is .Some(.Locked)
+    assert reader.read() == .Some([97, 98, 99])
+    assert res.body_used()
+    assert reader.read().is_none()
+    reader.release_lock()
+    assert !res.body().locked()
+    assert (try res.bytes()).err() is .Some(.Used)
+}
+
+test "releasing an unread reader restores cloning, transfer and whole reads" {
+    let req = Request.new("https://example.org/", RequestInit { method: .Some("POST"), body: .Text("abc") })?
+    let reader = req.body().get_reader()?
+    assert (try req.body().cancel()) is .Err(.Locked)
+    assert (try Request.new(req)).err() is .Some(.BodyUsed)
+    assert !req.body_used()
+    reader.release_lock()
+    let copy = req.try_clone()?
+    let next = Request.new(req)?
+    assert next.text()? == "abc"
+    assert copy.text()? == "abc"
+    assert req.body().locked() && copy.body().locked()
+    assert reader_error(req.body()) is .Some(.Locked)
+    assert reader_error(copy.body()) is .Some(.Locked)
+    assert (try req.body().cancel()) is .Err(.Locked)
+    assert (try copy.body().cancel()) is .Err(.Locked)
+    let invalid = Response.new(.Text("oops"))?
+    assert (try invalid.read_json()).err() is .Some(.InvalidJson)
+    assert invalid.body_used() && invalid.body().locked()
+    assert reader_error(invalid.body()) is .Some(.Locked)
+}
+
+priv fn byob_error(body: BufferedBody) -> Option<BodyError> {
+    let reader = body.get_byob_reader() catch { err => return .Some(err) }
+    reader.release_lock()
+    .None
+}
+
+test "inherited proxy and its clone have default controllers, original stays locked" {
+    let req = Request.new("https://example.org/", RequestInit { method: .Some("POST"), body: .Text("abc") })?
+    let proxy = Request.new(req)?
+    let copy = proxy.try_clone()?
+    assert req.body().locked()
+    assert byob_error(req.body()) is .Some(.Locked)
+    assert byob_error(proxy.body()) is .Some(.UnsupportedStream)
+    assert byob_error(copy.body()) is .Some(.UnsupportedStream)
+    assert !copy.body_used() && !proxy.body_used()
+    assert proxy.text()? == "abc"
+    assert copy.text()? == "abc"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn borrow_blob(blob: Blob) -> ReadableByteStream from { blob } { blob.stream() }
+
+priv fn branch_byob_error(branch: ReadableByteStream) -> Option<BodyError> {
+    let reader = branch.get_byob_reader() catch { err => return .Some(err) }
+    reader.release_lock()
+    .None
+}
+
+test "proxy reader locks take precedence over BYOB eligibility through cancellation" {
+    let req = Request.new("https://example.org/", RequestInit { method: .Some("POST"), body: .Text("abc") })?
+    let proxy = Request.new(req)?
+    let copy = proxy.try_clone()?
+    let reader = proxy.body().get_reader()?
+    assert byob_error(proxy.body()) is .Some(.Locked)
+    assert !proxy.body_used()
+    reader.cancel()
+    assert byob_error(proxy.body()) is .Some(.Locked)
+    assert (try proxy.try_clone()).err() is .Some(.Used)
+    reader.release_lock()
+    assert byob_error(proxy.body()) is .Some(.UnsupportedStream)
+    let closed = proxy.body().get_reader()?
+    assert closed.read().is_none()
+    closed.release_lock()
+
+    let branches = copy.body().tee()?
+    let left = branches.0.get_reader()?
+    assert branch_byob_error(branches.0) is .Some(.Locked)
+    left.cancel()
+    assert branch_byob_error(branches.0) is .Some(.Locked)
+    left.release_lock()
+    assert branch_byob_error(branches.0) is .Some(.UnsupportedStream)
+    assert !branches.0.locked()
+    let right = branches.1.get_reader()?
+    assert right.read() == .Some([97, 98, 99])
+    right.release_lock()
+}
+
+test "borrowed byte branches read independently after partial BYOB read and sibling cancel" {
+    let blob = Blob.new([65, 66, 67, 68])
+    let stream = borrow_blob(blob)
+    let initial = stream.get_byob_reader()?
+    let first: [u8; 1] = [0]
+    assert (try initial.read(mut first)) is .Ok(1)
+    initial.release_lock()
+    let branches = stream.tee()?
+    assert stream.locked()
+    assert (try stream.cancel()) is .Err(.Locked)
+    let left = branches.0.get_byob_reader()?
+    let dst: [u8; 2] = [0; 2]
+    assert (try left.read(mut dst)) is .Ok(2)
+    assert dst == [66, 67]
+    left.cancel()
+    left.release_lock()
+    let right = branches.1.get_reader()?
+    assert right.read() == .Some([66, 67, 68])
+    assert right.read().is_none()
+    right.release_lock()
+    assert blob.bytes() == [65, 66, 67, 68]
+}
+
+test "body tee locks its source and each branch retains its own cursor" {
+    let res = Response.new(.Bytes([0, 255, 67]))?
+    let branches = res.body().tee()?
+    assert res.body().locked() && res.body_used()
+    let first = branches.0.get_reader()?
+    assert first.read() == .Some([0, 255, 67])
+    first.release_lock()
+    let second = branches.1.get_reader()?
+    assert second.read() == .Some([0, 255, 67])
+    second.release_lock()
+}
+
+test "the cursor survives release across a split UTF-8 scalar and clones stay independent" {
+    let bytes = Vec.zeroed_u8(65535)
+    bytes.push(0xe2)
+    bytes.push(0x82)
+    bytes.push(0xac)
+    let response = Response.new(.Bytes(move bytes))?
+    let copy = response.try_clone()?
+    let first = response.body().get_reader()?
+    let chunk = first.read() ?? []
+    first.release_lock()
+    assert chunk.len() == 65536
+    assert chunk[65535] == 0xe2
+    assert (try response.try_clone()).err() is .Some(.Used)
+    assert (try response.text()).err() is .Some(.Used)
+    let next = response.body().get_reader()?
+    assert next.read() == .Some([0x82, 0xac])
+    assert next.read().is_none()
+    next.release_lock()
+    assert copy.bytes()?.len() == 65538
+}
+
+test "byte stream cancellation closes both reader modes without unlocking" {
+    let response = Response.new(.Text("abc"))?
+    let copy = response.try_clone()?
+    let reader = response.body().get_reader()?
+    reader.cancel()
+    reader.cancel()
+    assert response.body().locked()
+    assert reader.read().is_none()
+    reader.release_lock()
+    assert response.body_used()
+    response.body().cancel()?
+    let next = response.body().get_byob_reader()?
+    defer next.release_lock()
+    let dst: [u8; 1] = [9]
+    assert next.read(mut dst)? == 0
+    assert dst[0] == 9
+    assert copy.text()? == "abc"
+}
+
+test "BYOB validates before disturbing and preserves the unused tail on short reads" {
+    let response = Response.new(.Text("abcde"))?
+    let reader = response.body().get_byob_reader()?
+    defer reader.release_lock()
+    assert reader_error(response.body()) is .Some(.Locked)
+    let buf: [u8; 3] = [9; 3]
+    let empty: Vec<u8> = []
+    assert (try reader.read(mut empty)) is .Err(.EmptyView)
+    assert (try reader.read(mut buf, 0)) is .Err(.InvalidMinimum)
+    assert (try reader.read(mut buf, 4)) is .Err(.InvalidMinimum)
+    assert !response.body_used()
+    assert reader.read(mut buf, 3)? == 3
+    assert response.body_used()
+    assert buf == [97, 98, 99]
+    assert reader.read(mut buf, 3)? == 2
+    assert buf == [100, 101, 99]
+    assert read_into(reader, mut buf)? == 0
+}
+
+test "Blob and File streams have independent positions and cancellation" {
+    let blob = Blob.new([0, 0xff, 3])
+    let stream = blob.stream()
+    let other = blob.stream()
+    let reader = stream.get_byob_reader()?
+    let dst: [u8; 1] = [0]
+    assert (try reader.read(mut dst)) is .Ok(1)
+    reader.release_lock()
+    let tail = stream.get_reader()?
+    assert tail.read() == .Some([255, 3])
+    tail.release_lock()
+    other.cancel()?
+    let closed = other.get_reader()?
+    assert closed.read().is_none()
+    closed.release_lock()
+    assert blob.bytes() == [0, 255, 3]
+    let file = provide { TestFileClock } { File.new(blob.bytes(), "f") }
+    let source = file.stream()
+    let byob = source.get_byob_reader()?
+    byob.cancel()
+    assert (try byob.read(mut dst)) is .Ok(0)
+    byob.release_lock()
+    assert file.bytes() == blob.bytes()
+}
+
+test "empty buffered input becomes disturbed on its first EOF read" {
+    let response = Response.new(.Bytes([]))?
+    let reader = response.body().get_reader()?
+    assert !response.body_used()
+    assert reader.read().is_none()
+    assert response.body_used()
+    reader.release_lock()
+    let null = Response.new()?
+    assert reader_error(null.body()) is .Some(.UnsupportedStream)
+    assert (try null.body().cancel()) is .Err(.UnsupportedStream)
+    assert !null.body_used()
+    let incoming = Response.new(.Stream(ReadableStream { invocation: 1 }))?
+    assert reader_error(incoming.body()) is .Some(.LiveBody)
+    assert (try incoming.body().cancel()) is .Err(.LiveBody)
+    assert incoming.stream()?.invocation == 1
+}
+
+test "a BYOB read uses caller storage even when the source spans multiple default chunks" {
+    let res = Response.new(.Bytes(Vec.zeroed_u8(150000)))?
+    let reader = res.body().get_byob_reader()?
+    defer reader.release_lock()
+    let dst: [u8; 2] = [3, 4]
+    assert read_into(reader, mut dst)? == 2
+    assert dst == [0, 0]
+}

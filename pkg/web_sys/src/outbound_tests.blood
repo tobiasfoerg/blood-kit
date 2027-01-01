@@ -1,0 +1,128 @@
+namespace web_sys
+
+test "multipart response keeps quoted boundary case and rejects invalid delimiters" {
+    let bytes = "--Part, A\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nok\r\n--Part, A--"
+    let valid = Response.new(.Text(bytes), ResponseInit {
+        headers: Headers.new([("Content-Type", "multipart/form-data; boundary=\"Part, A\"")])?,
+    })?
+    assert provide { TestFileClock } { valid.form_data()?.has("x") }
+    let long = "12345678901234567890123456789012345678901234567890123456789012345678901"
+    for boundary in ["invalid@", "trailing ", long] {
+        let body = "--$boundary\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nok\r\n--$boundary--"
+        let reply = Response.new(.Text(body.clone()), ResponseInit {
+            headers: Headers.new([("Content-Type", "multipart/form-data; boundary=\"$boundary\"")])?,
+        })?
+        let copy = reply.try_clone()?
+        let err = provide { TestFileClock } { (try reply.form_data()).err() }
+        assert err is .Some(.InvalidFormData)
+        assert reply.body_used()
+        assert copy.text()? == body
+    }
+}
+
+test "forwarding duplicate response headers preserves empty final fields" {
+    let source = Headers.new([
+        ("X-Trace", "first"), ("X-Trace", ""), ("X-Trace", ""),
+        ("Set-Cookie", "a=1"), ("Set-Cookie2", "blocked"),
+    ])?
+    source.freeze()
+    let browser = Response.new(.Empty, ResponseInit { headers: source.clone() })?
+    assert !browser.headers.has("Set-Cookie2")?
+    assert browser.headers.get_set_cookie().is_empty()
+    browser.headers.set("Set-Cookie", "a=2")?
+    browser.headers.append("Set-Cookie2", "b=2")?
+    assert browser.headers.get_set_cookie().is_empty()
+    assert !browser.headers.has("Set-Cookie2")?
+    let reply = Response.new_server(.Empty, ResponseInit { headers: source.clone() })?
+    assert reply.headers.get("x-trace")? == .Some("first, , ")
+    assert reply.headers.has("Set-Cookie2")?
+    assert reply.headers.get_set_cookie() == ["a=1"]
+    reply.headers.append("X-Trace", "last")?
+    assert reply.headers.get("x-trace")? == .Some("first, , , last")
+    assert source.get("x-trace")? == .Some("first, , ")
+    assert source.has("Set-Cookie2")?
+    let json = Response.json(true, ResponseInit { headers: source.clone() })?
+    assert json.headers.get_set_cookie().is_empty()
+    let server = Response.json_server(true, ResponseInit { headers: source.clone() })?
+    assert server.headers.get_set_cookie() == ["a=1"]
+    server.headers.append("set-cookie", "b=2")?
+    assert server.try_clone()?.headers.get_set_cookie() == ["a=1", "b=2"]
+}
+
+test "rebuilding a proxy upload preserves every octet and keeps the original readable" {
+    let data: Vec<u8> = []
+    for i in 0..256 { data.push(i.to_u8()) }
+    let incoming = Request.new("https://proxy.example/upload", RequestInit {
+        method: .Some("PUT"), body: .Bytes(data.clone()),
+        headers: .Some(Headers.new([
+            ("Content-Type", "application/octet-stream"),
+            ("X-Trace", "first"), ("x-trace", "second"),
+        ])?),
+    })?
+    incoming.headers.freeze()
+    let branch = incoming.try_clone()?
+    assert (try branch.headers.append("X-Trace", "third")) is .Err(.Immutable)
+    let upstream = Request.new("https://origin.example/upload", RequestInit {
+        method: .Some(branch.method.clone()), body: .Bytes(branch.bytes()?),
+        headers: .Some(branch.headers.clone()), redirect: .Some(.Manual),
+        signal: .Some(branch.signal.clone()),
+    })?
+    assert branch.body_used()
+    assert !incoming.body_used()
+    assert upstream.redirect == .Manual
+    upstream.headers.append("x-trace", "third")?
+    assert upstream.headers.get("X-Trace")? == .Some("first, second, third")
+    assert incoming.headers.get("X-Trace")? == .Some("first, second")
+    assert upstream.try_clone()?.bytes()? == data
+    assert upstream.array_buffer()? == data
+    assert (try upstream.try_clone()).err() is .Some(.Used)
+    assert incoming.bytes()? == data
+}
+
+test "a proxy copy keeps Set-Cookie lines with Expires commas separate" {
+    let cookie = "id=123; Expires=Wed, 21 Oct 2037 07:28:00 GMT; Path=/"
+    let headers = Headers.new([
+        ("Set-Cookie", cookie.clone()), ("Vary", "Accept-Encoding"),
+        ("set-cookie", "theme=dark; Path=/"), ("vary", "Accept-Language"),
+        ("ETag", "\"café\""), ("X-Empty", ""),
+    ])?
+    headers.freeze()
+    let reply = Response.new_server(.Bytes([0, 255]), ResponseInit { headers: headers.clone() })?
+    let cache = reply.try_clone()?
+    assert reply.headers.entries() == headers.entries()
+    assert reply.headers.get_set_cookie() == [cookie.clone(), "theme=dark; Path=/"]
+    assert reply.headers.get("vary")? == .Some("Accept-Encoding, Accept-Language")
+    assert reply.headers.get("etag")? == .Some("\"café\"")
+    assert reply.headers.get("x-empty")? == .Some("")
+    cache.headers.delete("set-cookie")?
+    assert !cache.headers.has("set-cookie")?
+    assert reply.headers.get_set_cookie().len() == 2
+    assert (try headers.delete("set-cookie")) is .Err(.Immutable)
+    assert reply.bytes()? == cache.bytes()?
+}
+
+test "an unread empty upload and a null upload remain distinct across construction" {
+    let url = "https://origin.example/upload"
+    let empty = Request.new(url, RequestInit { method: .Some("POST"), body: .Bytes([]) })?
+    let absent = Request.new(url, RequestInit { method: .Some("POST") })?
+    let forwarded = Request.new(empty)?
+    let no_body = Request.new(absent)?
+    assert empty.body_used()
+    assert !absent.body_used()
+    assert !forwarded.body.is_null()
+    assert no_body.body.is_null()
+    assert forwarded.bytes()?.is_empty()
+    assert (try forwarded.bytes()).err() is .Some(.Used)
+    assert no_body.bytes()?.is_empty()
+    assert no_body.bytes()?.is_empty()
+    assert !no_body.body_used()
+}
+
+test "reading a cache branch as text never rewrites the binary reply" {
+    let bytes: Vec<u8> = [239, 187, 191, 239, 187, 191, 0, 240, 159, 146, 169, 226, 130]
+    let reply = Response.new(.Bytes(bytes.clone()))?
+    let copy = reply.try_clone()?
+    assert copy.text()? == "\u{FEFF}\u{0}💩�"
+    assert (try copy.blob()).err() is .Some(.Used)
+    assert reply.bytes()? == bytes
+}

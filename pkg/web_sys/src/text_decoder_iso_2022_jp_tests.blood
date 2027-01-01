@@ -1,0 +1,96 @@
+namespace web_sys
+
+priv fn iso_scalar_chunk(mut decoder: TextDecoder, input: [u8]) -> str fails { TextDecoderError } {
+    let output = ""
+    for i in 0..input.len() { output.push(decoder.decode(input[i..i + 1], true)?) }
+    output
+}
+
+test "ISO-2022-JP ASCII chunks agree with scalar decoding for every byte" {
+    let bytes = Vec.zeroed_u8(135)
+    for i in 0..bytes.len() { bytes[i] = 0x41 }
+    for at in [0u64, 1, 15, 16, 31, 32, 63, 64, 127, 128, 134] {
+        for byte in 0u64..256 {
+            bytes[at] = byte.to_u8()
+            let fast = TextDecoder.new("iso-2022-jp")?
+            let scalar = fast
+            // Start with the output flag set. This also probes the resulting
+            // state if the last byte begins a pending escape.
+            assert fast.decode(b"\x1b(B", true)? == ""
+            assert scalar.decode(b"\x1b(B", true)? == ""
+            assert fast.decode(bytes, true)? == iso_scalar_chunk(mut scalar, bytes)?
+            assert fast.decode(b"\x1b(J\\~", true)? == iso_scalar_chunk(mut scalar, b"\x1b(J\\~")?
+            assert fast.decode()? == scalar.decode()?
+        }
+        bytes[at] = 0x41
+    }
+}
+
+test "ISO-2022-JP streaming chunks preserve every split around shifts and replay" {
+    let input = b"Subject: Meeting schedule and delivery instructions\r\n\x1b$BF|K\\8l\x1b(B\r\nPlease reply promptly to both project leads.\r\n\x1b(JRoman \\~ text through end of line\x1b(I!P12 !P12 !P12 !P12 !P12\x1b$@PPP\x1b$X\x1b(BBack in ASCII mode after an invalid trail.\x1b$"
+    let scalar = TextDecoder.new("iso-2022-jp")?
+    let expected = iso_scalar_chunk(mut scalar, input)?
+    expected.push(scalar.decode()?)
+    for split in 0..=input.len() {
+        let decoder = TextDecoder.new("iso-2022-jp")?
+        let output = decoder.decode(input[0..split], true)?
+        output.push(decoder.decode(input[split..input.len()], true)?)
+        output.push(decoder.decode()?)
+        assert output == expected
+    }
+}
+
+test "ISO-2022-JP clean ASCII chunks still decode from non-ASCII states" {
+    let ascii = b"J\\~Clean ASCII text with no escape or shift controls"
+    // EscapeStart, Escape, LeadingByte, TrailingByte, Katakana, Roman.
+    for prefix in ["\u{1b}", "\u{1b}(", "\u{1b}\u{24}B", "\u{1b}\u{24}BP", "\u{1b}(I", "\u{1b}(J"] {
+        let bytes = std.bytes.of_str(prefix)
+        let decoder = TextDecoder.new("iso-2022-jp")?
+        let scalar = decoder
+        assert decoder.decode(bytes, true)? == ""
+        assert iso_scalar_chunk(mut scalar, bytes)? == ""
+        assert decoder.decode(ascii, true)? == iso_scalar_chunk(mut scalar, ascii)?
+        assert decoder.decode()? == scalar.decode()?
+    }
+}
+
+test "ISO-2022-JP ASCII streaming output clears the repeated-shift flag" {
+    let text = "A plain ASCII body with CRLF and punctuation: \\~\r\n"
+    let decoder = TextDecoder.new("iso-2022-jp", TextDecoderOptions { fatal: true })?
+    assert decoder.decode(b"\x1b(B", true)? == ""
+    assert decoder.decode(std.bytes.of_str(text), true)? == text
+    assert decoder.decode(b"\x1b(J", true)? == ""
+    assert decoder.decode(b"\\~", true)? == "¥‾"
+    assert decoder.decode()? == ""
+    assert decoder.decode(std.bytes.of_str(text))? == text
+
+    assert decoder.decode(b"\x1b(B", true)? == ""
+    assert decoder.decode(b"", true)? == ""
+    assert (try decoder.decode(b"\x1b(J", true)).err() is .Some(.InvalidData)
+    assert decoder.decode(std.bytes.of_str(text))? == text
+}
+
+test "ISO-2022-JP fatal errors and flushes allow reuse after ASCII chunks" {
+    let ascii = b"Header: text/plain\r\n\r\nA plain body ending in \\~"
+    let plain = "Header: text/plain\r\n\r\nA plain body ending in \\~"
+    let decoder = TextDecoder.new("iso-2022-jp", TextDecoderOptions { fatal: true })?
+    for bad in [0x0eu8, 0x0f, 0xff] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(ascii)
+        bytes.push_byte(bad)
+        assert decoder.decode(ascii, true)? == plain
+        assert (try decoder.decode(bytes.view_of(), true)).err() is .Some(.InvalidData)
+        // A successful shift with no output followed by a malformed escape
+        // tests reset from a non-ASCII state as well.
+        assert decoder.decode(b"\x1b(J\x1b$", true)? == ""
+        assert (try decoder.decode(ascii, true)).err() is .Some(.InvalidData)
+        assert decoder.decode(ascii)? == plain
+    }
+    assert decoder.decode(ascii, true)? == plain
+    assert decoder.decode(b"\x1b$", true)? == ""
+    assert (try decoder.decode()).err() is .Some(.InvalidData)
+    assert decoder.decode(ascii)? == plain
+    assert decoder.decode(b"\x1b(I!", true)? == "｡"
+    assert decoder.decode()? == ""
+    assert decoder.decode(ascii)? == plain
+}

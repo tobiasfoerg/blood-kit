@@ -1,0 +1,729 @@
+namespace web_sys
+
+priv fn record_abort(event: AbortEvent) {
+    std.hot.with_box_mut<Vec<str>, ()>(event.context) { events =>
+        events.push(event.reason.clone())
+    }
+}
+
+priv fn record_dependent_abort(event: AbortEvent) {
+    std.hot.with_box_mut<Vec<str>, ()>(event.context) { events =>
+        events.push("dependent: ${event.reason}")
+    }
+}
+
+priv fn record_nested_abort(event: AbortEvent) {
+    std.hot.with_box_mut<Vec<str>, ()>(event.context) { events =>
+        events.push("nested: ${event.reason}")
+    }
+}
+
+priv fn listen_then_close_batch(mut scope: AbortScope, signal: AbortSignal, context: u64) -> u64
+    fails { AbortListenerError } {
+    let subscriptions = Vec.new_linear<AbortSubscription>()
+    errdefer subscriptions.drain_with { move sub => sub.close() }
+    for i in 0..32 {
+        let sub = scope.listen(signal, record_abort, context)?
+        subscriptions.push_linear(move sub)
+    }
+    subscriptions.drain_with { move sub => sub.close() }
+    scope.listeners.len()
+}
+
+test "scoped named callbacks run synchronously in source and dependent order" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let first = scope.controller()
+    defer first.close()
+    let second = scope.controller()
+    defer second.close()
+    let older = AbortSignal.any([first.signal.clone(), second.signal.clone()])
+    let newer = AbortSignal.any([older.clone()])
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+
+    let newest = scope.listen(newer, record_nested_abort, log)?
+    defer newest.close()
+    let oldest = scope.listen(older, record_dependent_abort, log)?
+    defer oldest.close()
+    let direct = scope.listen(second.signal, record_abort, log)?
+    defer direct.close()
+    let removed = scope.listen(second.signal, record_abort, log)?
+    removed.close()
+
+    scope.abort(second, "cancel")
+    let events = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert events == ["cancel", "dependent: cancel", "nested: cancel"]
+    scope.abort(first, "later")
+    let final_events = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert final_events == events
+}
+
+test "subscriptions observe one event and never replay a settled abort" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = AbortSignal.any([controller.signal.clone(), controller.signal.clone()])
+    let subscribed = signal.subscribe(42)?
+    defer subscribed.close()
+    assert subscribed.take().is_none()
+    controller.abort("")
+    controller.abort("later")
+    let pending = subscribed.take()
+    assert pending.is_some()
+    if pending is .Some(event) {
+        assert event.reason == ""
+        assert event.context == 42
+        assert !event.timed_out
+    }
+    assert subscribed.take().is_none()
+
+    let late = signal.subscribe()?
+    defer late.close()
+    assert late.take().is_none()
+}
+
+test "scope listener cleanup preserves order, duplicates and closed subscriptions" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let first_live = scope.listen(signal, record_abort, log)?
+    errdefer first_live.close()
+    let subscriptions = Vec.new_linear<AbortSubscription>()
+    errdefer subscriptions.drain_with { move sub => sub.close() }
+    let expected: Vec<str> = []
+    for i in 0..48 {
+        if i % 2 == 0 {
+            let sub = scope.listen(signal, record_abort, log)?
+            if i % 3 == 0 {
+                sub.close()
+            } else {
+                subscriptions.push_linear(move sub)
+                expected.push("stop")
+            }
+        } else {
+            let sub = scope.listen(signal, record_dependent_abort, log)?
+            if i % 3 == 0 {
+                sub.close()
+            } else {
+                subscriptions.push_linear(move sub)
+                expected.push("dependent: stop")
+            }
+        }
+    }
+    first_live.close()
+    controller.abort("stop")
+    scope.dispatch()
+    let events = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert events == expected
+    assert scope.listeners.is_empty()
+    scope.dispatch()
+    let again = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert again == expected
+    subscriptions.drain_with { move sub => sub.close() }
+}
+
+test "deferred scope cleanup keeps reused listener slots distinct from closed handles" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let closed = scope.listen(signal, record_abort, log)?
+    closed.close()
+    let replacement = scope.listen(signal, record_dependent_abort, log)?
+    assert scope.listeners.len() == 2
+    controller.abort("fresh")
+    scope.dispatch()
+    let events = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert events == ["dependent: fresh"]
+    replacement.close()
+}
+
+test "mass-closed scope listeners are swept before a reused slot registers" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    assert listen_then_close_batch(mut scope, signal, log)? == 32
+    let live = scope.listen(signal, record_dependent_abort, log)?
+    errdefer live.close()
+    assert scope.listeners.len() == 1
+    controller.abort("survivor")
+    scope.dispatch()
+    let events = std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+    assert events == ["dependent: survivor"]
+    live.close()
+}
+
+test "scope listener storage stays bounded under register-close churn" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let live = scope.listen(signal, record_abort, log)?
+    errdefer live.close()
+    let i: u64 = 0
+    while i < 600 {
+        let closed = scope.listen(signal, record_dependent_abort, log)?
+        closed.close()
+        assert scope.listeners.len() <= 64
+        i += 1
+    }
+    let active = Vec.new_linear<AbortSubscription>()
+    errdefer active.drain_with { move sub => sub.close() }
+    for j in 0..96 {
+        let sub = scope.listen(signal, record_abort, log)?
+        active.push_linear(move sub)
+    }
+    let j: u64 = 0
+    while j < 1000 {
+        let closed = scope.listen(signal, record_dependent_abort, log)?
+        closed.close()
+        assert scope.listeners.len() <= 2 * 97 + 32
+        j += 1
+    }
+    controller.abort("stop")
+    scope.dispatch()
+    let count = std.hot.with_box<Vec<str>, u64>(log) { events => events.len() }
+    assert count == 97
+    assert scope.listeners.is_empty()
+    active.drain_with { move sub => sub.close() }
+    live.close()
+}
+
+priv fn listener_entries(source: u64) -> u64 {
+    let count = std.hot.try_with_box<AbortState, u64>(source) { state => state.listeners.len() }
+    count ?? 0
+}
+
+priv fn listener_live(source: u64) -> u64 {
+    let count = std.hot.try_with_box<AbortState, u64>(source) { state => state.live_listeners }
+    count ?? 0
+}
+
+priv fn assert_listener_table_bounded(source: u64) {
+    let entries = listener_entries(source)
+    let live = listener_live(source)
+    assert entries >= live
+    if live == 0 {
+        assert entries == 0
+    } else {
+        assert entries - live < ABORT_SOURCE_COMPACT_FLOOR || entries - live < live
+    }
+}
+
+priv fn assert_live_bounded(source: u64, live: u64) {
+    assert listener_live(source) == live
+    assert_listener_table_bounded(source)
+}
+
+priv fn assert_all_bounded(mut scope: AbortScope) {
+    let i: u64 = 0
+    while i < scope.sources.len() {
+        assert_listener_table_bounded(scope.sources[i])
+        i += 1
+    }
+}
+
+priv fn assert_all_live_bounded(mut scope: AbortScope, live: u64) {
+    let i: u64 = 0
+    while i < scope.sources.len() {
+        assert_live_bounded(scope.sources[i], live)
+        i += 1
+    }
+}
+
+priv fn events(log: u64) -> Vec<str> {
+    std.hot.with_box<Vec<str>, Vec<str>>(log) { values => values.clone() }
+}
+
+priv fn assert_event(event: Option<AbortEvent>, reason: str, context: u64) {
+    if event is .Some(value) {
+        assert value.reason == reason
+        assert value.context == context
+    } else {
+        assert false
+    }
+}
+
+priv fn listen_interleaved(mut scope: AbortScope, signal: AbortSignal, log: u64, count: u64, reason: str)
+    -> (Vec<AbortSubscription>, Vec<AbortSubscription>, Vec<AbortSubscription>, Vec<str>, u64)
+    fails { AbortListenerError } {
+    let keep = Vec.new_linear<AbortSubscription>()
+    let close_first = Vec.new_linear<AbortSubscription>()
+    let close_second = Vec.new_linear<AbortSubscription>()
+    errdefer keep.drain_with { move sub => sub.close() }
+    errdefer close_first.drain_with { move sub => sub.close() }
+    errdefer close_second.drain_with { move sub => sub.close() }
+    let expected: Vec<str> = []
+    let kept: u64 = 0
+    for i in 0..count {
+        if i % 3 == 0 {
+            close_first.push_linear(move scope.listen(signal, record_abort, log)?)
+        } else if i % 3 == 1 {
+            if kept % 2 == 0 {
+                keep.push_linear(move scope.listen(signal, record_dependent_abort, log)?)
+                expected.push("dependent: ${reason}")
+            } else {
+                keep.push_linear(move scope.listen(signal, record_nested_abort, log)?)
+                expected.push("nested: ${reason}")
+            }
+            kept += 1
+        } else {
+            close_second.push_linear(move scope.listen(signal, record_abort, log)?)
+        }
+    }
+    (keep, close_first, close_second, expected, kept)
+}
+
+priv fn close_batch(move subs: Vec<AbortSubscription>) {
+    subs.drain_with { move sub => sub.close() }
+}
+
+priv fn closed_source(mut scope: AbortScope) -> AbortSignal {
+    let c = scope.controller()
+    let s = c.signal.clone()
+    c.close()
+    s
+}
+
+priv fn subscribe_batch(signal: AbortSignal, count: u64) -> Vec<AbortSubscription> fails { AbortListenerError } {
+    let subs = Vec.new_linear<AbortSubscription>()
+    errdefer subs.drain_with { move sub => sub.close() }
+    for idx in 0..count {
+        let sub = signal.subscribe(idx)?
+        subs.push_linear(move sub)
+    }
+    subs
+}
+
+priv fn subscribe_split(signal: AbortSignal, count: u64)
+    -> (Vec<AbortSubscription>, Vec<AbortSubscription>) fails { AbortListenerError } {
+    let drop = Vec.new_linear<AbortSubscription>()
+    let keep = Vec.new_linear<AbortSubscription>()
+    errdefer drop.drain_with { move sub => sub.close() }
+    errdefer keep.drain_with { move sub => sub.close() }
+    for idx in 0..count {
+        let sub = signal.subscribe(idx)?
+        if idx % 2 == 0 { drop.push_linear(move sub) } else { keep.push_linear(move sub) }
+    }
+    (drop, keep)
+}
+
+priv fn assert_batch_events(move subs: Vec<AbortSubscription>, reason: str, parity: u64, want_seen: u64, want_sum: u64) {
+    let seen: u64 = 0
+    let bad: u64 = 0
+    let sum: u64 = 0
+    subs.drain_with { move sub => {
+        let pending = sub.take()
+        if pending is .Some(event) {
+            if event.reason == reason && (parity == 2 || event.context % 2 == parity) {
+                seen += 1
+                sum += event.context
+            } else {
+                bad += 1
+            }
+            if sub.take().is_some() { bad += 1 }
+        } else {
+            bad += 1
+        }
+        sub.close()
+    } }
+    assert seen == want_seen
+    assert bad == 0
+    assert sum == want_sum
+}
+
+test "direct close interleaving preserves registration order and frees slots" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let (keep, close_first, close_second, expected, kept) =
+        listen_interleaved(mut scope, signal, log, 96, "stop")?
+    assert listener_entries(controller.owner) == 96
+    close_batch(move close_second)
+    assert_live_bounded(controller.owner, 64)
+    close_batch(move close_first)
+    assert_live_bounded(controller.owner, kept)
+    controller.abort("stop")
+    assert_live_bounded(controller.owner, 0)
+    scope.dispatch()
+    assert kept == 32
+    assert events(log) == expected
+    scope.dispatch()
+    assert events(log) == expected
+    close_batch(move keep)
+}
+
+test "any close interleaving cleans every source and preserves callback order" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let a = scope.controller()
+    defer a.close()
+    let b = scope.controller()
+    defer b.close()
+    let c = scope.controller()
+    defer c.close()
+    let signal = AbortSignal.any([a.signal.clone(), b.signal.clone(), c.signal.clone()])
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let (keep, close_first, close_second, expected, kept) =
+        listen_interleaved(mut scope, signal, log, 72, "cancel")?
+    assert_all_live_bounded(mut scope, 72)
+    close_batch(move close_second)
+    assert_all_live_bounded(mut scope, 48)
+    close_batch(move close_first)
+    assert_all_live_bounded(mut scope, kept)
+    a.abort("cancel")
+    assert_all_live_bounded(mut scope, 0)
+    scope.dispatch()
+    assert kept == 24
+    assert events(log) == expected
+    assert !b.signal.aborted()
+    assert !c.signal.aborted()
+    b.abort("later")
+    scope.dispatch()
+    assert events(log) == expected
+    close_batch(move keep)
+}
+
+test "large direct close frees listeners and delivers remaining once" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let (drop, keep) = subscribe_split(controller.signal, 1024)?
+    assert listener_entries(controller.owner) == 1024
+    close_batch(move drop)
+    assert listener_entries(controller.owner) == 512
+    controller.abort("direct")
+    assert_live_bounded(controller.owner, 0)
+    assert_batch_events(move keep, "direct", 1, 512, 262144)
+}
+
+test "large any close and sibling abort clean all sources once" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let aborter = scope.controller()
+    defer aborter.close()
+    let second = scope.controller()
+    defer second.close()
+    let list: Vec<AbortSignal> = [aborter.signal.clone(), second.signal.clone()]
+    while list.len() < 128 { list.push(closed_source(mut scope)) }
+    let signal = AbortSignal.any(list)
+    let (drop, keep) = subscribe_split(signal, 128)?
+    assert_all_live_bounded(mut scope, 128)
+    close_batch(move drop)
+    assert_all_live_bounded(mut scope, 64)
+    aborter.abort("boom")
+    assert_all_live_bounded(mut scope, 0)
+    assert !second.signal.aborted()
+    second.abort("later")
+    assert second.signal.reason() == .Some("later")
+    assert signal.reason() == .Some("boom")
+    assert_batch_events(move keep, "boom", 1, 64, 4096)
+}
+
+priv fn orphan_subscription() -> AbortSubscription fails { AbortListenerError } {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let signal = controller.signal.clone()
+    let sub = signal.subscribe(11)?
+    sub
+}
+
+test "closing after abort or owner cleanup suppresses delivery and ignores reused slots" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let pending = scope.listen(controller.signal, record_abort, log)?
+    controller.abort("pending")
+    assert_live_bounded(controller.owner, 0)
+    pending.close()
+    scope.dispatch()
+    assert events(log).is_empty()
+
+    let old_sub = orphan_subscription()?
+    errdefer old_sub.close()
+    let fresh_scope = AbortScope.new()
+    defer fresh_scope.close()
+    let fresh = fresh_scope.controller()
+    defer fresh.close()
+    let fresh_sub = fresh.signal.subscribe(22)?
+    defer fresh_sub.close()
+    old_sub.close()
+    assert listener_entries(fresh.owner) == 1
+    assert_live_bounded(fresh.owner, 1)
+    fresh.abort("fresh")
+    assert_event(fresh_sub.take(), "fresh", 22)
+    assert fresh_sub.take().is_none()
+}
+
+test "stress large any close and abort clean every source and deliver once" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let aborter = scope.controller()
+    defer aborter.close()
+    let second = scope.controller()
+    defer second.close()
+    let list: Vec<AbortSignal> = [aborter.signal.clone(), second.signal.clone()]
+    while list.len() < 256 { list.push(closed_source(mut scope)) }
+    let signal = AbortSignal.any(list)
+    let first = subscribe_batch(signal, 256)?
+    assert_all_live_bounded(mut scope, 256)
+    close_batch(move first)
+    assert_all_live_bounded(mut scope, 0)
+    let active = subscribe_batch(signal, 256)?
+    aborter.abort("stress")
+    assert_all_live_bounded(mut scope, 0)
+    assert !second.signal.aborted()
+    second.abort("late")
+    assert signal.reason() == .Some("stress")
+    assert_batch_events(move active, "stress", 2, 256, 32640)
+}
+
+test "few live listeners bound churn cleanup and scope storage" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let a = scope.controller()
+    defer a.close()
+    let b = scope.controller()
+    defer b.close()
+    let c = scope.controller()
+    defer c.close()
+    let d = scope.controller()
+    defer d.close()
+    let signal = AbortSignal.any([a.signal.clone(), b.signal.clone(), c.signal.clone(), d.signal.clone()])
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let first = scope.listen(signal, record_dependent_abort, log)?
+    defer first.close()
+    let second = scope.listen(signal, record_nested_abort, log)?
+    defer second.close()
+    let i: u64 = 0
+    while i < 512 {
+        let temp = scope.listen(signal, record_abort, log)?
+        if i == 0 {
+            let temp_id = temp.id
+            temp.close()
+            assert (std.hot.try_with_box<AbortListener, bool>(temp_id) { _listener => true }) is .None
+        } else {
+            temp.close()
+        }
+        assert_all_live_bounded(mut scope, 2)
+        assert scope.listeners.len() <= 34
+        i += 1
+    }
+    a.abort("survivor")
+    scope.dispatch()
+    assert events(log) == ["dependent: survivor", "nested: survivor"]
+    assert_all_live_bounded(mut scope, 0)
+}
+
+test "sibling teardown interleaves closes preserves order and skips stale entries" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let a = scope.controller()
+    defer a.close()
+    let b = scope.controller()
+    defer b.close()
+    let c = scope.controller()
+    defer c.close()
+    let s1 = AbortSignal.any([a.signal.clone(), b.signal.clone(), c.signal.clone()])
+    let s2 = AbortSignal.any([a.signal.clone(), b.signal.clone(), c.signal.clone()])
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let live_s1_a = scope.listen(s1, record_dependent_abort, log)?
+    defer live_s1_a.close()
+    let live_s1_b = scope.listen(s1, record_nested_abort, log)?
+    defer live_s1_b.close()
+    let live_s2_a = scope.listen(s2, record_abort, log)?
+    defer live_s2_a.close()
+    let live_s2_b = scope.listen(s2, record_dependent_abort, log)?
+    defer live_s2_b.close()
+    let b_direct = b.signal.subscribe(77)?
+    defer b_direct.close()
+    let churn: u64 = 0
+    while churn < 128 {
+        if churn % 2 == 0 {
+            close_batch([s1.subscribe(churn)?])
+        } else {
+            close_batch([s2.subscribe(churn)?])
+        }
+        churn += 1
+    }
+    assert_all_bounded(mut scope)
+    assert listener_live(a.owner) == 4
+    assert listener_live(b.owner) == 5
+    assert listener_live(c.owner) == 4
+    a.abort("first")
+    assert_live_bounded(a.owner, 0)
+    assert_live_bounded(b.owner, 1)
+    assert_live_bounded(c.owner, 0)
+    scope.dispatch()
+    let expected = ["dependent: first", "nested: first", "first", "dependent: first"]
+    assert events(log) == expected
+    assert s1.reason() == .Some("first")
+    assert s2.reason() == .Some("first")
+    assert !b.signal.aborted()
+    assert !c.signal.aborted()
+    b.abort("second")
+    assert_live_bounded(b.owner, 0)
+    scope.dispatch()
+    assert events(log) == expected
+    assert_event(b_direct.take(), "second", 77)
+    assert b_direct.take().is_none()
+}
+
+priv fn pending_sibling_case(take_early: bool) fails { AbortListenerError } {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let a = scope.controller()
+    defer a.close()
+    let b = scope.controller()
+    defer b.close()
+    let shared = AbortSignal.any([a.signal.clone(), b.signal.clone()])
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let raw = shared.subscribe(1)?
+    defer raw.close()
+    let named = scope.listen(shared, record_abort, log)?
+    defer named.close()
+    let unrelated = b.signal.subscribe(10)?
+    defer unrelated.close()
+    a.abort("first")
+    assert_live_bounded(a.owner, 0)
+    assert_live_bounded(b.owner, 1)
+    assert listener_entries(b.owner) == 3
+    if take_early {
+        assert_event(raw.take(), "first", 1)
+        assert raw.take().is_none()
+        scope.dispatch()
+        assert events(log) == ["first"]
+        b.abort("second")
+        assert_live_bounded(b.owner, 0)
+        assert raw.take().is_none()
+        scope.dispatch()
+        assert events(log) == ["first"]
+    } else {
+        b.abort("second")
+        assert_live_bounded(b.owner, 0)
+        assert_event(raw.take(), "first", 1)
+        assert raw.take().is_none()
+        scope.dispatch()
+        assert events(log) == ["first"]
+        scope.dispatch()
+        assert events(log) == ["first"]
+    }
+    assert_event(unrelated.take(), "second", 10)
+    assert unrelated.take().is_none()
+}
+
+test "pending listeners skip sibling aborts without duplicate delivery" {
+    pending_sibling_case(false)?
+    pending_sibling_case(true)?
+}
+
+test "dispatch keeps live listeners while delivering only this scope's pending events" {
+    let owner = AbortScope.new()
+    defer owner.close()
+    let first = owner.controller()
+    defer first.close()
+    let last = owner.controller()
+    defer last.close()
+    let scope = AbortScope.new()
+    defer scope.close()
+    let second = scope.controller()
+    defer second.close()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let cross_scope = owner.listen(first.signal, record_nested_abort, log)?
+    defer cross_scope.close()
+    let later = scope.listen(last.signal, record_abort, log)?
+    defer later.close()
+    let discarded = scope.listen(first.signal, record_nested_abort, log)?
+    discarded.close()
+    let b = scope.listen(second.signal, record_abort, log)?
+    defer b.close()
+    let a = scope.listen(first.signal, record_abort, log)?
+    defer a.close()
+    let taken = scope.listen(first.signal, record_dependent_abort, log)?
+    defer taken.close()
+
+    scope.dispatch()
+    assert events(log).is_empty()
+    first.abort("first")
+    assert_event(taken.take(), "first", log)
+    scope.abort(second, "second")
+    assert events(log) == ["first", "second"]
+    let late = scope.listen(first.signal, record_dependent_abort, log)?
+    defer late.close()
+    assert late.take().is_none()
+    assert a.take().is_none()
+    assert b.take().is_none()
+
+    owner.dispatch()
+    assert events(log) == ["first", "second", "nested: first"]
+    scope.abort(last, "last")
+    scope.dispatch()
+    owner.dispatch()
+    assert events(log) == ["first", "second", "nested: first", "last"]
+    assert later.take().is_none()
+    assert_live_bounded(first.owner, 0)
+    assert_live_bounded(second.owner, 0)
+    assert_live_bounded(last.owner, 0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dispatch_without_allocating(mut scope: AbortScope) {
+    scope.dispatch()
+}
+
+test "empty dispatch reuses live storage and releases a mostly drained table" {
+    let scope = AbortScope.new()
+    defer scope.close()
+    let controller = scope.controller()
+    defer controller.close()
+    let log = std.hot.box_new<Vec<str>>([])
+    defer std.hot.box_drop<Vec<str>>(log)
+    let kept = scope.listen(controller.signal, record_abort, log)?
+    defer kept.close()
+    let subscriptions = Vec.new_linear<AbortSubscription>()
+    errdefer subscriptions.drain_with { move sub => sub.close() }
+    for i in 0..96 {
+        subscriptions.push_linear(move scope.listen(controller.signal, record_dependent_abort, log)?)
+    }
+
+    dispatch_without_allocating(mut scope)
+    subscriptions.drain_with { move sub => sub.close() }
+    scope.dispatch()
+    assert scope.listeners.len() == 1
+    assert scope.listeners.cap() <= ABORT_SCOPE_COMPACT_FLOOR
+    dispatch_without_allocating(mut scope)
+    scope.abort(controller, "survivor")
+    assert events(log) == ["survivor"]
+    assert scope.listeners.is_empty()
+}

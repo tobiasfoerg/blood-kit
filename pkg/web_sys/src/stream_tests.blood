@@ -1,0 +1,689 @@
+namespace web_sys
+
+test "tee after cancellation gives two fresh closed branches" {
+    let response = Response.new(.Text("abc"))?
+    let stream = response.text_stream()?
+    stream.cancel()?
+    let (a, b) = stream.tee()
+    assert Response.new(.Stream(move a))?.text()? == ""
+    assert Response.new(.Stream(move b))?.text()? == ""
+}
+
+priv fn tee_local_len(source: ReadableStream) -> u64 {
+    let .Some(data) = source.local else { return 0 }
+    data.len()
+}
+
+priv fn tee_read_all_text(source: ReadableStream) -> str fails { BodyError } {
+    let reader = source.get_reader()?
+    let out = ""
+    while reader.read() is .Some(chunk) { out.push(chunk) }
+    reader.release_lock()
+    out
+}
+
+priv fn tee_skip_chunks(source: ReadableStream, chunks: u64) fails { BodyError } {
+    let reader = source.get_reader()?
+    for _i in 0..chunks { let _ = reader.read() }
+    reader.release_lock()
+}
+
+priv fn tee_ascii_prefix(len: u64, tail: [u8]) -> Vec<u8> {
+    let bytes = Vec.with_capacity(len + tail.len())
+    for _i in 0..len { bytes.push('a') }
+    for b in tail { bytes.push(b) }
+    bytes
+}
+
+priv fn tee_local_stream(size: u64, chunks: u64, cancelled: bool) -> ReadableStream fails { ResponseError, BodyError } {
+    let stream = Response.new(.Bytes(Vec.zeroed_u8(size)))?.text_stream()?
+    if cancelled { stream.cancel()? } else if chunks > 0 { tee_skip_chunks(stream, chunks)? }
+    stream
+}
+
+priv fn tee_check_len_pair(left: ReadableStream, right: ReadableStream, remaining: u64) fails { BodyError } {
+    assert left.length() == .Some(remaining) && right.length() == .Some(remaining)
+    assert tee_read_all_text(left)?.len() == remaining
+    assert tee_read_all_text(right)?.len() == remaining
+}
+
+priv fn tee_check_text_tail(bytes: Vec<u8>, expected: str, chunks: u64) fails { ResponseError, BodyError } {
+    let stream = Response.new(.Bytes(bytes.clone()))?.text_stream()?
+    if chunks > 0 { tee_skip_chunks(stream, chunks)? }
+    assert stream.length() == .Some(expected.len())
+    let (left, right) = tee_once(stream)
+    assert left.length() == .Some(expected.len()) && right.length() == .Some(expected.len())
+    assert tee_read_all_text(left)? == expected
+    assert tee_read_all_text(right)? == expected
+}
+
+@budget(max_heap_allocs: 1)
+priv fn tee_once(move source: ReadableStream) -> (ReadableStream, ReadableStream) {
+    source.tee()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tee_closed_without_alloc(move source: ReadableStream) fails { BodyError } {
+    let (left, right) = source.tee()
+    assert left.local.is_some() && right.local.is_some()
+    assert left.length() == .Some(0) && right.length() == .Some(0)
+    let left_reader = left.get_reader()?
+    assert left_reader.read().is_none()
+    left_reader.cancel()
+    left_reader.release_lock()
+    let right_reader = right.get_reader()?
+    assert right_reader.read().is_none()
+    right_reader.cancel()
+    right_reader.release_lock()
+}
+
+test "local tee copies only unread tail and keeps empty branches active" {
+    for size in [4096u64, 65536, 1048576, 4194304] {
+        let chunks = (size + 65535) / 65536
+        let fresh = tee_local_stream(size, 0, false)?
+        let before_allocs = std.perf.heap_allocs()
+        let before_bytes = std.perf.heap_bytes()
+        let (left, right) = tee_once(fresh)
+        assert std.perf.heap_allocs() - before_allocs <= 1
+        assert std.perf.heap_bytes() - before_bytes <= size + 64
+        assert tee_local_len(left) <= size && tee_local_len(right) <= size
+        tee_check_len_pair(left, right, size)?
+
+        let drained = tee_local_stream(size, chunks, false)?
+        assert tee_local_len(drained) <= size
+        let before_bytes = std.perf.heap_bytes()
+        let before_copies = std.perf.buffer_copies()
+        tee_closed_without_alloc(move drained)?
+        assert std.perf.heap_bytes() - before_bytes <= 0
+        assert std.perf.buffer_copies() - before_copies <= 0
+
+        let cancelled = tee_local_stream(size, 0, true)?
+        let before_bytes = std.perf.heap_bytes()
+        let before_copies = std.perf.buffer_copies()
+        tee_closed_without_alloc(move cancelled)?
+        assert std.perf.heap_bytes() - before_bytes <= 0
+        assert std.perf.buffer_copies() - before_copies <= 0
+
+        if size > 65536 {
+            for mode in ["half", "late"] {
+                let take = if mode == "half" { chunks / 2 } else { chunks - 1 }
+                let remaining = size - std.num.min(size, take * 65536)
+                let partial = tee_local_stream(size, take, false)?
+                let before_allocs = std.perf.heap_allocs()
+                let before_bytes = std.perf.heap_bytes()
+                let (left, right) = tee_once(partial)
+                assert std.perf.heap_allocs() - before_allocs <= 1
+                assert std.perf.heap_bytes() - before_bytes <= remaining + 64
+                assert tee_local_len(right) <= remaining + 1
+                tee_check_len_pair(left, right, remaining)?
+            }
+        }
+    }
+
+    let tiny_bytes = tee_ascii_prefix(65537, [])
+    let tiny = Response.new(.Bytes(move tiny_bytes))?.text_stream()?
+    tee_skip_chunks(tiny, 1)?
+    let (left, right) = tiny.tee()
+    assert tee_local_len(right) <= 2
+    assert left.length() == .Some(1) && right.length() == .Some(1)
+    assert tee_read_all_text(left)? == "a"
+    assert tee_read_all_text(right)? == "a"
+}
+
+test "local tee preserves malformed UTF-8 and mid-stream BOM semantics" {
+    let malformed = tee_ascii_prefix(65536, [0xff, 0xc3, 0x28, 0xe2, 0x82, 0x41, 0xf0, 0x9f, 0x8c])
+    let expected = std.text.from_utf8_lossy(malformed[65536..malformed.len()])
+    tee_check_text_tail(malformed, expected, 1)?
+
+    let split = tee_ascii_prefix(65535, [0xe2, 0x82, 0xac, 0xff, 0x41])
+    let expected_split = std.text.from_utf8_lossy(split[65535..split.len()])
+    tee_check_text_tail(split, expected_split, 1)?
+
+    let fresh_bom: Vec<u8> = [239, 187, 191, 0x41, 0x42]
+    tee_check_text_tail(fresh_bom, "AB", 0)?
+
+    let mid_bom = tee_ascii_prefix(65536, [239, 187, 191, 0x41, 0xf0, 0x9f, 0x8c, 0x8d, 0xff, 0x42])
+    let stream = Response.new(.Bytes(mid_bom.clone()))?.text_stream()?
+    tee_skip_chunks(stream, 1)?
+    let expected = "\u{feff}A🌍�B"
+    assert stream.length() == .Some(expected.len())
+    let (original, first_copy) = tee_once(stream)
+    assert original.length() == .Some(expected.len()) && first_copy.length() == .Some(expected.len())
+    assert tee_local_len(first_copy) <= mid_bom.len() - 65536 + 1
+    let (repeat_old, compacted) = tee_once(first_copy)
+    assert repeat_old.length() == .Some(expected.len()) && compacted.length() == .Some(expected.len())
+    assert tee_local_len(compacted) <= mid_bom.len() - 65536 + 1
+    let (read_branch, material_branch) = tee_once(compacted)
+    assert read_branch.length() == .Some(expected.len()) && material_branch.length() == .Some(expected.len())
+    let reader = read_branch.get_reader()?
+    let chunk = reader.read() ?? ""
+    assert chunk == expected
+    assert read_branch.length() == .Some(0)
+    assert reader.read().is_none()
+    reader.release_lock()
+    let response = Response.new(.Stream(move material_branch))?
+    assert response.bytes()? == std.bytes.of_str(expected)
+    let request = Request.new("https://example.test/upload", RequestInit {
+        method: .Some("POST"), duplex: .Some(.Half), body: .Stream(move original),
+    })?
+    assert request.bytes()? == std.bytes.of_str(expected)
+}
+
+test "local tee repeats and BodyInit copies preserve unread state" {
+    let bytes = tee_ascii_prefix(262144, [])
+    let stream = Response.new(.Bytes(bytes.clone()))?.text_stream()?
+    tee_skip_chunks(stream, 1)?
+    let expected = std.text.from_utf8_lossy(bytes[65536..bytes.len()])
+    let (left, right) = tee_once(stream)
+    assert tee_local_len(right) <= expected.len() + 1
+    let current = right
+    for _i in 0..8 {
+        let (extra, next) = tee_once(current)
+        assert tee_local_len(next) <= expected.len() + 1
+        assert extra.length() == .Some(expected.len()) && next.length() == .Some(expected.len())
+        assert tee_read_all_text(extra)? == expected
+        current = next
+    }
+    let second_reader = current.get_reader()?
+    let first_part = second_reader.read() ?? ""
+    assert !first_part.is_empty()
+    second_reader.release_lock()
+    let (a, b) = current.tee()
+    let remaining = expected[first_part.len()..expected.len()]
+    assert a.length() == .Some(remaining.len()) && b.length() == .Some(remaining.len())
+    assert tee_read_all_text(a)? == remaining
+    let response = Response.new(.Stream(move left))?
+    assert response.text()? == expected
+    let request = Request.new("https://example.test/upload", RequestInit {
+        method: .Some("POST"), duplex: .Some(.Half), body: .Stream(move b),
+    })?
+    assert request.text()? == remaining
+}
+
+test "a disturbed local text stream cannot be reused as a BodyInit after release" {
+    let response = Response.new(.Text("abc"))?
+    let (a, b) = response.text_stream()?.tee()
+    let reader = a.get_reader()?
+    assert reader.read() == .Some("abc")
+    reader.release_lock()
+    assert (try Response.new(.Stream(move a))).err() is .Some(.BodyUsed)
+    b.cancel()?
+    assert (try Request.new("https://example.org/", RequestInit {
+        method: .Some("POST"), duplex: .Some(.Half), body: .Stream(move b),
+    })).err() is .Some(.BodyUsed)
+}
+
+test "materializing a local text stream reuses valid bytes and decodes once" {
+    let payload = "\u{feff}${std.text.repeat("Aé🌍", 16384)}"
+    let stream = Response.new(.Text("\u{feff}$payload"))?.text_stream()?
+    let before = std.perf.heap_bytes()
+    let response = Response.new(.Stream(move stream))?
+    assert std.perf.heap_bytes() - before <= 64
+    assert response.body().stream_length() == .Some(payload.len())
+    assert response.bytes()? == std.bytes.of_str(payload)
+
+    let malformed = Response.new(.Bytes(b"\xEF\xBB\xBFx\xFF\xF0\x9F".to_vec()))?.text_stream()?
+    assert Response.new(.Stream(move malformed))?.bytes()? == std.bytes.of_str("x��")
+}
+
+test "local text streams materialize exact bytes at inline and chunk boundaries" {
+    for size in [0u64, 1, 22, 23, 24, 25, 65535, 65536, 65537, 1048576] {
+        let input = tee_ascii_prefix(size, [])
+        let stream = Response.new(.Bytes(input.clone()))?.text_stream()?
+        let rebuilt = Response.new(.Stream(move stream))?
+        assert rebuilt.body().stream_length() == .Some(size)
+        assert rebuilt.bytes()? == input
+    }
+}
+
+test "materialization distinguishes a decoded text stream from a raw byte tail" {
+    let raw = std.bytes.of_str("\u{feff}\u{feff}abcdefghijklmnopqr")
+    raw.push(0xe2)
+    raw.push(0x82)
+    let stream = Response.new(.Bytes(raw.clone()))?.text_stream()?
+    let rebuilt = Response.new(.Stream(move stream))?
+    let expected = "\u{feff}abcdefghijklmnopqr�"
+    assert rebuilt.body().stream_length() == .Some(expected.len())
+    assert rebuilt.bytes()? == std.bytes.of_str(expected)
+
+    // At the same offset a byte stream preserves both the second BOM and
+    // the unfinished UTF-8 scalar, without inserting a replacement character.
+    let expected_tail = raw[3..raw.len()].to_vec()
+    let raw_stream = ReadableStream {
+        local: .Some(move raw),
+        cursor: ByteCursor { position: std.cell.Cell.new(3) },
+    }
+    let bytes = Response.new(.Stream(move raw_stream))?
+    assert bytes.body().stream_length() == .Some(expected_tail.len())
+    assert bytes.bytes()? == expected_tail
+}
+
+test "materialized streams do not retain the decoder's growth capacity" {
+    let stream = Response.new(.Text(std.text.repeat("A", 65536 + 65537)))?.text_stream()?
+    tee_skip_chunks(stream, 1)?
+    let (a, b) = stream.tee()
+    let left = Response.new(.Stream(move a))?
+    let right = Response.new(.Stream(move b))?
+    let .Some(data) = left.body.data else { assert false; return }
+    let .Some(copy) = right.body.data else { assert false; return }
+    assert data.len() == 65537 && copy == data
+    assert data.cap() == data.len() && copy.cap() == copy.len()
+
+    let raw = Vec.filled<u8>(131072, 'A')
+    for i in 0..9 { raw[i] = 255 }
+    let decoded = std.bytes.of_str(std.text.from_utf8_lossy(raw))
+    let source = Response.new(.Bytes(move raw))?.text_stream()?
+    let result = Response.new(.Stream(move source))?
+    let .Some(bytes) = result.body.data else { assert false; return }
+    assert bytes == decoded && bytes.cap() == bytes.len()
+}
+
+test "buffered text streams strip only the initial BOM and decode across chunk boundaries" {
+    let bytes: Vec<u8> = [239, 187, 191]
+    for _i in 3..65535 { bytes.push('a') }
+    for b in std.bytes.of_str("🌍\u{feff}") { bytes.push(b) }
+    bytes.push(226)
+    let response = Response.new(.Bytes(move bytes))?
+    let text = response.text_stream()?
+    assert response.body_used() && response.body().locked()
+    let reader = text.get_reader()?
+    assert text.locked()
+    assert (try text.cancel()) is .Err(.Locked)
+    assert (reader.read() ?? "").len() == 65532
+    reader.release_lock()
+    let (left, right) = text.tee()
+    left.cancel()?
+    let next = right.get_reader()?
+    assert next.read() == .Some("🌍\u{feff}�")
+    assert next.read().is_none()
+    next.release_lock()
+}
+
+test "live incoming stream transfers preserve host source and consume once" {
+    let live = ReadableStream { invocation: 42 }
+    let res = Response.new(.Stream(move live))?
+    assert !res.body.is_null()
+    assert !res.body_used()
+    assert (try res.bytes()).err() is .Some(.LiveBody)
+    assert (try res.array_buffer()).err() is .Some(.LiveBody)
+    assert (try res.text()).err() is .Some(.LiveBody)
+    assert (try res.blob()).err() is .Some(.LiveBody)
+    let err = provide { TestFileClock } { (try res.form_data()).err() }
+    assert err is .Some(.LiveBody)
+    assert (try res.read_json()).err() is .Some(.LiveBody)
+    assert !res.body_used()
+    let stream = res.stream()?
+    assert stream.invocation == 42
+    assert !stream.callback
+    assert !stream.text
+    assert !stream.branched.get()
+    assert res.body_used()
+    assert (try res.stream()).err() is .Some(.Used)
+    assert (try res.text_stream()).err() is .Some(.Used)
+    assert (try res.bytes()).err() is .Some(.Used)
+    assert (try res.try_clone()).err() is .Some(.Used)
+}
+
+test "text_stream decodes host sources, callback output and closed null bodies" {
+    let incoming = ReadableStream { invocation: 42 }
+    let res = Response.new(.Stream(move incoming))?
+    let decoded = res.text_stream()?
+    assert decoded.invocation == 42
+    assert decoded.text
+    assert !decoded.callback
+    assert !decoded.branched.get()
+    assert res.body_used()
+    assert (try res.text_stream()).err() is .Some(.Used)
+
+    let flagged = Response.new(.Stream(move decoded))?
+    assert flagged.stream()?.text
+
+    let generated = Response.new(.Stream(ReadableStream.new([65])))?
+    let callback = generated.text_stream()?
+    assert generated.body_used()
+    assert callback.decode_output
+    assert callback.callback
+    assert callback.invocation == 0
+    assert !callback.text
+    assert callback.state == [65]
+
+    let null = Response.new()?
+    assert (try null.stream()).err() is .Some(.UnsupportedStream)
+    let closed = null.text_stream()?
+    let reader = closed.get_reader()?
+    assert reader.read().is_none()
+    reader.release_lock()
+    assert !null.body_used()
+}
+
+test "tee and try_clone branch live transfers with independent state" {
+    let source = ReadableStream { invocation: 42, text: true }
+    let (left, right) = source.pipe_through([1, 2])?.tee()
+    assert left.invocation == 42
+    assert right.invocation == 42
+    assert left.text && right.text
+    assert left.callback && right.callback
+    assert left.branched.get()
+    assert right.branched.get()
+    assert left.source_id == right.source_id
+    assert left.branch_id != right.branch_id
+    assert left.transform_id != 0 && left.transform_id == right.transform_id
+    left.state.push(9)
+    assert left.state == [1, 2, 9]
+    assert right.state == [1, 2]
+
+    let incoming = ReadableStream { invocation: 42 }
+    let original = Response.new(.Stream(incoming.pipe_through([3, 4])?))?
+    let copy = original.try_clone()?
+    assert !original.body_used()
+    assert !copy.body_used()
+    let left_stream = original.stream()?
+    let right_stream = copy.stream()?
+    assert left_stream.transform_id != 0 && left_stream.transform_id == right_stream.transform_id
+    left_stream.state.push(5)
+    assert right_stream.state == [3, 4]
+    assert left_stream.state == [3, 4, 5]
+    assert left_stream.branched.get()
+    assert right_stream.branched.get()
+    assert left_stream.invocation == 42 && right_stream.invocation == 42
+    assert original.body_used()
+    assert copy.body_used()
+}
+
+test "identical transforms attached independently after tee have different identities" {
+    let source = ReadableStream { invocation: 7, source_id: 3 }
+    let (a, b) = source.tee()
+    let left = a.pipe_through([1, 2])?
+    let right = b.pipe_through([1, 2])?
+    assert left.source_id == right.source_id && left.state == right.state
+    assert left.transform_id != right.transform_id
+    let (first, second) = left.tee()
+    assert first.transform_id == second.transform_id
+    assert first.transform_id != right.transform_id
+}
+
+test "native handoff requires an unchanged live source from the current invocation" {
+    let upload = ReadableStream { invocation: 7 }
+    assert upload.native_source(7) == .Some(0)
+    assert upload.native_source(8).is_none()
+    assert ReadableStream.new().native_source(0).is_none()
+    assert upload.pipe_through()?.native_source(7).is_none()
+    let download = ReadableStream { invocation: 7, source_id: 3 }
+    let response = Response.new(.Stream(move download))?
+    let copy = response.try_clone()?
+    assert response.stream()?.native_source(7).is_none()
+    assert copy.stream()?.native_source(7).is_none()
+    let plain = ReadableStream { invocation: 7, source_id: 5 }
+    let origin = Request.new_server("https://example.org/", RequestInit {
+        method: .Some("POST"), body: .Stream(move plain),
+    })?
+    let forwarded = Request.new_server(origin)?
+    assert forwarded.stream()?.native_source(7) == .Some(5)
+    assert (try origin.stream()).err() is .Some(.Used)
+}
+
+test "length declarations follow stream copies and are cleared by output changes" {
+    let generated = ReadableStream.new().with_length(0)
+    let response = Response.new(.Stream(move generated))?
+    assert response.body.stream_length() == .Some(0)
+    let copy = response.try_clone()?
+    assert copy.stream()?.length() == .Some(0)
+    assert response.text_stream()?.length().is_none()
+    let native = ReadableStream { invocation: 1, source_id: 9 }
+    let sized = native.with_length(4294967297)
+    assert sized.length() == .Some(4294967297)
+    assert !sized.length_changed
+    let same = sized.with_length(4294967297)
+    assert !same.length_changed
+    let overridden = same.with_length(7)
+    assert overridden.length() == .Some(7)
+    assert overridden.length_changed
+    let (kept, other) = overridden.tee()
+    assert kept.length_changed && other.length_changed
+    let transform = kept.pipe_through()?
+    assert transform.length().is_none()
+    assert !transform.length_changed
+    let (a, b) = transform.with_length(123).tee()
+    assert a.length() == .Some(123) && b.length() == .Some(123)
+    assert !a.length_changed && !b.length_changed
+    assert Response.new()?.body.stream_length().is_none()
+    let raw = Response.new(.Bytes([239, 187, 191, 255, 65]))?
+    assert raw.body.stream_length() == .Some(5)
+    let local = raw.text_stream()?.with_length(999)
+    assert local.length() == .Some(4)
+    let reader = local.get_reader()?
+    assert reader.read() == .Some("�A")
+    reader.release_lock()
+    assert local.length() == .Some(0)
+}
+
+test "pipe_through accepts only one transform and preserves the text decision" {
+    let buffered = Response.new(.Text("local"))?
+    assert (try buffered.text_stream()?.pipe_through()).err() is .Some(.UnsupportedStream)
+    let generated = ReadableStream.new([1])
+    assert (try generated.pipe_through([9])).err() is .Some(.UnsupportedStream)
+    let idle = ReadableStream {}
+    assert (try idle.pipe_through([9])).err() is .Some(.UnsupportedStream)
+
+    let plain = ReadableStream { invocation: 42 }
+    let piped = plain.pipe_through()?
+    assert piped.state.is_empty()
+    assert piped.callback
+    assert !piped.text
+    assert (try piped.pipe_through([9])).err() is .Some(.UnsupportedStream)
+
+    let live = Response.new(.Stream(ReadableStream { invocation: 42 }))?
+    let decoded = live.text_stream()?
+    let filtered = decoded.pipe_through([5])?
+    let body = Response.new(.Stream(move filtered))?
+    let out = body.text_stream()?
+    assert body.body_used()
+    assert out.decode_output
+    assert out.callback
+    assert out.invocation == 42
+    assert out.text
+    assert out.state == [5]
+}
+
+priv fn check_stream_length_differential(bytes: Vec<u8>) fails { ResponseError, BodyError } {
+    let response = Response.new(.Bytes(bytes.clone()))?
+    let stream = response.text_stream()?
+    let reader = stream.get_reader()?
+    let total: u64 = 0
+    let pos: u64 = stream.cursor.position.get()
+    loop {
+        let remaining = bytes[pos..bytes.len()]
+        let expected = if pos == 0 {
+            decode_text(remaining).len()
+        } else {
+            std.text.from_utf8_lossy(remaining).len()
+        }
+        assert stream.length() == .Some(expected)
+        let next = reader.read()
+        pos = stream.cursor.position.get()
+        let .Some(chunk) = next else { break }
+        total += chunk.len()
+    }
+    assert stream.length() == .Some(0)
+    assert total == decode_text(bytes).len()
+    reader.release_lock()
+}
+
+priv fn stream_bytes_with(sequence: [u8], at: u64, size: u64) -> Vec<u8> {
+    let bytes = Vec.zeroed_u8(size)
+    for i in 0..sequence.len() { bytes[at + i] = sequence[i] }
+    bytes
+}
+
+test "local text stream length matches lossy decoding across malformed and boundary bytes" {
+    let cases: Vec<Vec<u8>> = [
+        [], [0x41], [239, 187, 191], [239, 187, 191, 0x41],
+        [239, 187, 191, 239, 187, 191, 0x41], [0xff], [0x80], [0xbf],
+        [0xc0, 0x80], [0xc2], [0xe0, 0x80, 0x80], [0xe2, 0x82, 0x41],
+        [0xed, 0xa0, 0x80], [0xf0, 0x9f, 0x8c], [0xf4, 0x90, 0x80, 0x80],
+        [0xf5, 0x80, 0x80, 0x80], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0xf0, 0x9f],
+    ]
+    for bytes in cases { check_stream_length_differential(bytes)? }
+    for i in 0u64..65536 {
+        let bytes: Vec<u8> = [(i / 256).to_u8(), (i % 256).to_u8()]
+        check_stream_length_differential(bytes)?
+    }
+    let sequences: Vec<Vec<u8>> = [
+        [0xc3, 0xa9], [0xe6, 0x97, 0xa5], [0xf0, 0x9f, 0x8c, 0x8d],
+        [0xe2, 0x82], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80],
+        [0xf4, 0x90, 0x80, 0x80], [0xf0, 0x9f, 0x8c], [0xc2], [0xff],
+    ]
+    for sequence in sequences {
+        for offset in 0..sequence.len() {
+            for boundary in [65536u64, 131072] {
+                let bytes = stream_bytes_with(sequence, boundary - offset, 131072 + 16)
+                check_stream_length_differential(bytes)?
+            }
+        }
+    }
+    let bom_bytes = stream_bytes_with([0xc3, 0xa9], 65536 - 1, 65536 + 8)
+    bom_bytes[0] = 239
+    bom_bytes[1] = 187
+    bom_bytes[2] = 191
+    check_stream_length_differential(bom_bytes)?
+    let dense: Vec<u8> = []
+    for i in 0u64..131072 {
+        dense.push(match i % 8 {
+            0 => 0xff, 1 => 0x80, 2 => 0xe2, 3 => 0x82, 4 => 0x41,
+            5 => 0xed, 6 => 0xa0, _ => 0x80,
+        })
+    }
+    check_stream_length_differential(dense)?
+}
+
+test "local text length recovers after runs of incomplete UTF-8 sequences" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([0xc2], "\u{a0}"), ([0xe0, 0xa0], "\u{800}"), ([0xf4, 0x8f, 0x80], "\u{10f000}"),
+    ]
+    for (prefix, valid) in cases {
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..24 { bytes.push_bytes(prefix) }
+        bytes.push_str(valid)
+        bytes.push_str("é 日本語 🌍")
+        for _ in 0..32 { bytes.push_byte(0x80) }
+        for _ in 0..24 { bytes.push_bytes(prefix) }
+        check_stream_length_differential(bytes.into_vec())?
+    }
+}
+
+priv fn stream_mixed_bytes(lines: u64, invalid: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let line = "Información_日本語_Créditos_🌍\n"
+    for _i in 0..lines {
+        out.push_str(line)
+        if invalid { out.push_byte(0xff) }
+    }
+    out.into_vec()
+}
+
+test "local text stream length caches repeated queries without allocation" {
+    let bytes = stream_mixed_bytes(2000, true)
+    let response = Response.new(.Bytes(bytes.clone()))?
+    let stream = response.text_stream()?.with_length(999)
+    let expected = decode_text(bytes).len()
+    let allocs = std.perf.heap_allocs()
+    let heap = std.perf.heap_bytes()
+    assert stream.length() == .Some(expected)
+    assert std.perf.heap_allocs() == allocs && std.perf.heap_bytes() == heap
+    for _ in 0..256 { assert stream.length() == .Some(expected) }
+    assert std.perf.heap_allocs() == allocs && std.perf.heap_bytes() == heap
+    let reader = stream.get_reader()?
+    let chunks: u64 = 0
+    let consumed: u64 = 0
+    loop {
+        let before_allocs = std.perf.heap_allocs()
+        let before_heap = std.perf.heap_bytes()
+        assert stream.length() == .Some(expected - consumed)
+        assert std.perf.heap_allocs() == before_allocs && std.perf.heap_bytes() == before_heap
+        let next = reader.read()
+        let .Some(chunk) = next else { break }
+        consumed += chunk.len()
+        chunks += 1
+    }
+    assert chunks >= 2 && consumed == expected
+    assert stream.length() == .Some(0)
+    reader.release_lock()
+}
+
+test "local text stream length follows tee, cancellation and BOM position" {
+    let bytes = stream_mixed_bytes(2000, false)
+    let expected = decode_text(bytes).len()
+    let stream = Response.new(.Bytes(bytes))?.text_stream()?
+    assert stream.length() == .Some(expected)
+    let reader = stream.get_reader()?
+    let first = reader.read() ?? ""
+    assert !first.is_empty()
+    let after_first = expected - first.len()
+    assert stream.length() == .Some(after_first)
+    reader.release_lock()
+    let (left, right) = stream.tee()
+    assert left.length() == .Some(after_first) && right.length() == .Some(after_first)
+    let left_reader = left.get_reader()?
+    let next = left_reader.read() ?? ""
+    assert left.length() == .Some(after_first - next.len())
+    assert right.length() == .Some(after_first)
+    assert (try left.cancel()) is .Err(.Locked)
+    left_reader.cancel()
+    assert left.length() == .Some(0)
+    left_reader.release_lock()
+    assert left.length() == .Some(0)
+    let right_reader = right.get_reader()?
+    right_reader.cancel()
+    assert right.length() == .Some(0)
+    right_reader.release_lock()
+    let bom = Response.new(.Bytes([239, 187, 191, 239, 187, 191, 0x41]))?.text_stream()?
+    assert bom.length() == .Some(4)
+    let bom_reader = bom.get_reader()?
+    assert bom_reader.read() == .Some("\u{feff}A")
+    assert bom.length() == .Some(0)
+    assert bom_reader.read().is_none()
+    bom_reader.release_lock()
+}
+
+test "local text stream length counts BOM after partial read and isolates tee branches" {
+    let bytes = Vec.zeroed_u8(65536)
+    bytes.push(239)
+    bytes.push(187)
+    bytes.push(191)
+    bytes.push(0x41)
+    let stream = Response.new(.Bytes(bytes))?.text_stream()?
+    let reader = stream.get_reader()?
+    let first = reader.read() ?? ""
+    assert first.len() == 65536
+    assert stream.length() == .Some(4)
+    assert reader.read() == .Some("\u{feff}A")
+    assert stream.length() == .Some(0)
+    reader.release_lock()
+
+    let bytes = stream_mixed_bytes(2000, false)
+    let expected = decode_text(bytes).len()
+    let stream = Response.new(.Bytes(bytes))?.text_stream()?
+    let reader = stream.get_reader()?
+    let first = reader.read() ?? ""
+    assert !first.is_empty()
+    reader.release_lock()
+    let remaining = expected - first.len()
+    let (left, right) = stream.tee()
+    let left_reader = left.get_reader()?
+    let next = left_reader.read() ?? ""
+    let left_remaining = remaining - next.len()
+    assert left.length() == .Some(left_remaining)
+    assert right.length() == .Some(remaining)
+    left_reader.cancel()
+    assert left.length() == .Some(0)
+    assert right.length() == .Some(remaining)
+    left_reader.release_lock()
+    assert left.length() == .Some(0)
+    assert right.length() == .Some(remaining)
+    let right_reader = right.get_reader()?
+    let right_next = right_reader.read() ?? ""
+    assert right.length() == .Some(remaining - right_next.len())
+    right_reader.cancel()
+    assert right.length() == .Some(0)
+    right_reader.release_lock()
+}

@@ -1,0 +1,512 @@
+namespace web_sys
+
+/// Errors raised when validating or mutating a [[web_sys.Headers]] list.
+@derive(Copy, Eq)
+pub enum HeaderError {
+    InvalidName,
+    InvalidValue,
+    Immutable,
+}
+
+@derive(Copy, Eq)
+priv enum HeaderGuard {
+    None,
+    Request,
+    Server,
+    RequestNoCors,
+    Response,
+    Immutable,
+}
+
+/// A WHATWG Fetch header list with a mutation guard.
+///
+/// Header names are stored byte-lowercased, while duplicate name/value pairs are
+/// preserved in insertion order. Iteration sorts names and combines duplicate
+/// values with ", " except `Set-Cookie`, whose values stay separate. Values
+/// follow Fetch ByteString rules; a host may restrict them further when sending
+/// over HTTP.
+pub struct Headers {
+    priv guard: HeaderGuard = .None,
+    priv pairs: Vec<(str, str)> = [],
+    // Credential names whose current values were supplied entirely by the Server.
+    priv replaced: Vec<str> = [],
+}
+
+// Single source for Server outbound credential omission names.
+priv fn is_credential_header_name(name: str) -> bool {
+    name == "cookie" || name == "authorization"
+}
+
+priv fn Headers.note_replacement(mut h: Headers, name: str) {
+    if h.guard is .Server && is_credential_header_name(name) && !h.replaced.contains(name) {
+        h.replaced.push(name.clone())
+    }
+}
+
+// Fetch appends the extracted Blob type directly, preserving trailing spaces.
+fn Headers.append_inferred_type(mut h: Headers, mime: str) fails { HeaderError } {
+    check_mutable(h)?
+    h.pairs.push(("content-type", mime.clone()))
+}
+
+/// Ordered input preserves repeated fields, including Set-Cookie.
+pub fn Headers.new(init: [(str, str)] = []) -> Headers fails { HeaderError } {
+    let result = Headers {}
+    for pair in init { result.append(pair.0, pair.1)? }
+    result
+}
+
+/// Record form of HeadersInit. Case-distinct keys are appended in map order.
+pub fn Headers.from_record(init: Map<str, str>) -> Headers fails { HeaderError } {
+    let result = Headers {}
+    let names = init.keys_view()
+    let values = init.values_view()
+    for i in 0..names.len() {
+        result.append(names[i], values[i])?
+    }
+    result
+}
+
+fn is_http_ws(b: u8) -> bool {
+    b == '\t' || b == '\r' || b == '\n' || b == ' '
+}
+
+@inline
+priv fn is_http_ws_block(bytes: [u8], at: u64) -> bool {
+    let v = std.simd.u8x32.load(bytes, at)
+    ((v == std.simd.u8x32.splat('\t')) | (v == std.simd.u8x32.splat('\r')) |
+        (v == std.simd.u8x32.splat('\n')) | (v == std.simd.u8x32.splat(' '))).all()
+}
+
+fn trim_http(value: str) -> str {
+    let n = value.len()
+    if n == 0 || (!is_http_ws(value.byte(0)) && !is_http_ws(value.byte(n - 1))) {
+        return value.clone()
+    }
+    let a: u64 = 0
+    let b = n
+    // Skip full padding blocks at the boundaries, then trim any remaining padding byte by byte.
+    if n >= 32 {
+        let bytes: [u8] = value
+        while a + 32 <= b && is_http_ws_block(bytes, a) { a += 32 }
+        while a + 32 <= b && is_http_ws_block(bytes, b - 32) { b -= 32 }
+    }
+    while a < b && is_http_ws(value.byte(a)) { a += 1 }
+    while b > a && is_http_ws(value.byte(b - 1)) { b -= 1 }
+    value[a..b].clone()
+}
+
+// HTTP tchar: ASCII letters, digits, and the token punctuation.
+priv const TOKEN_BYTES: std.bytes.ByteSet = std.bytes.ByteSet.of(
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+)
+
+fn is_token_char(c: u8) -> bool { TOKEN_BYTES.contains(c) }
+
+fn valid_name(name: str) -> bool {
+    name.len() != 0 && TOKEN_BYTES.find_first_not(name, 0).is_none()
+}
+
+@inline
+priv fn valid_value(value: str) -> bool {
+    let n = value.len()
+    if n > 0 {
+        let first = value.byte(0)
+        let last = value.byte(n - 1)
+        if first == '\t' || first == ' ' || last == '\t' || last == ' ' { return false }
+    }
+    // Fetch header values are ByteStrings, not HTTP reason phrases. In valid UTF-8,
+    // a code point exceeds U+00FF exactly when a byte exceeds 0xC3.
+    let bytes: [u8] = value
+    let i: u64 = 0
+    if n >= 32 {
+        let zero = std.simd.u8x32.splat(0)
+        let lf = std.simd.u8x32.splat('\n')
+        let cr = std.simd.u8x32.splat('\r')
+        let max = std.simd.u8x32.splat(0xC3)
+        while i + 32 <= n {
+            let v = std.simd.u8x32.load(bytes, i)
+            if ((v == zero) | (v == lf) | (v == cr) | (v > max)).any() { return false }
+            i += 32
+        }
+    }
+    for b in bytes[i..n] {
+        if b == 0 || b == '\r' || b == '\n' || b > 0xC3 { return false }
+    }
+    true
+}
+
+priv fn lower_name(name: str) -> str fails { HeaderError } {
+    if !valid_name(name) { fail .InvalidName }
+    std.text.ascii_lower_str(name)
+}
+
+priv fn is_prefix(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    std.text.eq_ignore_ascii_case(s[0..prefix.len()], prefix)
+}
+
+/// True if the value contains a CORS-unsafe request-header byte.
+priv fn has_cors_unsafe_byte(value: str) -> bool {
+    let sb: [u8] = value
+    for b in sb {
+        if (b < 0x20 && b != '\t') || b == 0x7f { return true }
+        if b == 0x22 || b == 0x28 || b == 0x29 || b == 0x3a || b == 0x3c || b == 0x3e || b == 0x3f || b == 0x40 || b == 0x5b || b == 0x5c || b == 0x5d || b == 0x7b || b == 0x7d { return true }
+    }
+    false
+}
+
+priv fn language_value_ok(value: str) -> bool {
+    let sb: [u8] = value
+    for b in sb {
+        let ok = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == ' ' || b == '*' || b == ',' || b == '-' || b == '.' || b == ';' || b == '='
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mime_type_allowed(value: str) -> bool {
+    // CORS checks the essence of a single MIME type, never the last
+    // successfully parsed member of a comma-separated list.
+    let end = value.find(";") ?? value.len()
+    let essence = std.text.ascii_lower_str(value[0..end].trim())
+    essence == "application/x-www-form-urlencoded" || essence == "multipart/form-data" || essence == "text/plain"
+}
+
+/// Whether (name, value) is a CORS-safelisted request-header.
+priv fn is_cors_safelisted(name: str, value: str) -> bool {
+    // ByteString represents each Latin-1 code point as one byte.
+    if value.len() > 128 {
+        let count: u64 = 0
+        for _c in value.chars() {
+            count += 1
+            if count > 128 { return false }
+        }
+    }
+    if name == "accept" { return !has_cors_unsafe_byte(value) }
+    if name == "accept-language" || name == "content-language" { return language_value_ok(value) }
+    if name == "content-type" {
+        if has_cors_unsafe_byte(value) { return false }
+        return mime_type_allowed(value)
+    }
+    false
+}
+
+priv fn is_no_cors_safelisted_name(name: str) -> bool {
+    name == "accept" || name == "accept-language" || name == "content-language" || name == "content-type"
+}
+
+priv fn is_no_cors_safelisted(name: str, value: str) -> bool {
+    if !is_no_cors_safelisted_name(name) { return false }
+    is_cors_safelisted(name, value)
+}
+
+// Fetch's get, decode, and split preserves quoted strings, including commas.
+fn header_separator(value: str, start: u64, separator: u8) -> u64 {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let i = start
+    while i < n {
+        // Avoid a block search for adjacent separators and short list members.
+        let short_end = if n - i > 32 { i + 9 } else { i }
+        while i < short_end {
+            let b = bytes[i]
+            if b == separator { return i }
+            if b == '"' { break }
+            i += 1
+        }
+        if i == short_end {
+            i = std.bytes.find_byte2(bytes, i, n, separator, '"')
+            if i == n || bytes[i] == separator { return i }
+        }
+        i += 1
+        while i < n {
+            let b = bytes[i]
+            i += 1
+            if b == '"' { break }
+            if b == '\\' && i < n { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn is_forbidden_request_header_name(name: str) -> bool {
+    if name == "accept-charset" || name == "accept-encoding" || name == "access-control-request-headers" || name == "access-control-request-method" || name == "connection" || name == "content-length" || name == "cookie" || name == "cookie2" || name == "date" || name == "dnt" || name == "expect" || name == "host" || name == "keep-alive" || name == "origin" || name == "referer" || name == "set-cookie" || name == "te" || name == "trailer" || name == "transfer-encoding" || name == "upgrade" || name == "via" {
+        return true
+    }
+    is_prefix(name, "proxy-") || is_prefix(name, "sec-")
+}
+
+fn forbidden_method(method: str) -> bool {
+    std.text.eq_ignore_ascii_case(method, "connect") ||
+        std.text.eq_ignore_ascii_case(method, "trace") ||
+        std.text.eq_ignore_ascii_case(method, "track")
+}
+
+priv fn is_forbidden_request_header(name: str, value: str) -> bool {
+    if is_forbidden_request_header_name(name) { return true }
+    if name == "x-http-method" || name == "x-http-method-override" || name == "x-method-override" {
+        let start = 0
+        while start < value.len() {
+            let end = header_separator(value, start, ',')
+            let a = start
+            let b = end
+            while a < b && is_http_ws(value.byte(a)) { a += 1 }
+            while b > a && is_http_ws(value.byte(b - 1)) { b -= 1 }
+            let method = value[a..b]
+            if forbidden_method(method) { return true }
+            start = end + 1
+        }
+    }
+    false
+}
+
+priv fn is_forbidden_response_header_name(name: str) -> bool {
+    name == "set-cookie" || name == "set-cookie2"
+}
+
+priv fn check_mutable(h: Headers) fails { HeaderError } {
+    if h.guard is .Immutable { fail .Immutable }
+}
+
+priv fn combined_raw(h: Headers, name: str) -> Option<str> {
+    let found = false
+    let out = ""
+    for p in h.pairs {
+        if p.0 == name {
+            if found { out.push(", ") }
+            out.push(p.1)
+            found = true
+        }
+    }
+    if found { .Some(out) } else { .None }
+}
+
+priv fn remove_raw(mut h: Headers, name: str) -> bool {
+    let before = h.pairs.len()
+    h.pairs.retain { pair => pair.0 != name }
+    before != h.pairs.len()
+}
+
+priv fn remove_privileged_no_cors(mut h: Headers) {
+    let _ = remove_raw(mut h, "range")
+}
+
+/// Replaces the first matching pair in place and removes later duplicates.
+priv fn set_raw(mut h: Headers, move name: str, move value: str) {
+    let first: Option<u64> = .None
+    let index = 0
+    h.pairs.retain { pair =>
+        let keep = pair.0 != name || first.is_none()
+        if pair.0 == name && first.is_none() { first = .Some(index) }
+        index += 1
+        keep
+    }
+    if first is .Some(i) {
+        h.pairs[i].1 = move value
+    } else {
+        h.pairs.push((move name, move value))
+    }
+}
+
+/// Validates and appends a header, applying the current guard.
+pub fn Headers.append(mut h: Headers, raw_name: str, raw_value: str) fails { HeaderError } {
+    let value = trim_http(raw_value)
+    let name = lower_name(raw_name)?
+    if !valid_value(value) { fail .InvalidValue }
+    check_mutable(h)?
+    if h.guard is .Request {
+        if is_forbidden_request_header(name, value) { return }
+    } else if h.guard is .Response {
+        if is_forbidden_response_header_name(name) { return }
+    } else if h.guard is .RequestNoCors {
+        let combined = match combined_raw(h, name) {
+            .Some(existing) => {
+                let out = existing
+                out.push(", ")
+                out.push(value)
+                out
+            },
+            .None => value.clone(),
+        }
+        if !is_no_cors_safelisted(name, combined) { return }
+    }
+    if h.guard is .Server && is_credential_header_name(name) && !h.replaced.contains(name) {
+        // Reverse presence finds the latest same-name entry. Each gap before an
+        // append is scanned once per credential, so appends stay amortized linear.
+        let present = false
+        let i = h.pairs.len()
+        while i > 0 {
+            i -= 1
+            if h.pairs[i].0 == name { present = true; break }
+        }
+        if !present { h.replaced.push(name.clone()) }
+    }
+    h.pairs.push((move name, move value))
+    if h.guard is .RequestNoCors { remove_privileged_no_cors(mut h) }
+}
+
+/// Validates and sets a header (first occurrence stays in place, duplicates drop).
+pub fn Headers.set(mut h: Headers, raw_name: str, raw_value: str) fails { HeaderError } {
+    let value = trim_http(raw_value)
+    let name = lower_name(raw_name)?
+    if !valid_value(value) { fail .InvalidValue }
+    check_mutable(h)?
+    if h.guard is .Request {
+        if is_forbidden_request_header(name, value) { return }
+    } else if h.guard is .Response {
+        if is_forbidden_response_header_name(name) { return }
+    } else if h.guard is .RequestNoCors {
+        if !is_no_cors_safelisted(name, value) { return }
+    }
+    h.note_replacement(name)
+    set_raw(mut h, move name, move value)
+    if h.guard is .RequestNoCors { remove_privileged_no_cors(mut h) }
+}
+
+/// Validates and deletes every pair with a matching name.
+pub fn Headers.delete(mut h: Headers, raw_name: str) fails { HeaderError } {
+    let name = lower_name(raw_name)?
+    check_mutable(h)?
+    if h.guard is .Request {
+        if is_forbidden_request_header(name, "") { return }
+    } else if h.guard is .Response {
+        if is_forbidden_response_header_name(name) { return }
+    } else if h.guard is .RequestNoCors {
+        if !is_no_cors_safelisted_name(name) && name != "range" { return }
+    }
+    h.note_replacement(name)
+    if remove_raw(mut h, name) && h.guard is .RequestNoCors { remove_privileged_no_cors(mut h) }
+}
+
+/// Returns the combined value for a header name, or `None`.
+pub fn Headers.get(h: Headers, raw_name: str) -> Option<str> fails { HeaderError } {
+    let name = lower_name(raw_name)?
+    combined_raw(h, name)
+}
+
+/// Returns whether a header name is present.
+pub fn Headers.has(h: Headers, raw_name: str) -> bool fails { HeaderError } {
+    let name = lower_name(raw_name)?
+    for p in h.pairs {
+        if p.0 == name { return true }
+    }
+    false
+}
+
+/// Returns all `Set-Cookie` values in insertion order.
+pub fn Headers.get_set_cookie(h: Headers) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(1)
+    for p in h.pairs {
+        if p.0 == "set-cookie" { out.push(p.1.clone()) }
+    }
+    out
+}
+
+/// Returns a snapshot of the individual stored `(name, value)` pairs in insertion
+/// order, with cloned names and values. Duplicate names and `Set-Cookie` lines
+/// stay separate and empty values are preserved. Fetch `entries()` remains
+/// unchanged: it still sorts and combines duplicate non-cookie values.
+pub fn Headers.raw_entries(h: Headers) -> Vec<(str, str)> {
+    h.pairs.clone()
+}
+
+/// Returns sorted, combined `(name, value)` pairs, keeping each `Set-Cookie` separate.
+pub fn Headers.entries(h: Headers) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(h.pairs.len())
+    h.for_each(|value: str, name: str| -> () {
+        out.push((name.clone(), value.clone()))
+    })
+    out
+}
+
+pub fn Headers.keys(h: Headers) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(h.pairs.len())
+    for pair in h.pairs { out.push(pair.0.clone()) }
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.Ord.cmp(a, b) })
+    out.dedup_by(|a: str, b: str| -> bool { a != "set-cookie" && a == b })
+    out
+}
+
+pub fn Headers.values(h: Headers) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(h.pairs.len())
+    h.for_each(|value: str, name: str| -> () {
+        let _ = name
+        out.push(value.clone())
+    })
+    out
+}
+
+/// Calls `f(value, name)` for each sorted, combined header pair.
+pub fn Headers.for_each(h: Headers, f: (str, str) -> () fails E) fails E {
+    let n = h.pairs.len()
+    if n == 0 { return }
+    if n == 1 {
+        f(h.pairs[0].1, h.pairs[0].0)?
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        std.Ord.cmp(h.pairs[a].0, h.pairs[b].0)
+    })
+    let at = 0
+    while at < n {
+        let first = order[at]
+        let name = h.pairs[first].0
+        if name == "set-cookie" || at + 1 == n || h.pairs[order[at + 1]].0 != name {
+            f(h.pairs[first].1, name)?
+            at += 1
+            continue
+        }
+        let next = at + 1
+        while next < n && h.pairs[order[next]].0 == name { next += 1 }
+        let value = h.pairs[first].1.clone()
+        let j = at + 1
+        while j < next {
+            value.push(", ")
+            value.push(h.pairs[order[j]].1)
+            j += 1
+        }
+        f(value, name)?
+        at = next
+    }
+}
+
+/// Freezes the header list so later mutations fail with [[HeaderError.Immutable]].
+pub fn Headers.freeze(mut h: Headers) {
+    h.guard = .Immutable
+}
+
+// Bound spare slots even after modest edits to a large list. Keep a little
+// headroom for small lists and allocator rounding on freshly cloned lists.
+fn Headers.compact_pairs(mut h: Headers) {
+    let capacity = h.pairs.cap()
+    let length = h.pairs.len()
+    if length == 0 && capacity > 0 {
+        h.pairs = []
+    } else if capacity - length > 32 {
+        let pairs = std.mem.take(mut h.pairs)
+        let compact = Vec.with_capacity<(str, str)>(length)
+        for pair in move pairs { compact.push(move pair) }
+        h.pairs = move compact
+    }
+}
+
+/// Reapply a browser request guard before combining duplicates. One unsafe line must not
+/// discard earlier accepted values for that name.
+fn Headers.for_request(source: Headers, guard: HeaderGuard) -> Headers fails { HeaderError } {
+    let result = Headers { guard }
+    for pair in source.pairs { result.append(pair.0, pair.1)? }
+    result
+}
+
+/// Apply the response guard to an already validated HeadersInit list.
+fn Headers.guard_response(mut h: Headers, server: bool) {
+    if server {
+        h.guard = .None
+        return
+    }
+    h.pairs.retain { pair => !is_forbidden_response_header_name(pair.0) }
+    h.guard = .Response
+}

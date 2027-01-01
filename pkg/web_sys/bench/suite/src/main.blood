@@ -1,0 +1,128 @@
+namespace web_sys_bench
+
+priv const QUERY: str =
+    "?q=hello%20world&tag=one&tag=two&currency=%E2%82%AC&note=caf%C3%A9+%26+tea&empty="
+priv const QUERY_EXPECTED: str =
+    "q=hello+world&tag=one&tag=two&currency=%E2%82%AC&note=caf%C3%A9+%26+tea&empty="
+priv const PAIRS_EXPECTED: str =
+    "a+b=%7E%21*%27%28%29%C3%A9%F0%9F%98%80%00%0A%25%26%3D%2B%3F%2F%3A%3B%2C%5B%5D%23&long=aaaaaaaaaa+bbbbbbbbbb+cccccccccc+dddddddddd&empty="
+priv const URL_INPUT: str = "https://bücher.example/café?q=it's#frag"
+priv const URL_EXPECTED: str = "https://xn--bcher-kva.example/caf%C3%A9?q=it%27s#frag"
+priv const DECODER_EXPECTED: str = "é€🌍\u{0}\u{80}��A��\u{FEFF}�"
+
+priv fn keep_text(move value: str) -> str { value }
+
+priv fn keep_pairs(move pairs: Vec<(str, str)>) -> Vec<(str, str)> { pairs }
+
+priv fn keep_bytes(move bytes: Vec<u8>) -> Vec<u8> { bytes }
+
+priv fn check_query(_input: str, _fixture: view str, output: view str) -> str {
+    if output == QUERY_EXPECTED { "" } else { "unexpected URLSearchParams serialization: $output" }
+}
+
+priv fn encode_pairs(mut pairs: Vec<(str, str)>) -> str {
+    let params = web_sys.URLSearchParams.new("")
+    for pair in pairs { params.append(pair.0.clone(), pair.1.clone()) }
+    params.to_string()
+}
+
+priv fn check_pairs(_input: Vec<(str, str)>, _fixture: view Vec<(str, str)>, output: view str) -> str {
+    if output == PAIRS_EXPECTED { "" } else { "unexpected URLSearchParams encoding: $output" }
+}
+
+priv fn headers_entries(input: Vec<(str, str)>) -> Vec<(str, str)> {
+    let result = try {
+        let headers = web_sys.Headers.new(input.view_of())?
+        headers.entries()
+    }
+    match result {
+        .Ok(entries) => entries,
+        .Err(_) => [],
+    }
+}
+
+priv fn check_headers(_input: Vec<(str, str)>, _fixture: view Vec<(str, str)>, output: view Vec<(str, str)>) -> str {
+    let expected: Vec<(str, str)> = [
+        ("set-cookie", "a=1; Path=/"),
+        ("set-cookie", "b=2"),
+        ("x-dup", "first, second, third, "),
+    ]
+    if output == expected { "" } else { "unexpected Headers entries" }
+}
+
+priv fn canonical_url(input: str) -> str {
+    match web_sys.URL.parse(input, .None) {
+        .Some(url) => url.to_string(),
+        .None => "",
+    }
+}
+
+priv fn check_url(_input: str, _fixture: view str, output: view str) -> str {
+    if output == URL_EXPECTED { "" } else { "unexpected URL serialization: $output" }
+}
+
+priv fn decode_utf8(input: Vec<u8>) -> str {
+    let result = try {
+        let decoder = web_sys.TextDecoder.new("utf-8")?
+        decoder.decode(input.view_of(), false)?
+    }
+    match result {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+}
+
+priv fn check_decoder(_input: Vec<u8>, _fixture: view Vec<u8>, output: view str) -> str {
+    if output == DECODER_EXPECTED { "" } else { "unexpected TextDecoder output: $output" }
+}
+
+priv fn define(mut s: deltick.Suite) {
+    s.conditions = "dev-only portable web_sys microbenchmarks"
+    let pairs: Vec<(str, str)> = [
+        ("a b", "~!*'()é😀\u{0}\n%&=+?/:;,[]#"),
+        ("long", "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd"),
+        ("empty", ""),
+    ]
+    let header_pairs: Vec<(str, str)> = [
+        ("X-Dup", " first, second "),
+        ("Set-Cookie", "a=1; Path=/"),
+        ("x-dup", "third"),
+        ("set-cookie", "b=2"),
+        ("X-DUP", ""),
+    ]
+    let bytes: Vec<u8> = [
+        0xef, 0xbb, 0xbf, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x8c, 0x8d,
+        0, 0xc2, 0x80, 0x80, 0xe2, 65, 0xe0, 0x80, 0xef, 0xbb, 0xbf, 0xf0, 0x90,
+    ]
+    s.describe("native") { b =>
+        b.describe("headers") { group =>
+            group.fixture("init-entries", deltick.Fixture<Vec<(str, str)>, Vec<(str, str)>, Vec<(str, str)>> {
+                param: header_pairs.clone(), batch: 128, setup: keep_pairs, validate: check_headers
+            }) { input => headers_entries(input) }
+        }
+        b.describe("text-decoder") { group =>
+            group.fixture("utf8", deltick.Fixture<Vec<u8>, Vec<u8>, str> {
+                param: bytes.clone(), batch: 128, setup: keep_bytes, validate: check_decoder
+            }) { input => decode_utf8(input) }
+        }
+        b.describe("url") { group =>
+            group.fixture("idna-canonicalize", deltick.Fixture<str, str, str> {
+                param: URL_INPUT, batch: 128, setup: keep_text, validate: check_url
+            }) { input => canonical_url(input) }
+        }
+        b.describe("url-search-params") { group =>
+            group.fixture("append-encode", deltick.Fixture<Vec<(str, str)>, Vec<(str, str)>, str> {
+                param: pairs.clone(), batch: 128, setup: keep_pairs, validate: check_pairs
+            }) { input => encode_pairs(mut input) }
+            group.fixture("parse-serialize", deltick.Fixture<str, str, str> {
+                param: QUERY, batch: 128, setup: keep_text, validate: check_query
+            }) { input => web_sys.URLSearchParams.new(input).to_string() }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, deltick.UsageSys } {
+        deltick.cli(define)
+    }
+}

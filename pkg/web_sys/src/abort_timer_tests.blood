@@ -1,0 +1,190 @@
+namespace web_sys
+
+priv layer TestAbortTimer: AbortTimer {
+    let watched: std.cell.Cell<u64> = std.cell.Cell.new(0)
+
+    fn schedule(milliseconds: u64, id: u64) {
+        assert milliseconds == 0
+        assert id != 0
+    }
+
+    fn request_id() -> u64 { watched.get() }
+
+    fn watch_request(id: u64) {
+        assert watched.get() == 0
+        watched.set(id)
+    }
+
+    fn retain_controller(id: u64) { assert id != 0 }
+}
+
+test "a zero timeout waits for host delivery and settles timers and subscriptions once" {
+    provide { TestAbortTimer } {
+        let timer = AbortSignal.timeout(0)
+        let ids = timer.timer_ids()
+        assert ids.len() == 1
+        let id = ids[0]
+        defer release_timeout(id)
+        let nested = AbortSignal.any([timer.clone(), AbortSignal.any([timer.clone()])])
+        let subscription = nested.subscribe()?
+        defer subscription.close()
+
+        assert !timer.aborted()
+        assert nested.timer_ids() == ids
+        assert subscription.take().is_none()
+        fire_request(id)
+        assert !timer.aborted()
+        fire_timeout(id)
+        fire_timeout(id)
+        assert nested.reason() == .Some("TimeoutError")
+        assert nested.timer_ids().is_empty()
+        assert nested.timed_out()
+        assert nested.for_host().timed_out()
+        assert !AbortSignal.abort("TimeoutError").timed_out()
+        let pending = subscription.take()
+        assert pending.is_some()
+        if pending is .Some(event) {
+            assert event.reason == "TimeoutError"
+            assert event.timed_out
+        }
+        assert subscription.take().is_none()
+        let settled = AbortSignal.any([nested.clone()])
+        release_timeout(id)
+        assert settled.reason() == .Some("TimeoutError")
+        assert settled.timed_out()
+    }
+}
+
+test "invocation-owned controllers retain the first reason until host cleanup" {
+    provide { TestAbortTimer } {
+        let first = AbortController.new()
+        let first_id = first.owner
+        let second = AbortController.for_invocation()
+        let second_id = second.owner
+        let linked = AbortSignal.any([first.signal.clone(), second.signal.clone()])
+        let command = linked.for_host()
+
+        release_timeout(first_id)
+        first.abort("left first")
+        first.close()
+        second.abort("left second")
+        second.close()
+        assert linked.reason() == .Some("left first")
+        assert command.reason() == .Some("left first")
+        assert command.timer_ids().is_empty()
+
+        let settled = linked.for_host()
+        release_controller(first_id)
+        release_controller(second_id)
+        release_controller(first_id)
+        assert settled.reason() == .Some("left first")
+        assert linked.reason() == .Some("AbortError")
+    }
+}
+
+test "host handoffs retain request and timer sources without giving live locals to the host" {
+    provide { TestAbortTimer } {
+        let incoming = open_request(false)
+        let request_id = AbortTimer.request_id()
+        defer release_request(request_id)
+        let again = open_request(false)
+        assert incoming.sources == again.sources
+        let timer = AbortSignal.timeout(0)
+        let timer_id = timer.timer_ids()[0]
+        defer release_timeout(timer_id)
+        let scope = AbortScope.new()
+        defer scope.close()
+        let controller = scope.controller()
+        let host = AbortSignal.any([controller.signal.clone(), incoming, again, timer.clone()]).for_host()
+        controller.close()
+        assert host.follows_request()
+        assert host.timer_ids() == [timer_id]
+        let watched = host.subscribe()?
+        defer watched.close()
+        match move (try AbortSignal.from_request(false).subscribe()) {
+            .Err(error) => assert error is .RequestSourceUnavailable,
+            .Ok(unexpected) => {
+                unexpected.close()
+                assert false
+            },
+        }
+
+        let race = AbortSignal.any([open_request(false), timer.clone()])
+        let racing = race.subscribe()?
+        defer racing.close()
+        fire_request(request_id)
+        fire_timeout(timer_id)
+        assert host.reason() == .Some("AbortError")
+        assert watched.take().is_some()
+        assert watched.take().is_none()
+        assert race.reason() == .Some("AbortError")
+        assert !race.timed_out()
+        assert open_request(false).reason() == .Some("AbortError")
+        let pending = racing.take()
+        assert pending.is_some()
+        if pending is .Some(event) {
+            assert event.reason == "AbortError"
+            assert !event.timed_out
+        }
+    }
+}
+
+test "a large timeout handoff keeps independent deadlines until host cleanup" {
+    provide { TestAbortTimer } {
+        let scope = AbortScope.new()
+        defer scope.close()
+        let local = scope.controller()
+        defer local.close()
+        let sources: Vec<AbortSignal> = [local.signal.clone()]
+        let ids: Vec<u64> = []
+        for _ in 0..384 {
+            let timer = AbortSignal.timeout(0)
+            ids.push(timer.timer_ids()[0])
+            sources.push(move timer)
+        }
+        let all = AbortSignal.any(sources).for_host()
+        let last = sources[sources.len() - 1].clone()
+        assert all.timer_ids() == ids
+
+        local.abort("cancelled locally")
+        fire_timeout(ids[1])
+        fire_timeout(ids[0])
+        assert all.timed_out()
+        assert all.timer_ids().is_empty()
+        assert !last.aborted()
+        let settled = all.for_host()
+        for id in ids { release_timeout(id) }
+        fire_timeout(ids[ids.len() - 1])
+        assert last.reason() == .Some("AbortError")
+        assert !last.timed_out()
+        assert settled.reason() == .Some("TimeoutError")
+        assert settled.timed_out()
+    }
+}
+
+test "a stale link overrides an earlier timer but leaves a captured timeout intact" {
+    provide { TestAbortTimer } {
+        let timer = AbortSignal.timeout(0)
+        let id = timer.timer_ids()[0]
+        defer release_timeout(id)
+        let scope = AbortScope.new()
+        let controller = scope.controller()
+        let signal = AbortSignal.any([timer.clone(), controller.signal.clone()])
+        fire_timeout(id)
+        controller.abort("local")
+        controller.close()
+        assert signal.timed_out()
+        let captured = signal.for_host()
+        scope.close()
+
+        let next_scope = AbortScope.new()
+        defer next_scope.close()
+        let replacement = next_scope.controller()
+        defer replacement.close()
+        replacement.abort("unrelated")
+        assert !signal.timed_out()
+        assert signal.reason() == .Some("AbortError")
+        assert captured.timed_out()
+        assert captured.reason() == .Some("TimeoutError")
+    }
+}

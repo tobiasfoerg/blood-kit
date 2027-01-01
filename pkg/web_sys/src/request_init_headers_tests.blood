@@ -1,0 +1,155 @@
+namespace web_sys
+
+test "Server init construction does not allocate another owned header list" {
+    let url = URL.new("https://example.test/")?
+    let headers = Headers.new()?
+    for i in 0..64 {
+        headers.append("X-Account-$i", "region-a|tenant-149|document-read|example account permissions")?
+    }
+    let before = std.perf.heap_bytes()
+    let original = Request.new_server(url, RequestInit { headers: .Some(move headers) })?
+    assert std.perf.heap_bytes() - before <= 512
+    let start_control = std.perf.heap_bytes()
+    let control = Request.new_server(original)?
+    let inherited_bytes = std.perf.heap_bytes() - start_control
+    let start_changed = std.perf.heap_bytes()
+    let changed = Request.new_server(original, RequestInit { redirect: .Some(.Manual) })?
+    assert std.perf.heap_bytes() - start_changed <= inherited_bytes + 512
+    assert control.headers.raw_entries().len() == 64
+    assert changed.headers.raw_entries() == original.headers.raw_entries()
+
+    // Both densely assembled vectors and already compact clones can keep their buffer.
+    let small = Headers.new()?
+    for i in 0..33 { small.append("X-Account-$i", "region-a|tenant-149|document-read|example account permissions")? }
+    let cloned = small.clone()
+    let before_small = std.perf.heap_bytes()
+    let from_assembled = Request.new_server(url, RequestInit { headers: .Some(move small) })?
+    let from_clone = Request.new_server(url, RequestInit { headers: .Some(move cloned) })?
+    assert std.perf.heap_bytes() - before_small <= 512
+    assert from_assembled.headers.raw_entries() == from_clone.headers.raw_entries()
+}
+
+test "Server init releases emptied header storage without losing credential replacement markers" {
+    let url = URL.new("https://example.test/")?
+    let original = Request.new_server(url)?
+    original.headers.delete("Cookie")?
+    for _i in 0..4096 { original.headers.append("X-Discard", "a")? }
+    original.headers.delete("X-Discard")?
+    assert original.headers.pairs.cap() >= 4096
+    let headers = move original.headers
+    headers.freeze()
+    let request = Request.new_server(url, RequestInit { headers: .Some(move headers) })?
+    assert request.headers.pairs.cap() == 0
+    assert request.headers.replaced == ["cookie"]
+    request.headers.append("Cookie", "session=new")?
+    assert request.headers.get("cookie")? == .Some("session=new")
+}
+
+test "Server init compacts duplicate sets and response-filtered header lists" {
+    let url = URL.new("https://example.test/")?
+    let edited = Request.new_server(url)?
+    for _i in 0..4096 { edited.headers.append("Authorization", "previous")? }
+    edited.headers.set("Authorization", "new")?
+    assert edited.headers.pairs.cap() >= 4096
+    let request = Request.new_server(url, RequestInit { headers: .Some(move edited.headers) })?
+    assert request.headers.pairs.cap() <= 2
+    assert request.headers.raw_entries() == [("authorization", "new")]
+    assert request.headers.replaced == ["authorization"]
+
+    for kept in [20u64, 42, 43, 64] {
+        let headers = Headers.new()?
+        for _i in 0..kept { headers.append("X-Keep", "a")? }
+        for _i in kept..128 { headers.append("Set-Cookie", "discard")? }
+        let response = Response.new(.Empty, ResponseInit { headers: move headers })?
+        assert response.headers.pairs.cap() == 128
+        let request = Request.new_server(url, RequestInit { headers: .Some(move response.headers) })?
+        assert request.headers.pairs.len() == kept
+        assert request.headers.get_set_cookie().is_empty()
+        assert request.headers.pairs.cap() - kept <= 32
+    }
+}
+
+test "Server init bounds spare slots even when most of the list survives edits" {
+    let url = URL.new("https://example.test/")?
+    for kept in [1366u64, 2048, 3072] {
+        let headers = Headers.new()?
+        for i in 0..kept { headers.append("X-Keep", "account=${i}; permissions=team:write,repository:read")? }
+        for _i in kept..4096 { headers.append("X-Discard", "a")? }
+        headers.delete("X-Discard")?
+        assert headers.pairs.cap() >= 4096
+        let request = Request.new_server(url, RequestInit { headers: .Some(move headers) })?
+        assert request.headers.pairs.len() == kept
+        assert request.headers.pairs.cap() == kept
+        assert request.headers.pairs[0] == ("x-keep", "account=0; permissions=team:write,repository:read")
+        assert request.headers.pairs[kept - 1] == ("x-keep", "account=${kept - 1}; permissions=team:write,repository:read")
+    }
+}
+
+test "owned Server init headers adopt the Server guard and preserve stored lines" {
+    let response = Response.new_server(.Blob(Blob.new([], "text/plain ")), ResponseInit {
+        headers: Headers.new([
+            ("Cookie", "session=new"), ("Set-Cookie", "a=1"), ("X-Empty", ""),
+            ("Set-Cookie", "b=2"), ("Cookie", "theme=dark"),
+        ])?,
+    })?
+    response.headers.freeze()
+    let original = Request {
+        inherited_credentials: true, url: "https://example.test/",
+        headers: Headers.new([("Authorization", "previous"), ("X-Original", "yes")])?,
+    }
+    let copy = Request.new_server(original, RequestInit { headers: .Some(response.headers.clone()) })?
+    assert copy.headers.raw_entries() == [
+        ("cookie", "session=new"), ("set-cookie", "a=1"), ("x-empty", ""),
+        ("set-cookie", "b=2"), ("cookie", "theme=dark"), ("content-type", "text/plain "),
+    ]
+    assert !copy.should_omit_credential("cookie")
+    assert !copy.headers.has("authorization")? && !copy.headers.has("x-original")?
+    assert original.should_omit_credential("authorization")
+    copy.headers.append("Cookie", "locale=en")?
+    assert copy.headers.get("cookie")? == .Some("session=new, theme=dark, locale=en")
+    assert (try response.headers.delete("cookie")) is .Err(.Immutable)
+}
+
+test "Server init metadata changes preserve inherited and replaced credential state" {
+    let headers = Headers.new([("Cookie", "session=old"), ("Authorization", "previous")])?
+    let base = Request {
+        inherited_credentials: true, url: "https://example.test/", headers: move headers,
+    }
+    let edited = Request.new_server(base, RequestInit { credentials: .Some(.Include) })?
+    edited.headers.append("Cookie", "theme=dark")?
+    edited.headers.set("Authorization", "explicit")?
+    let forwarded = Request.new_server(edited, RequestInit { redirect: .Some(.Manual) })?
+    assert forwarded.should_omit_credential("cookie")
+    assert !forwarded.should_omit_credential("authorization")
+    assert forwarded.headers.get("cookie")? == .Some("session=old, theme=dark")
+    assert forwarded.headers.get("authorization")? == .Some("explicit")
+    assert base.should_omit_credential("authorization")
+    assert base.headers.get("cookie")? == .Some("session=old")
+}
+
+test "browser init headers still normalize inferred types and enforce request guards before transfer" {
+    let response = Response.new_server(.Blob(Blob.new([], "text/plain ")), ResponseInit {
+        headers: Headers.new([
+            ("Cookie", "session=new"), ("X-HTTP-Method-Override", "PATCH, TrAcE"),
+            ("Accept", "text/plain"), ("Accept", "bad:value"),
+        ])?,
+    })?
+    let base = Request.new("https://example.test/", RequestInit { method: .Some("POST"), body: .Text("original") })?
+    assert (try Request.new(base, RequestInit {
+        method: .Some("TRACE"), headers: .Some(response.headers.clone()),
+    })).err() is .Some(.InvalidMethod)
+    assert !base.body_used()
+    assert (try Request.new(base, RequestInit {
+        method: .Some("GET"), headers: .Some(response.headers.clone()),
+    })).err() is .Some(.BodyNotAllowed)
+    assert !base.body_used()
+    let cors = Request.new(base.try_clone()?, RequestInit { headers: .Some(response.headers.clone()) })?
+    assert cors.headers.get("content-type")? == .Some("text/plain")
+    assert cors.headers.get("accept")? == .Some("text/plain, bad:value")
+    assert !cors.headers.has("cookie")? && !cors.headers.has("x-http-method-override")?
+    let no_cors = Request.new(base, RequestInit { mode: .Some(.NoCors), headers: .Some(response.headers.clone()) })?
+    assert no_cors.headers.get("content-type")? == .Some("text/plain")
+    assert no_cors.headers.get("accept")? == .Some("text/plain")
+    assert base.body_used()
+    assert no_cors.text()? == "original"
+}

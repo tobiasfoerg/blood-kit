@@ -1,0 +1,228 @@
+namespace web_sys
+
+@derive(Copy)
+priv struct Utf16State {
+    priv leading_byte: Option<u8> = .None,
+    priv leading_surrogate: Option<u32> = .None,
+}
+
+priv const UTF16_ASCII_MIN_BYTES: u64 = 256
+priv const UTF16_ASCII_LE_MASK: [u8; 16] = [
+    0x80, 0xff, 0x80, 0xff, 0x80, 0xff, 0x80, 0xff,
+    0x80, 0xff, 0x80, 0xff, 0x80, 0xff, 0x80, 0xff,
+]
+// A shuffle index outside 0..16 produces zero, leaving room for the other half.
+priv const UTF16_ASCII_FIRST_HALF: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 32, 32, 32, 32, 32, 32, 32, 32]
+priv const UTF16_ASCII_SECOND_HALF: [u8; 16] = [32, 32, 32, 32, 32, 32, 32, 32, 0, 2, 4, 6, 8, 10, 12, 14]
+
+@derive(Copy)
+priv struct Utf16Ascii {
+    priv mask: simd<u8, 16>,
+    priv first: simd<u8, 16>,
+    priv second: simd<u8, 16>,
+}
+
+@inline(always)
+priv fn Utf16Ascii.new(big_endian: bool) -> Utf16Ascii {
+    // Reject the high bit of each low byte and all bits of each high byte.
+    // XOR swaps the alternating masks for BE; its low bytes also shift by one.
+    let swap_mask = std.simd.u8x16.splat(if big_endian { 0x7f } else { 0 })
+    let shift = std.simd.u8x16.splat(if big_endian { 1 } else { 0 })
+    Utf16Ascii {
+        mask: std.simd.u8x16.from_array(UTF16_ASCII_LE_MASK) ^ swap_mask,
+        first: std.simd.u8x16.wrapping_add(std.simd.u8x16.from_array(UTF16_ASCII_FIRST_HALF), shift),
+        second: std.simd.u8x16.wrapping_add(std.simd.u8x16.from_array(UTF16_ASCII_SECOND_HALF), shift),
+    }
+}
+
+@inline(always)
+priv fn Utf16Ascii.accepts(ascii: Utf16Ascii, first: simd<u8, 16>, second: simd<u8, 16>) -> bool {
+    !std.simd.boolx16.any(((first | second) & ascii.mask) != std.simd.u8x16.splat(0))
+}
+
+@inline(always)
+priv fn Utf16Ascii.narrow(ascii: Utf16Ascii, first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(first, ascii.first) | std.simd.u8x16.swizzle(second, ascii.second)
+}
+
+// Append only whole ASCII blocks, stopping immediately before the first block
+// containing a non-ASCII unit. Batch writes through a fixed-size stack buffer
+// to avoid temporary heap allocations.
+priv fn append_utf16_ascii(
+    mut output: std.text.Builder, input: [u8], start: u64, ascii: Utf16Ascii,
+) -> u64 {
+    let scratch: [u8; 512] = [0; 512]
+    let at = start
+    let used: u64 = 0
+    while input.len() - at >= 32 {
+        let a = std.simd.u8x16.load(input, at)
+        let b = std.simd.u8x16.load(input, at + 16)
+        if !ascii.accepts(a, b) { break }
+        std.simd.u8x16.store(ascii.narrow(a, b), mut scratch, used)
+        used += 16
+        at += 32
+        if used == scratch.len() {
+            let appended = try output.push_utf8(scratch)
+            assert appended.is_ok()
+            used = 0
+        }
+    }
+    if used != 0 {
+        let appended = try output.push_utf8(scratch[0..used])
+        assert appended.is_ok()
+    }
+    at - start
+}
+
+@inline(always)
+priv fn append_utf16_error(mut output: std.text.Builder, fatal: bool) fails { TextDecoderError } {
+    if fatal { fail .InvalidData }
+    output.push_str("�")
+}
+
+priv fn utf16_output_capacity(n: u64) -> u64 {
+    // Keep small reservations in the allocator's size classes. Round larger
+    // reservations like str so slight expansion doesn't immediately double
+    // the output buffer when the input ends just below a power of two.
+    if n <= 4096 || n > (1u64 << 63u64) { return n }
+    1u64 << (64u64 - std.u64.leading_zeros(n - 1))
+}
+
+priv fn decode_utf16(mut decoder: TextDecoder, input: [u8], stream: bool) -> str fails { TextDecoderError } {
+    let big_endian = decoder.encoding_id is .Utf16Be
+    let keep_bom = decoder.ignore_bom()
+    let n = input.len()
+    let fatal = decoder.fatal()
+    if n == 0 {
+        if stream || (decoder.utf16.leading_byte.is_none() && decoder.utf16.leading_surrogate.is_none()) {
+            return ""
+        }
+        if fatal { fail .InvalidData }
+        return "�"
+    }
+    if n >= UTF16_ASCII_MIN_BYTES && n % 2 == 0 &&
+        decoder.utf16.leading_byte.is_none() && decoder.utf16.leading_surrogate.is_none() {
+        let start: u64 = 0
+        if !decoder.bom_seen && !keep_bom {
+            let first = if big_endian { std.bytes.load_u16_be(input, 0) } else { std.bytes.load_u16_le(input, 0) }
+            if first == 0xfeff { start = 2 }
+        }
+        if try_utf16_ascii(input[start..n], big_endian) is .Some(text) {
+            decoder.bom_seen = true
+            return text
+        }
+    }
+
+    let ascii = Utf16Ascii.new(big_endian)
+    let output = std.text.Builder.with_capacity(utf16_output_capacity(n))
+    let at: u64 = 0
+    let next_ascii = if n >= UTF16_ASCII_MIN_BYTES { 0u64 } else { n }
+    while at < n {
+        let unit: u32 = if decoder.utf16.leading_byte is .Some(first) {
+            let byte = input[at]
+            decoder.utf16.leading_byte = .None
+            at += 1
+            if big_endian { (first.to_u32() << 8) | byte.to_u32() }
+            else { (byte.to_u32() << 8) | first.to_u32() }
+        } else {
+            if n - at < 2 {
+                decoder.utf16.leading_byte = .Some(input[at])
+                break
+            }
+            let unit = if big_endian { std.bytes.load_u16_be(input, at).to_u32() }
+                       else { std.bytes.load_u16_le(input, at).to_u32() }
+            if unit < 128 && at >= next_ascii && n - at >= 32 && decoder.utf16.leading_surrogate.is_none() {
+                let count = append_utf16_ascii(mut output, input, at, ascii)
+                at += count
+                // Skip the rejected block before looking for another ASCII run.
+                next_ascii = at + std.num.min(n - at, 32u64)
+                if count != 0 {
+                    decoder.bom_seen = true
+                    continue
+                }
+            }
+            at += 2
+            unit
+        }
+        let trailing_surrogate = unit >= 0xdc00 && unit <= 0xdfff
+        if decoder.utf16.leading_surrogate is .Some(leading) {
+            decoder.utf16.leading_surrogate = .None
+            if trailing_surrogate {
+                let scalar = 0x10000 + ((leading - 0xd800) << 10) + (unit - 0xdc00)
+                let _ = output.push_scalar(scalar)
+                decoder.bom_seen = true
+                continue
+            }
+            // The current unit still needs to be processed after the error.
+            append_utf16_error(mut output, fatal)?
+            decoder.bom_seen = true
+        }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            decoder.utf16.leading_surrogate = .Some(unit)
+            continue
+        }
+        if trailing_surrogate {
+            if fatal { fail .InvalidData }
+            let high_byte_offset: u64 = if big_endian { 0 } else { 1 }
+            // A second consecutive low surrogate is another lone surrogate.
+            if n - at >= 2 && (input[at + high_byte_offset] & 0xfc) == 0xdc {
+                output.push_str("��")
+                at += 2
+            } else {
+                output.push_str("�")
+            }
+        } else if unit != 0xfeff || decoder.bom_seen || keep_bom {
+            let _ = output.push_scalar(unit)
+        }
+        decoder.bom_seen = true
+    }
+    // A truncated unit and a pending high surrogate together are one error.
+    if !stream && (decoder.utf16.leading_byte.is_some() || decoder.utf16.leading_surrogate.is_some()) {
+        append_utf16_error(mut output, fatal)?
+    }
+    output.finish()
+}
+
+// Input consists of whole UTF-16 code units with any stripped BOM removed.
+priv fn try_utf16_ascii(input: [u8], big_endian: bool) -> Option<str> {
+    let ascii = Utf16Ascii.new(big_endian)
+    let low: u64 = if big_endian { 1 } else { 0 }
+    let high = 1 - low
+    let n = input.len()
+    let vector_end = n - n % 32
+    let scan_end = n - n % 64
+    let at: u64 = 0
+    while at < scan_end {
+        let a = std.simd.u8x16.load(input, at) | std.simd.u8x16.load(input, at + 16)
+        let b = std.simd.u8x16.load(input, at + 32) | std.simd.u8x16.load(input, at + 48)
+        if !ascii.accepts(a, b) { return .None }
+        at += 64
+    }
+    while at < vector_end {
+        let a = std.simd.u8x16.load(input, at)
+        let b = std.simd.u8x16.load(input, at + 16)
+        if !ascii.accepts(a, b) { return .None }
+        at += 32
+    }
+    while at < n {
+        if input[at + high] != 0 || input[at + low] >= 128 { return .None }
+        at += 2
+    }
+
+    // Reject mixed chunks before allocating; this buffer becomes the string.
+    let out = std.bytes.Bytes.zeroed(n / 2)
+    let dst = out.slice_mut(0, n / 2)
+    at = 0
+    while at < vector_end {
+        let a = std.simd.u8x16.load(input, at)
+        let b = std.simd.u8x16.load(input, at + 16)
+        std.simd.u8x16.store(ascii.narrow(a, b), mut dst, at / 2)
+        at += 32
+    }
+    while at < n {
+        dst[at / 2] = input[at + low]
+        at += 2
+    }
+    let text = out.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "example"
+    version: "0.1.0"
+    entry: "example.main"
+    src: "src"
+    deps: [Dep { name: "web_sys", source: .Path { path: "../.." }, caps: [] }]
+    caps: [.Env, .Stdio]
+}

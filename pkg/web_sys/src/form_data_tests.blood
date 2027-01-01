@@ -1,0 +1,653 @@
+namespace web_sys
+
+@budget(max_heap_allocs: 0)
+priv fn borrowed_file_size(form: FormData) -> Option<u64> {
+    let .Some(value) = form.get_view("upload") else { return .None }
+    if value is .File(file) { return .Some(file.size()) }
+    .None
+}
+
+test "borrowed form lookup returns the first matching file without copying bytes" {
+    let form = FormData.new()
+    assert borrowed_file_size(form).is_none()
+    let bytes: Vec<u8> = []
+    for _ in 0..4096 { bytes.push(255) }
+    form.append_file("upload", file_from_mime(move bytes, "sample.bin", "application/octet-stream"))
+    form.append_text("upload", "next")
+    assert borrowed_file_size(form) == .Some(4096)
+    let copy = form.get("upload")
+    form.set_text("upload", "changed")
+    assert borrowed_file_size(form).is_none()
+    let .Some(.File(file)) = copy else {
+        assert false
+        return
+    }
+    assert file.size() == 4096
+}
+
+test "multipart boundary lookalikes in preamble and payload are ordinary data" {
+    let res = Response.new(.Text(
+        "--b --\r\n--b--extra\r\n--b \t\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\none\r\n--b --\r\n--b--extra\r\ntwo\r\n--b-- \t"
+    ), ResponseInit { headers: Headers.new([("Content-Type", "multipart/form-data; boundary=b")])? })?
+    let form = provide { TestFileClock } { res.form_data()? }
+    let .Some(.Text(value)) = form.get("x") else {
+        assert false
+        return
+    }
+    assert value == "one\r\n--b --\r\n--b--extra\r\ntwo"
+}
+
+test "multipart rejects a padded closing lookalike without a real closing delimiter" {
+    let res = Response.new(.Text(
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\none\r\n--b --\r\ntwo"
+    ), ResponseInit { headers: Headers.new([("Content-Type", "multipart/form-data; boundary=b")])? })?
+    let err = provide { TestFileClock } { (try res.form_data()).err() }
+    assert err is .Some(.InvalidFormData)
+}
+
+test "multipart parser ignores a preamble and epilogue around delimiters" {
+    let body = std.bytes.of_str(
+        "--boundaryX\r\npreamble\r\n--boundary\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--boundary--\r\nepilogue"
+    )
+    let form = provide { TestFileClock } { FormData.parse_multipart(body.view_of(), "boundary")? }
+    assert FormData.keys(form) == ["field"]
+    let .Some(.Text(value)) = FormData.get(form, "field") else {
+        assert false
+        return
+    }
+    assert value == "value"
+    let leading_crlf = std.bytes.of_str(
+        "\r\n--boundary\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\ny\r\n--boundary--\r\n"
+    )
+    let second = provide { TestFileClock } { FormData.parse_multipart(leading_crlf.view_of(), "boundary")? }
+    assert FormData.keys(second) == ["x"]
+    let missing = std.bytes.of_str("preamble without a delimiter")
+    let missing_err = provide { TestFileClock } { (try FormData.parse_multipart(missing.view_of(), "boundary")).err() }
+    assert missing_err is .Some(.Malformed)
+}
+
+test "multipart parser accepts whitespace around Content-Disposition separators" {
+    let body = std.bytes.of_str(
+        "--b\r\nContent-Disposition: form-data \t; name = \"note\"\r\n\r\nhello\r\n--b\r\ncontent-disposition: form-data ; name = \"upload\" ; ignored=\"x\\\"y\" ; filename = \"note.txt\"\r\ncontent-type: Text/Plain; note=\"MiXeD\"\r\n\r\ndata\r\n--b--\r\n"
+    )
+    let form = provide { TestFileClock } { FormData.parse_multipart(body.view_of(), "b")? }
+    assert FormData.keys(form) == ["note", "upload"]
+    let .Some(.Text(note)) = FormData.get(form, "note") else {
+        assert false
+        return
+    }
+    assert note == "hello"
+    let .Some(.File(file)) = FormData.get(form, "upload") else {
+        assert false
+        return
+    }
+    assert file.name == "note.txt"
+    assert file.type_ == "Text/Plain; note=\"MiXeD\""
+    assert file.last_modified == 1736179000123
+    assert file.bytes() == [100, 97, 116, 97]
+}
+
+@budget(max_heap_allocs: 32)
+priv fn parse_long_multipart_form(body: [u8]) -> FormData fails { FormDataError } {
+    provide { TestFileClock } { FormData.parse_multipart(body, "b")? }
+}
+
+test "multipart decoding keeps each owned long field name and value" {
+    let name = std.text.repeat("東京é🙂", 8)
+    let text = std.text.repeat("Québec☃", 8)
+    let part = "--b\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$text\r\n"
+    let body = std.text.repeat(part, 12)
+    body.push("--b--\r\n")
+    let form = parse_long_multipart_form(body)?
+    assert form.keys() == Vec.filled(12, name.clone())
+    let values = form.get_all(name)
+    assert values.len() == 12
+    for value in values {
+        let .Text(decoded) = value else {
+            assert false
+            return
+        }
+        assert decoded == text
+    }
+}
+
+test "multipart round trip keeps literal backslashes, MIME case and binary bytes" {
+    let form = FormData.new()
+    let file = file_from_mime([0, 255, 13, 10], "dir\\data.bin\\\\", "Application/Octet-Stream; note=MiXeD")
+    file.last_modified = 123
+    form.append_text("field\\part\\", "old")
+    form.append_file("upload\\", move file)
+    form.set_text("field\\part\\", "value")
+    let res = Response.new(.FormData(move form))?
+    let bytes = res.try_clone()?.bytes()?
+    assert bytes_contain_str(bytes.view_of(), "name=\"field\\part\\\"\r\n")
+    assert bytes_contain_str(bytes.view_of(), "name=\"upload\\\"; filename=\"dir\\data.bin\\\\\"\r\n")
+    assert bytes_contain_str(bytes.view_of(), "Content-Type: Application/Octet-Stream; note=MiXeD\r\n")
+    let parsed = provide { TestFileClock } { res.form_data()? }
+    assert parsed.keys() == ["field\\part\\", "upload\\"]
+    let .Some(.Text(text)) = parsed.get("field\\part\\") else {
+        assert false
+        return
+    }
+    assert text == "value"
+    let .Some(.File(parsed_file)) = parsed.get("upload\\") else {
+        assert false
+        return
+    }
+    assert parsed_file.name == "dir\\data.bin\\\\"
+    assert parsed_file.type_ == "Application/Octet-Stream; note=MiXeD"
+    assert parsed_file.last_modified == 1736179000123
+    assert parsed_file.bytes() == [0, 255, 13, 10]
+}
+
+test "multipart parses long disposition names and filenames with literal percent escapes" {
+    let prefix = ""
+    for _ in 0..512 { prefix.push("abcdeλ-") }
+    let name = "${prefix}%0D%0A%22\\"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--b\r\nContent-Disposition: form-data; ignored=\"escaped\\\"quote\"; NAME=\"$name\"; Filename=\"${prefix}%22")
+    body.push_byte(0xff)
+    body.push_str("\\\" \t\r\n\r\nx\r\n--b--\r\n")
+    let response = Response.new(.Bytes(body.into_vec()), ResponseInit {
+        headers: Headers.new([("Content-Type", "multipart/form-data; boundary=b")])?,
+    })?
+    let form = provide { TestFileClock } { response.form_data()? }
+    assert form.keys() == [name.clone()]
+    let .Some(.File(file)) = form.get_view(name) else {
+        assert false
+        return
+    }
+    assert file.name() == "${prefix}%22�\\"
+    assert file.bytes() == ['x']
+}
+
+test "multipart rejects malformed disposition suffixes beyond the short header path" {
+    let prefix = ""
+    for _ in 0..512 { prefix.push("abcdefgh") }
+    let headers = Headers.new([("Content-Type", "multipart/form-data; boundary=b")])?
+    for suffix in ["", "\0\"", "\n\"", "\r\"", "\r\n \"", "\"x", "\"; NAME=dup"] {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"$prefix${suffix}\r\n\r\nx\r\n--b--\r\n"
+        let response = Response.new(.Text(body), ResponseInit { headers: headers.clone() })?
+        let err = provide { TestFileClock } { (try response.form_data()).err() }
+        assert err is .Some(.InvalidFormData)
+    }
+}
+
+priv fn expected_text_multipart(boundary: str, name: str, value: str) -> Vec<u8> {
+    std.bytes.of_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n--${boundary}--\r\n")
+}
+
+test "FormData response bulk-normalizes text newlines without changing ordinary bytes" {
+    let prefix = ""
+    for _ in 0..256 { prefix.push("ordinary-λ-") }
+    let form = FormData.new()
+    form.append_text("note", "${prefix}\r\n\r\n\n\r\r\nend")
+    let response = Response.new(.FormData(move form))?
+    let actual = response.bytes()?
+    let boundary = boundary_for(1)
+    let expected = expected_text_multipart(
+        boundary,
+        "note",
+        "${prefix}\r\n\r\n\r\n\r\n\r\nend",
+    )
+    assert actual == expected
+}
+
+test "multipart boundary selection scans every entry component with gaps and duplicates" {
+    let form = FormData.new()
+    form.append_text(boundary_for(7), "plain")
+    form.append_text("text", "${boundary_for(2)}x${boundary_for(2)}${boundary_for(4)}")
+    let binary = std.bytes.Bytes.new()
+    binary.push_bytes([255, 0, 128, 13, 10])
+    // The first token starts at byte 63 and crosses the search block boundary.
+    for _ in 5..63 { binary.push_byte(255) }
+    binary.push_str("----BloodFormDataBoundary0000000000000001")
+    binary.push_byte(255)
+    binary.push_str(boundary_for(7))
+    binary.push_str(boundary_for(9))
+    let file_data = binary.into_vec()
+    form.append_file(
+        boundary_for(5),
+        file_from_mime(file_data.clone(), boundary_for(3), boundary_for(6)),
+    )
+    let (raw, mime) = form.multipart()
+    let chosen = boundary_for(8)
+    assert mime == "multipart/form-data; boundary=${chosen}"
+    let parsed = provide { TestFileClock } { FormData.parse_multipart(raw.view_of(), chosen)? }
+    assert parsed.keys() == [boundary_for(7), "text", boundary_for(5)]
+    let .Some(.File(file)) = parsed.get(boundary_for(5)) else {
+        assert false
+        return
+    }
+    assert file.name == boundary_for(3)
+    assert file.type_ == boundary_for(6)
+    assert file.bytes() == file_data
+}
+
+test "multipart boundary gap can be the first bit of the final bitmap byte" {
+    let text = std.bytes.Bytes.new()
+    for counter in 1..=7 { text.push_str(boundary_for(counter)) }
+    let value = text.into_str_lossy()
+    // Exactly seven token widths and no other input bytes: the limit is 8.
+    let form = FormData.new()
+    form.append_text("", value.clone())
+    let (raw, mime) = form.multipart()
+    let expected = "----BloodFormDataBoundary0000000000000008"
+    assert mime == "multipart/form-data; boundary=${expected}"
+    assert raw == expected_text_multipart(expected, "", value)
+}
+
+test "multipart boundary tokens do not span separate entry components" {
+    let form = FormData.new()
+    let token1 = boundary_for(1)
+    form.append_text("left", token1[0..40].clone())
+    form.append_text("right", token1[40..token1.len()].clone())
+    let (_, mime) = form.multipart()
+    assert mime == "multipart/form-data; boundary=${token1}"
+}
+
+test "multipart boundary selection handles case, huge counters, malformed near matches and overlaps" {
+    let form = FormData.new()
+    for counter in 1..=9 {
+        form.append_text("field_${counter}", boundary_for(counter))
+    }
+    let noisy = std.bytes.Bytes.new()
+    noisy.push_str("----BloodFormDataBoundary000000000000000")
+    noisy.push_str("----BloodFormDataBoundary000000000000000g")
+    noisy.push_str("----BloodFormDataBoundary000000000000000A")
+    noisy.push_str("----bloodformdataboundary000000000000000a")
+    noisy.push_str(boundary_for(0))
+    noisy.push_str(boundary_for(std.u64.MAX))
+    form.append_text("noise", noisy.into_str_lossy())
+    let (_, mime) = form.multipart()
+    assert mime == "multipart/form-data; boundary=${boundary_for(10)}"
+
+    let overlap = FormData.new()
+    overlap.append_text(
+        "text",
+        "----BloodFormDataBoundary----BloodFormDataBoundary${boundary_for(1)}----BloodFormDataBoundary${boundary_for(2)}",
+    )
+    let (_, overlap_mime) = overlap.multipart()
+    assert overlap_mime == "multipart/form-data; boundary=${boundary_for(3)}"
+
+    let suffix = FormData.new()
+    suffix.append_text("text", "${boundary_for(1)}${boundary_for(2)}z")
+    let (_, suffix_mime) = suffix.multipart()
+    assert suffix_mime == "multipart/form-data; boundary=${boundary_for(3)}"
+}
+
+test "multipart boundary selection preserves exact nested output bytes" {
+    let inner = FormData.new()
+    inner.append_text("note", "value")
+    let boundary1 = boundary_for(1)
+    let (inner_raw, inner_mime) = inner.multipart()
+    assert inner_mime == "multipart/form-data; boundary=${boundary1}"
+    assert inner_raw == expected_text_multipart(boundary1, "note", "value")
+
+    let outer = FormData.new()
+    outer.append_text("meta", boundary1.clone())
+    outer.append_file("nested", file_from_mime(inner_raw.clone(), "inner.txt", inner_mime))
+    let boundary2 = boundary_for(2)
+    let (outer_raw, outer_mime) = outer.multipart()
+    assert outer_mime == "multipart/form-data; boundary=${boundary2}"
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("--${boundary2}\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n${boundary1}\r\n--${boundary2}\r\nContent-Disposition: form-data; name=\"nested\"; filename=\"inner.txt\"\r\nContent-Type: ${inner_mime}\r\n\r\n")
+    expected.push_bytes(inner_raw.view_of())
+    expected.push_str("\r\n--${boundary2}--\r\n")
+    assert outer_raw == expected.into_vec()
+
+    let decoded = provide { TestFileClock } { FormData.parse_multipart(outer_raw.view_of(), boundary2)? }
+    let .Some(.Text(meta)) = decoded.get("meta") else {
+        assert false
+        return
+    }
+    assert meta == boundary1
+    let .Some(.File(nested)) = decoded.get("nested") else {
+        assert false
+        return
+    }
+    assert nested.type_ == inner_mime
+    assert nested.bytes() == inner_raw
+    let inner_decoded = provide { TestFileClock } {
+        FormData.parse_multipart(nested.bytes().view_of(), boundary1)?
+    }
+    let .Some(.Text(note)) = inner_decoded.get("note") else {
+        assert false
+        return
+    }
+    assert note == "value"
+}
+
+test "FormData filename methods preserve ordering and File metadata" {
+    let form = FormData.new()
+    let original = file_from_mime([255], "original.txt", "text/plain; note=MiXeD")
+    original.last_modified = 123
+    let response = Response.new(.Bytes([0]), ResponseInit {
+        headers: Headers.new([("Content-Type", "multipart/mixed; boundary=MiXeD")])?,
+    })?
+    provide { TestFileClock } {
+        form.append("field", .Text("first"))
+        form.append_blob("blob", response.blob()?, .Some("data.bin"))
+        form.append("field", .Text("duplicate"))
+    }
+    form.append_file("original", original.clone())
+    form.append_file("renamed", original.clone(), .Some("copy.txt"))
+    provide { TestFileClock } {
+        form.set_blob("field", Blob.new([255]), .Some(""))
+        form.set_blob("default", Blob.new([0]))
+    }
+    form.set_file("renamed", move original, .Some("replacement.txt"))
+    assert form.keys() == ["field", "blob", "original", "renamed", "default"]
+    let .Some(.File(replaced)) = form.get("field") else {
+        assert false
+        return
+    }
+    assert replaced.name == ""
+    assert replaced.last_modified == 1736179000123
+    assert replaced.bytes() == [255]
+    let .Some(.File(blob)) = form.get("blob") else {
+        assert false
+        return
+    }
+    assert blob.name == "data.bin"
+    assert blob.type_ == "multipart/mixed;boundary=MiXeD"
+    assert blob.last_modified == 1736179000123
+    let .Some(.File(kept)) = form.get("original") else {
+        assert false
+        return
+    }
+    assert kept.name == "original.txt"
+    assert kept.last_modified == 123
+    let .Some(.File(renamed)) = form.get("renamed") else {
+        assert false
+        return
+    }
+    assert renamed.name == "replacement.txt"
+    assert renamed.type_ == "text/plain; note=MiXeD"
+    assert renamed.last_modified == 123
+    assert renamed.bytes() == [255]
+    let .Some(.File(defaulted)) = form.get("default") else {
+        assert false
+        return
+    }
+    assert defaulted.name == "blob"
+    assert defaulted.last_modified == 1736179000123
+}
+
+test "FormData file renames preserve XHR lastModified without a clock" {
+    let form = FormData.new()
+    let original = file_from_mime([7], "original.txt", "text/plain; note=MiXeD")
+    original.last_modified = 123
+    form.append_file("copy", original.clone(), .Some("copy.txt"))
+    let .Some(.File(appended)) = form.get("copy") else {
+        assert false
+        return
+    }
+    assert appended.name == "copy.txt"
+    assert appended.last_modified == 123
+    form.set_file("copy", original.clone(), .Some("replacement.txt"))
+    form.append_file("default", move original)
+    let .Some(.File(copy)) = form.get("copy") else {
+        assert false
+        return
+    }
+    assert copy.name == "replacement.txt"
+    assert copy.type_ == "text/plain; note=MiXeD"
+    assert copy.last_modified == 123
+    assert copy.bytes() == [7]
+    let .Some(.File(kept)) = form.get("default") else {
+        assert false
+        return
+    }
+    assert kept.name == "original.txt"
+    assert kept.last_modified == 123
+}
+
+test "FormData value append and set stamp Blob conversions from FileClock" {
+    let form = FormData.new()
+    provide { TestFileClock } {
+        form.append("first", .Blob(Blob.new([1])))
+        form.set("second", .Blob(Blob.new([2])))
+        form.set("first", .Blob(Blob.new([3])))
+    }
+    let .Some(.File(first)) = form.get("first") else {
+        assert false
+        return
+    }
+    assert first.name == "blob"
+    assert first.last_modified == 1736179000123
+    assert first.bytes() == [3]
+    let .Some(.File(second)) = form.get("second") else {
+        assert false
+        return
+    }
+    assert second.name == "blob"
+    assert second.last_modified == 1736179000123
+    assert second.bytes() == [2]
+}
+
+test "FormData delete compacts mixed duplicates stably" {
+    let form = FormData.new()
+    let file = file_from_mime([4, 5], "keep.txt", "text/plain; note=A")
+    file.last_modified = 88
+    form.append_text("drop", "one")
+    form.append_file("keep", file)
+    form.append_text("drop", "two")
+    form.append_text("other", "three")
+    form.append_file("drop", file_from_mime([1, 2, 3], "drop.bin", "application/octet-stream"))
+    form.append_text("drop", "four")
+    form.delete("drop")
+    assert form.keys() == ["keep", "other"]
+    let .Some(.File(kept)) = form.get_view("keep") else { assert false; return }
+    assert kept.name == "keep.txt" && kept.type_ == "text/plain; note=A" && kept.last_modified == 88 && kept.bytes() == [4, 5]
+    assert form.get_view("other") is .Some(.Text("three"))
+    form.delete("missing")
+    assert form.keys() == ["keep", "other"]
+    let empty = FormData.new()
+    empty.delete("missing")
+    assert empty.keys().is_empty()
+}
+
+test "deleting mixed form values only compacts the edited copy" {
+    let remove = std.text.repeat("discard-é", 9)
+    let keep = std.text.repeat("preserve-雪", 9)
+    let filename = "surviving-file-with-a-heap-owned-name.bin"
+    let form = FormData.new()
+    form.append_text("head", "untouched")
+    form.append_text(remove, "first value stored on the heap")
+    let file = file_from_mime([0, 5, 255], filename, "application/x-test; a=b")
+    file.last_modified = 73
+    form.append_file(keep, move file)
+    for i in 0..256 { form.append_text("field-$i", "prior") }
+    form.append_file(remove, file_from_mime([1, 2], "removed.bin", "application/octet-stream"))
+    form.append_text("tail", "last value")
+    for _ in 0..65 { form.set_text("field-0", "warmed") }
+
+    let copy = form.clone()
+    copy.delete("${remove}-missing")
+    assert copy.keys() == form.keys()
+    copy.delete(remove)
+    assert !copy.has(remove) && form.get_all(remove).len() == 2
+    let expected = form.keys()
+    expected.retain { name => name != remove }
+    assert copy.keys() == expected
+
+    copy.set_text("field-0", "shifted")
+    assert copy.get_view("field-0") is .Some(.Text("shifted"))
+    assert form.get_view("field-0") is .Some(.Text("warmed"))
+    form.delete(keep)
+    let .Some(.File(kept)) = copy.get_view(keep) else { assert false; return }
+    assert kept.name == filename && kept.type_ == "application/x-test; a=b"
+    assert kept.last_modified == 73 && kept.bytes() == [0, 5, 255]
+}
+
+test "FormData set compacts mixed duplicates at the first position" {
+    let form = FormData.new()
+    form.append_text("lead", "zero")
+    let first = file_from_mime([9, 8], "first.dat", "application/octet-stream")
+    first.last_modified = 11
+    form.append_file("target", first)
+    let middle_file = file_from_mime([6, 7], "middle.txt", "text/plain")
+    middle_file.last_modified = 22
+    form.append_file("middle", middle_file)
+    form.append_file("target", file_from_mime([7], "dup.dat", "text/plain"))
+    form.append_text("target", "stale")
+    form.append_text("tail", "end")
+    let replacement = file_from_mime([255, 0, 1], "new.dat", "application/x-test")
+    replacement.last_modified = 44
+    form.set_file("target", replacement)
+    assert form.keys() == ["lead", "target", "middle", "tail"]
+    assert form.get_view("lead") is .Some(.Text("zero"))
+    let .Some(.File(kept)) = form.get_view("target") else { assert false; return }
+    assert kept.name == "new.dat" && kept.type_ == "application/x-test" && kept.last_modified == 44 && kept.bytes() == [255, 0, 1]
+    let .Some(.File(middle)) = form.get_view("middle") else { assert false; return }
+    assert middle.name == "middle.txt" && middle.last_modified == 22 && middle.bytes() == [6, 7]
+}
+
+test "FormData compacts large alternating workloads" {
+    let n: u64 = 4096
+    let base = FormData.new()
+    for j in 0..n {
+        if j % 2 == 0 { base.append_text("account", "$j") } else { base.append_text("role", "$j") }
+    }
+    let deleted = base.clone()
+    deleted.delete("account")
+    assert deleted.keys().len() == n / 2
+    let i: u64 = 0
+    deleted.for_each(|value: FormValue, name: str| {
+        assert name == "role"
+        if value is .Text(text) { assert text == "${i * 2 + 1}" } else { assert false }
+        i += 1
+    })
+    let replaced = base.clone()
+    replaced.set_text("account", "new")
+    assert replaced.keys().len() == n / 2 + 1 && replaced.keys()[0] == "account"
+    let j: u64 = 0
+    replaced.for_each(|value: FormValue, name: str| {
+        if j == 0 { assert name == "account" && value is .Text("new") }
+        else {
+            assert name == "role"
+            if value is .Text(text) { assert text == "${j * 2 - 1}" } else { assert false }
+        }
+        j += 1
+    })
+}
+
+priv fn mp_search_push_fill(mut out: std.bytes.Bytes, value: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(value)
+        i += 1
+    }
+}
+
+priv fn mp_search_push_repeat(mut out: std.bytes.Bytes, pattern: str, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_str(pattern)
+        i += 1
+    }
+}
+
+priv fn mp_search_fill(value: u8, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size)
+    mp_search_push_fill(mut out, value, size)
+    out.into_vec()
+}
+
+priv fn mp_search_repeat(pattern: str, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() * count)
+    mp_search_push_repeat(mut out, pattern, count)
+    out.into_vec()
+}
+
+priv fn mp_search_dense_prefix(prefix: u8, pattern: str, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10 + pattern.len() * count)
+    mp_search_push_fill(mut out, prefix, 10)
+    mp_search_push_repeat(mut out, pattern, count)
+    out.into_vec()
+}
+
+priv fn mp_search_file_body(boundary: str, payload: [u8], preamble: [u8], closed: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(preamble.len() + payload.len() + boundary.len() * 2 + 256)
+    out.push_bytes(preamble)
+    if preamble.len() > 0 { out.push_str("\r\n") }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.bin\"\r\n")
+    out.push_str("Content-Type: application/octet-stream\r\n\r\n")
+    out.push_bytes(payload)
+    if closed {
+        out.push_str("\r\n--")
+        out.push_str(boundary)
+        out.push_str("--\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn mp_search_parse_file(boundary: str, payload: [u8], preamble: [u8]) -> Vec<u8> fails { FormDataError } {
+    let body = mp_search_file_body(boundary, payload, preamble, true)
+    let form = provide { TestFileClock } { FormData.parse_multipart(body.view_of(), boundary)? }
+    let .Some(.File(file)) = form.get_view("file") else { fail .Malformed }
+    file.bytes()
+}
+
+priv fn mp_search_reject_unclosed(boundary: str, payload: [u8]) -> bool {
+    let body = mp_search_file_body(boundary, payload, [], false)
+    let err = provide { TestFileClock } { (try FormData.parse_multipart(body.view_of(), boundary)).err() }
+    err is .Some(.Malformed)
+}
+
+test "multipart search validates near misses at short and maximum boundaries" {
+    let boundary70 = "0123456789012345678901234567890123456789012345678901234567890123456789"
+    for i in 0..2 {
+        let boundary = if i == 0 { "b" } else { boundary70 }
+        let count: u64 = if boundary.len() == 1 { 8 } else { 4 }
+        let near_payload = mp_search_repeat("\r\n--${boundary}X", count)
+        assert mp_search_parse_file(boundary, near_payload.view_of(), [])? == near_payload
+        let padded_payload = mp_search_repeat("\r\n--${boundary} \tZ", count)
+        assert mp_search_parse_file(boundary, padded_payload.view_of(), [])? == padded_payload
+        assert mp_search_reject_unclosed(boundary, near_payload.view_of())
+        assert mp_search_reject_unclosed(boundary, padded_payload.view_of())
+    }
+}
+
+test "multipart search handles dense CR and LF payloads and dense prefix near matches" {
+    let boundary = "search-boundary"
+    let near = "\r\n--${boundary}Z"
+    let dense_prefix = mp_search_dense_prefix(13, near, 8)
+    assert mp_search_parse_file(boundary, dense_prefix.view_of(), [])? == dense_prefix
+    let cr_payload = mp_search_fill(13, 128)
+    assert mp_search_parse_file(boundary, cr_payload.view_of(), [])? == cr_payload
+    let lf_payload = mp_search_fill(10, 128)
+    assert mp_search_parse_file(boundary, lf_payload.view_of(), [])? == lf_payload
+    let preamble = mp_search_dense_prefix(13, near, 8)
+    assert mp_search_parse_file(boundary, [97, 98, 99], preamble.view_of())? == [97, 98, 99]
+}
+
+test "multipart search covers scalar probe, SIMD chunk, and scalar tail boundaries" {
+    let boundary = "boundary"
+    let sizes: Vec<u64> = [0, 1, 15, 16, 17, 31, 32, 33, 34, 35, 47, 48, 49, 64]
+    for i in 0..sizes.len() {
+        let payload = mp_search_fill(120, sizes[i])
+        assert mp_search_parse_file(boundary, payload.view_of(), [])? == payload
+    }
+    let near_run = mp_search_repeat("\r\n--${boundary}X", 3)
+    let lane_offset: u64 = 16 + 31
+    for delta in 0..3 {
+        let prefix = mp_search_fill(97, lane_offset + delta)
+        let payload = std.bytes.Bytes.with_capacity(prefix.len() + near_run.len() + 40)
+        payload.push_bytes(prefix.view_of())
+        payload.push_bytes(near_run.view_of())
+        payload.push_bytes(mp_search_fill(98, 40).view_of())
+        let bytes = payload.into_vec()
+        assert mp_search_parse_file(boundary, bytes.view_of(), [])? == bytes
+    }
+    let trunc_prefix = mp_search_fill(97, lane_offset)
+    let trunc = std.bytes.Bytes.with_capacity(trunc_prefix.len() + 4)
+    trunc.push_bytes(trunc_prefix.view_of())
+    trunc.push_str("\r\n--")
+    let truncated = trunc.into_vec()
+    assert mp_search_reject_unclosed(boundary, truncated.view_of())
+    assert mp_search_parse_file(boundary, truncated.view_of(), [])? == truncated
+}

@@ -1,0 +1,317 @@
+namespace web_sys
+
+priv fn rejects_atob(input: str) -> bool {
+    (try atob(input)).err() is .Some(.InvalidCharacter)
+}
+
+priv fn rejects_btoa(input: str) -> bool {
+    (try btoa(input)).err() is .Some(.InvalidCharacter)
+}
+
+test "btoa encodes binary strings as bytes rather than UTF-8" {
+    assert btoa("")? == ""
+    assert btoa("f")? == "Zg=="
+    assert btoa("fo")? == "Zm8="
+    assert btoa("foo")? == "Zm9v"
+    assert btoa("foob")? == "Zm9vYg=="
+    assert btoa("fooba")? == "Zm9vYmE="
+    assert btoa("foobar")? == "Zm9vYmFy"
+    assert btoa("é")? == "6Q=="
+    assert btoa("\u{80}")? == "gA=="
+    assert btoa("\u{FF}")? == "/w=="
+    assert btoa("A\u{0}Z")? == "QQBa"
+    assert btoa("\u{0}\u{7f}\u{80}\u{ff}")? == "AH+A/w=="
+}
+
+test "btoa rejects code points above U+00FF and accepts the whole byte range" {
+    assert rejects_btoa("\u{100}")
+    assert rejects_btoa("€")
+    assert rejects_btoa("😀")
+    assert rejects_btoa("a\u{101}b")
+    let binary = std.bytes.Bytes.with_capacity(512)
+    for b in 0..256 {
+        let _ = binary.push_scalar(b.to_u32())
+    }
+    let binary_str = binary.into_str_lossy()
+    let encoded = btoa(binary_str)?
+    assert encoded == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+    assert atob(encoded)? == binary_str
+}
+
+test "atob returns binary strings for bytes outside ASCII" {
+    assert atob("")? == ""
+    assert atob("Zg==")? == "f"
+    assert atob("Zm8=")? == "fo"
+    assert atob("Zm9v")? == "foo"
+    assert atob("Zm9vYmFy")? == "foobar"
+    assert atob("6Q==")? == "é"
+    assert atob("w6k=")? == "\u{C3}\u{A9}"
+    assert atob("gA==")? == "\u{80}"
+    assert atob("/w==")? == "\u{FF}"
+    assert atob("AH+A/w==")? == "\u{0}\u{7f}\u{80}\u{ff}"
+    assert atob("//8=")? == "\u{FF}\u{FF}"
+}
+
+test "atob accepts missing padding and discarded non-zero trailing bits" {
+    assert atob("YQ")? == "a"
+    assert atob("YR")? == "a"
+    assert atob("YR==")? == "a"
+    assert atob("Zh")? == "f"
+    assert atob("Zm9")? == "fo"
+    assert atob("AAA")? == "\u{0}\u{0}"
+    assert atob("AA")? == "\u{0}"
+    assert atob("AAAA")? == "\u{0}\u{0}\u{0}"
+}
+
+test "atob removes only Infra ASCII whitespace" {
+    assert atob(" \t\n\u{C}\r")? == ""
+    assert atob(" \t\n\u{C}\rZ m 9 v \t\n\u{C}\r")? == "foo"
+    assert atob("Y\rQ\t=\n=")? == "a"
+    assert rejects_atob("= = = =\u{C}")
+    assert rejects_atob("\u{B}Zm9v")
+    assert rejects_atob("Zm9v\u{A0}")
+    assert rejects_atob("\u{2003}Zm9v")
+}
+
+test "atob rejects invalid padding, lengths, and characters" {
+    let group = "AAAA"
+    for _i in 0..10 { group = "${group}${group}" }
+    assert rejects_atob("${group}AA!A${group}")
+    for input in [
+        "=", "==", "===", "====", "Zg=", "Zg===", "Zg====", "A", "AAAAA",
+        "YQ=", "YQ=A", "YQ==a", "YQ==Zg==", "AAA==", "AAAA=", "A===",
+        "Zm9v=", "Zm9v==", "Zm9v!", "Zm9v-", "Zm9v_", "Zm9v.", "Zm9v\u{0}",
+        "é", "Zm9v\u{80}", "Zm9\u{FF}v", "Zm9v,", "Zm9v\u{B}",
+    ] {
+        assert rejects_atob(input)
+    }
+}
+
+priv fn reference_btoa(data: str) -> str fails { Base64Error } {
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    for scalar in data.chars() {
+        if scalar > 0xff { fail .InvalidCharacter }
+        bytes.push_byte(scalar.to_u8())
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn reference_atob(data: str) -> str fails { Base64Error } {
+    let clean = std.bytes.Bytes.with_capacity(data.len())
+    let padding: u64 = 0
+    let raw: [u8] = data
+    for b in raw {
+        if b == '\t' || b == '\n' || b == 12 || b == '\r' || b == ' ' { continue }
+        if b == '=' {
+            padding += 1
+            if padding > 2 { fail .InvalidCharacter }
+            continue
+        }
+        if padding != 0 { fail .InvalidCharacter }
+        clean.push_byte(b)
+    }
+    if padding != 0 && (clean.len() + padding) % 4 != 0 { fail .InvalidCharacter }
+    let decoded = std.enc.base64_decode_vec_with(clean.view_of(), .Standard, .Lenient) catch {
+        _ => fail .InvalidCharacter
+    }
+    let out = std.bytes.Bytes.with_capacity(decoded.len() * 2)
+    for b in decoded {
+        let _ = out.push_scalar(b.to_u32())
+    }
+    out.into_str_lossy()
+}
+
+priv fn assert_atob_same(input: str) {
+    let got = try atob(input)
+    let want = try reference_atob(input)
+    assert got == want
+}
+
+priv fn assert_btoa_same(input: str) {
+    let got = try btoa(input)
+    let want = try reference_btoa(input)
+    assert got == want
+}
+
+priv fn scalar_str(cp: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(cp.to_u32())
+    b.into_str_lossy()
+}
+
+test "btoa fast paths match the byte conversion reference across ASCII and Latin-1" {
+    for size in [0u64, 1, 2, 3, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 255, 256, 1024, 4096] {
+        let ascii = std.bytes.Bytes.with_capacity(size)
+        let latin = std.bytes.Bytes.with_capacity(size)
+        let high = std.bytes.Bytes.with_capacity(size * 2)
+        for i in 0..size {
+            ascii.push_byte((65 + (i * 7 + 3) % 26).to_u8())
+            let b: u64 = (i * 131 + 17) % 256
+            let _ = latin.push_scalar(b.to_u32())
+            let _ = high.push_scalar((128 + i % 128).to_u32())
+        }
+        assert_btoa_same(ascii.view_of().to_str()?)
+        assert_btoa_same(latin.view_of().to_str()?)
+        assert_btoa_same(high.view_of().to_str()?)
+    }
+    for cp in 0..256 {
+        assert_btoa_same(scalar_str(cp))
+        assert_btoa_same("A${scalar_str(cp)}Z")
+        assert_btoa_same("${scalar_str(cp)}${scalar_str(cp)}${scalar_str(cp)}")
+    }
+    for cp in [256u64, 257, 0x3ff, 0x400, 0x20ac, 0x10000, 0x1f600] {
+        let bad = scalar_str(cp)
+        assert (try btoa(bad)).err() is .Some(.InvalidCharacter)
+        assert (try btoa("ok${bad}")).err() is .Some(.InvalidCharacter)
+        assert (try btoa("${bad}ok")).err() is .Some(.InvalidCharacter)
+    }
+}
+
+test "binary base64 handles mixed Latin-1 runs and rejects a late non-Latin-1 scalar" {
+    for gap in [1u64, 7, 15, 30, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257] {
+        let raw = std.bytes.Bytes.new()
+        let text = std.bytes.Bytes.new()
+        for i in 0..4099 {
+            let b: u8 = if i % (gap + 2) >= gap {
+                (128 + (i * 13 + 127) % 128).to_u8()
+            } else {
+                (i % 128).to_u8()
+            }
+            raw.push_byte(b)
+            let _ = text.push_scalar(b.to_u32())
+        }
+        let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+        let binary = text.into_str_lossy()
+        assert btoa(binary)? == encoded
+        assert atob(encoded)? == binary
+        let ascii = std.text.repeat("A", gap)
+        for bad in ["\u{100}", "€", "😀"] {
+            assert rejects_btoa("é${ascii}${bad}${ascii}")
+            assert rejects_btoa("${ascii}${bad}é${ascii}")
+        }
+    }
+}
+
+test "atob validates split padding before a long Infra whitespace trailer" {
+    let tail = std.text.repeat(" \t\r\n\u{C}", 4096)
+    for count in [0u64, 1, 2, 8, 64] {
+        let digits = std.text.repeat("Z m\t9\nv\r", count)
+        let decoded = std.text.repeat("foo", count)
+        assert atob("${digits}Y Q =\t=${tail}")? == "${decoded}a"
+        assert atob("${digits}Y R${tail}")? == "${decoded}a"
+        for bad in ["Y Q =A", "A B C=A", "Y Q ===", "Y Q =\u{B}=", "Y Q =\u{A0}=", "Y Q =\t=A"] {
+            assert rejects_atob("${digits}${bad}${tail}")
+        }
+    }
+}
+
+test "atob fast path is differentially identical on short forged quanta and padding" {
+    let alphabet = ["A", "Z", "/", "+", "=", " ", "\t", "\n", "\r", "\u{C}", "!", "\u{FF}"]
+    for a in alphabet {
+        assert_atob_same(a)
+        for b in alphabet {
+            assert_atob_same("${a}${b}")
+            for c in alphabet {
+                assert_atob_same("${a}${b}${c}")
+            }
+        }
+    }
+    let small = ["A", "B", "=", " ", "\t", "!"]
+    for a in small {
+        for b in small {
+            for c in small {
+                for d in small {
+                    assert_atob_same("${a}${b}${c}${d}")
+                }
+            }
+        }
+    }
+}
+
+test "atob fast path matches fallback on padding placement and whitespace insertion" {
+    let samples = [
+        "", "A", "AA", "AAA", "AAAA", "AAAAA", "AA==", "AAA=", "A===",
+        "Zg==", "Zg", "Zg=", "Zg===", "Zg=A", "Zg==A", "Zg==Zg==", "=Zg",
+        "Zm9v", "Zm9v=", "Zm9v==", "Zm9v!", "Zm9v-", "Zm9v_", "Zm9v.",
+        "YQ", "YR", "YR==", "Zh", "Zm9", "AA", "//8=", "AH+A/w==",
+        "YQ==", "Y Q = =", "Y\rQ\t=\n=", "YQ =", "YQ= ", "YQ=\n=", "YQ====",
+        " YQ==", "YQ== ", "\tY\nQ\r=\u{C}=", " = = = = ", " Zm 9 v ",
+    ]
+    for s in samples {
+        assert_atob_same(s)
+        for ws in [" ", "\t", "\n", "\r", "\u{C}"] {
+            assert_atob_same("${ws}${s}")
+            assert_atob_same("${s}${ws}")
+            if s.len > 0 {
+                assert_atob_same("${s[0..1]}${ws}${s[1..s.len()]}")
+            }
+        }
+    }
+}
+
+test "atob fast path rejects every inserted control, high scalar, and invalid near-match" {
+    for cp in 0..256 {
+        let ch = scalar_str(cp)
+        assert_atob_same("${ch}Zm9v")
+        assert_atob_same("Zm${ch}9v")
+        assert_atob_same("Zm9v${ch}")
+        assert_atob_same("Zg${ch}==")
+        assert_atob_same("Zg=${ch}=")
+    }
+    for ch in [",", ".", "-", "_", "!", "@", "#", "[", "]", "é", "\u{80}", "\u{FF}", "\u{2003}"] {
+        assert_atob_same("${ch}Zm9vYmFy")
+        assert_atob_same("Zm9v${ch}YmFy")
+        assert_atob_same("Zm9vYmFy${ch}")
+        assert_atob_same("Zg=${ch}")
+    }
+}
+
+test "atob fast path matches reference across lengths, padding, wrappers, and late corruption" {
+    for size in [0u64, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1023, 4096] {
+        let raw = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size {
+            raw.push_byte((i * 131 + 17).to_u8())
+        }
+        let encoded = std.enc.base64_str(raw.view_of(), .Standard)
+        assert_atob_same(encoded)
+        let unpadded = encoded.replace("=", "")
+        assert_atob_same(unpadded)
+        if encoded.len >= 4 {
+            let wrapped = std.bytes.Bytes.with_capacity(encoded.len() * 2)
+            for i in 0..encoded.len() {
+                wrapped.push_byte(encoded.byte(i))
+                if i % 7 == 3 { wrapped.push_byte('\n') }
+            }
+            assert_atob_same(wrapped.into_str_lossy())
+            let altered = encoded[0..encoded.len() - 1]
+            assert_atob_same("${altered}!")
+            let altered_mid = encoded[0..encoded.len() / 2]
+            assert_atob_same("${altered_mid}!${encoded[encoded.len() / 2..encoded.len()]}")
+            let c = encoded.byte(encoded.len() - 2)
+            let next = if c == 'A' { 'B' } else { 'A' }
+            let mut_bytes = std.bytes.Bytes.with_capacity(encoded.len())
+            mut_bytes.push_str(encoded[0..encoded.len() - 2])
+            mut_bytes.push_byte(next)
+            mut_bytes.push_byte(encoded.byte(encoded.len() - 1))
+            assert_atob_same(mut_bytes.into_str_lossy())
+        }
+    }
+}
+
+test "atob fast path preserves large ASCII and high-byte binary outputs exactly" {
+    for size in [16u64, 256, 1024, 4096] {
+        let ascii = std.bytes.Bytes.with_capacity(size)
+        let high = std.bytes.Bytes.with_capacity(size)
+        for i in 0..size {
+            ascii.push_byte((32 + i % 95).to_u8())
+            high.push_byte((128 + i % 128).to_u8())
+        }
+        let ascii_text = ascii.view_of().to_str()?
+        let enc_ascii = std.enc.base64_str(ascii.view_of(), .Standard)
+        assert atob(enc_ascii)? == ascii_text
+        assert atob(enc_ascii.replace("=", ""))? == ascii_text
+        let enc_high = std.enc.base64_str(high.view_of(), .Standard)
+        assert_atob_same(enc_high)
+        assert_atob_same(enc_high.replace("=", ""))
+    }
+}
