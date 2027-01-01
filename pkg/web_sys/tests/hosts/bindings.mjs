@@ -237,7 +237,41 @@ function run({ host, wasm }, which, id = 0) {
   }
 }
 
+function stringTransfers() {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const host = createHost({ memory: () => memory, capabilities: ["URL", "URLSearchParams"] });
+  const api = host.imports;
+  const encoder = new TextEncoder();
+  const values = ["", "\0\x7f", "a".repeat(128), "a".repeat(129), "a".repeat(127) + "é", "😀"];
+  for (const text of values) {
+    host.run(() => {
+      const input = encoder.encode(`https://example.org/?q=${encodeURIComponent(text)}`);
+      const bytes = new Uint8Array(memory.buffer);
+      bytes.set(input);
+      const params = api.web_url_search_params(api.web_url_new(0, input.length));
+      bytes[0] = "q".charCodeAt(0);
+      const id = api.web_url_search_params_get(params, 0, 1);
+      const expected = encoder.encode(text);
+      const n = expected.length;
+      check(api.web_length(id) === n, "wrong UTF-8 length");
+      check(api.web_read(id, 0, n + 1) === -5, "wrong length accepted");
+      check(api.web_read(id, bytes.length + 1, n) === -5, "bad destination accepted");
+      memory.grow(1);
+      const out = new Uint8Array(memory.buffer, 0, n + 2);
+      out.fill(255);
+      check(api.web_read(id, 1, n) === n, "retry after memory growth failed");
+      check(out[0] === 255 && out[n + 1] === 255, "write outside destination");
+      check(
+        expected.every((byte, i) => byte === out[i + 1]),
+        "wrong UTF-8 bytes",
+      );
+      check(api.web_read(id, 1, n) === -2, "transfer reused");
+    });
+  }
+}
+
 export async function bindings() {
+  stringTransfers();
   const [demo, suite] = await Promise.all([load("example"), load("browser")]);
   example(demo);
   example(demo);
