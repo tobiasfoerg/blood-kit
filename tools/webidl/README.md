@@ -19,6 +19,13 @@ generator derives Blood signatures, service and layer methods, Wasm imports,
 JavaScript dispatch tables and [API documentation](../../pkg/web_sys/idl/README.md)
 from those members. See [coverage](coverage.md) for what remains unbound.
 
+The Fetch constructors accept only the reviewed `USVString` branch of
+`RequestInfo` and `BodyInit`. The policy verifies that branch after typedef
+expansion. It omits `RequestInit` and `ResponseInit` so the browser applies
+its own defaults. The five bound Fetch enum getters map the pinned values
+to existing Blood enums and reject unknown strings. Review these mappings
+when refreshing WebRef. Host values stay local to the synchronous invocation.
+
 `node tools/webidl/generate.mjs --model` prints the normalized JSON to stdout.
 Use it locally to inspect effective members, overloads and support decisions.
 The repository tracks the SHA-256 of compact JSON without a trailing newline.

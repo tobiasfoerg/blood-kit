@@ -12,6 +12,8 @@ const extensions = [
   "Event",
   "AbortController",
   "AbortSignal",
+  "Request",
+  "Response",
 ];
 const cases = [
   "compiled import surface",
@@ -103,16 +105,30 @@ function instance(module, options = {}, wrap) {
   return { host, wasm, calls };
 }
 
-// Patch every extended native member. The bridge's internal TextEncoder
-// conversion uses encode with one argument, while encode_empty uses none.
+// Patch every extended native member, including constructor arities. The
+// bridge's internal TextEncoder conversion uses encode with one argument,
+// while encode_empty uses none.
 function instrument(restore) {
   const seen = new Set();
   const patched = new Set();
   for (const [, type, member] of extraOperations) {
-    if (member === "constructor") continue;
     const pair = `${type}.${member}`;
     if (patched.has(pair)) continue;
     patched.add(pair);
+    if (member === "constructor") {
+      const original = globalThis[type];
+      check(typeof original === "function", `missing native ${pair}`);
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, type);
+      const proxy = new Proxy(original, {
+        construct(target, args) {
+          seen.add(`${pair}:${args.length}`);
+          return Reflect.construct(target, args);
+        },
+      });
+      Object.defineProperty(globalThis, type, { ...descriptor, value: proxy });
+      restore.push(() => Object.defineProperty(globalThis, type, descriptor));
+      continue;
+    }
     const target = globalThis[type].prototype;
     const original = Object.getOwnPropertyDescriptor(target, member);
     check(original, `missing native ${pair}`);
@@ -137,7 +153,6 @@ function full(module) {
     check(host.run(() => wasm.web_extended()) === 1, "web_extended failed");
     for (const name of extraSymbols) check(calls.has(name), `unused extra import ${name}`);
     for (const [symbol, type, member, , arity, getter] of extraOperations) {
-      if (member === "constructor") continue;
       const key = `${type}.${member}:${getter ? "get" : arity}`;
       check(seen.has(key), `no native ${key} for ${symbol}`);
     }
@@ -157,47 +172,59 @@ function accepts(module, setup) {
 }
 
 function corruptString(module) {
-  const target = symbolFor("URL", "hostname");
-  check(
-    !accepts(module, (env, host, memory) => {
-      const poisoned = new Set();
-      const read = env.web_read;
-      env[target] = (...args) => {
-        const id = host.imports[target](...args);
-        if (id > 0) poisoned.add(id);
-        return id;
-      };
-      env.web_read = (id, address, length) => {
-        const result = read(id, address, length);
-        if (result > 0 && poisoned.has(id)) {
-          const bytes = new Uint8Array(memory().buffer, address >>> 0, Number(length));
-          bytes[0] = bytes[0] === 101 ? 120 : 101;
-        }
-        return result;
-      };
-    }),
-    "corrupted URL.hostname output was accepted",
-  );
+  for (const [type, member] of [
+    ["URL", "hostname"],
+    ["Request", "url"],
+    ["Request", "mode"],
+    ["Response", "type"],
+  ]) {
+    const target = symbolFor(type, member);
+    check(
+      !accepts(module, (env, host, memory) => {
+        const poisoned = new Set();
+        const read = env.web_read;
+        env[target] = (...args) => {
+          const id = host.imports[target](...args);
+          if (id > 0) poisoned.add(id);
+          return id;
+        };
+        env.web_read = (id, address, length) => {
+          const result = read(id, address, length);
+          if (result > 0 && poisoned.has(id)) {
+            const bytes = new Uint8Array(memory().buffer, address >>> 0, Number(length));
+            bytes[0] = bytes[0] === 101 ? 120 : 101;
+          }
+          return result;
+        };
+      }),
+      `corrupted ${type}.${member} output was accepted`,
+    );
+  }
 }
 
-function corruptBoolean(module) {
-  const target = symbolFor("AbortSignal", "aborted");
-  check(
-    !accepts(module, (env) => {
-      env[target] = () => 1;
-    }),
-    "corrupted AbortSignal.aborted output was accepted",
-  );
+function corruptValue(module, rows) {
+  for (const [type, member, value] of rows) {
+    const target = symbolFor(type, member);
+    check(
+      !accepts(module, (env) => {
+        env[target] = () => value;
+      }),
+      `corrupted ${type}.${member} output was accepted`,
+    );
+  }
 }
 
-function corruptNumber(module) {
-  const target = symbolFor("URLSearchParams", "size");
-  check(
-    !accepts(module, (env) => {
-      env[target] = () => 99;
-    }),
-    "corrupted URLSearchParams.size output was accepted",
-  );
+function corruptResults(module) {
+  corruptValue(module, [
+    ["AbortSignal", "aborted", 1],
+    ["Request", "keepalive", 2],
+    ["Response", "ok", 0],
+    ["URLSearchParams", "size", 99],
+    ["Response", "status", 404],
+    ["Response", "status", 65536 + 200],
+    ["Request", "constructor", 0],
+    ["Response", "headers", -2],
+  ]);
 }
 
 export async function extended() {
@@ -225,8 +252,7 @@ export async function extended() {
   }
 
   corruptString(module);
-  corruptBoolean(module);
-  corruptNumber(module);
+  corruptResults(module);
 
   // Unknown grants and import symbols are impostors. The baseline host only
   // knows its four capabilities and ignores an extensions field instead of

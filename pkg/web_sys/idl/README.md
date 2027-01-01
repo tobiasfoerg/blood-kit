@@ -8,6 +8,9 @@ Grant the receiver or constructor and any returned interface. An extension on a 
 Only the listed argument counts are emitted. An omitted trailing argument is left to the native implementation.
 Setters are not implied by attribute getters. The integer bridge limits `unsigned long` results to 2³¹−1.
 Strings and JSON-encoded string sequences must fit the 1 MiB transfer limit.
+Request construction accepts only the URL string branch of `RequestInfo`. Response construction accepts no body or the text branch of `BodyInit`.
+Fetch enum getters use the portable enum types. Unknown values fail with `HostError.InvalidData`.
+The Fetch handles do not dispatch requests or expose asynchronous body readers.
 
 ## Default service
 
@@ -70,3 +73,28 @@ Strings and JSON-encoded string sequences must fit the 1 MiB transfer limit.
 | `HostAbortController.signal(self_: HostAbortController) -> HostAbortSignal` | WebHostExtras | `readonly attribute AbortSignal signal` | [AbortController](https://dom.spec.whatwg.org/) | `web_ext_abort_controller_signal` |
 | `HostAbortController.abort(self_: HostAbortController) -> ()` | WebHostExtras | `undefined abort(optional any reason)` | [AbortController](https://dom.spec.whatwg.org/) | `web_ext_abort_controller_abort` |
 | `HostAbortSignal.aborted(self_: HostAbortSignal) -> bool` | WebHostExtras | `readonly attribute boolean aborted` | [AbortSignal](https://dom.spec.whatwg.org/) | `web_ext_abort_signal_aborted` |
+| `HostRequest.new(input: str) -> HostRequest` | WebHostExtras | `constructor(RequestInfo input, optional RequestInit init = {})` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_new` |
+| `HostRequest.method(self_: HostRequest) -> str` | WebHost, WebHostExtras | `readonly attribute ByteString method` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_method` |
+| `HostRequest.url(self_: HostRequest) -> str` | WebHost, WebHostExtras | `readonly attribute USVString url` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_url` |
+| `HostRequest.headers(self_: HostRequest) -> HostHeaders` | WebHostExtras | `readonly attribute Headers headers` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_headers` |
+| `HostRequest.referrer(self_: HostRequest) -> str` | WebHost, WebHostExtras | `readonly attribute USVString referrer` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_referrer` |
+| `HostRequest.mode(self_: HostRequest) -> RequestMode` | WebHost, WebHostExtras | `readonly attribute RequestMode mode` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_mode` |
+| `HostRequest.credentials(self_: HostRequest) -> RequestCredentials` | WebHost, WebHostExtras | `readonly attribute RequestCredentials credentials` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_credentials` |
+| `HostRequest.cache(self_: HostRequest) -> RequestCache` | WebHost, WebHostExtras | `readonly attribute RequestCache cache` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_cache` |
+| `HostRequest.redirect(self_: HostRequest) -> RequestRedirect` | WebHost, WebHostExtras | `readonly attribute RequestRedirect redirect` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_redirect` |
+| `HostRequest.integrity(self_: HostRequest) -> str` | WebHost, WebHostExtras | `readonly attribute DOMString integrity` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_integrity` |
+| `HostRequest.keepalive(self_: HostRequest) -> bool` | WebHostExtras | `readonly attribute boolean keepalive` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_keepalive` |
+| `HostRequest.signal(self_: HostRequest) -> HostAbortSignal` | WebHostExtras | `readonly attribute AbortSignal signal` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_signal` |
+| `HostRequest.body_used(self_: HostRequest) -> bool` | WebHostExtras | `readonly attribute boolean bodyUsed` | [Body](https://fetch.spec.whatwg.org/) | `web_ext_request_body_used` |
+| `HostRequest.clone_request(self_: HostRequest) -> HostRequest` | WebHostExtras | `Request clone()` | [Request](https://fetch.spec.whatwg.org/) | `web_ext_request_clone_request` |
+| `HostResponse.new() -> HostResponse` | WebHostExtras | `constructor(optional BodyInit? body = null, optional ResponseInit init = {})` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_new` |
+| `HostResponse.with_text(body: str) -> HostResponse` | WebHostExtras | `constructor(optional BodyInit? body = null, optional ResponseInit init = {})` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_with_text` |
+| `HostResponse.type_(self_: HostResponse) -> ResponseType` | WebHost, WebHostExtras | `readonly attribute ResponseType type` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_type_` |
+| `HostResponse.url(self_: HostResponse) -> str` | WebHost, WebHostExtras | `readonly attribute USVString url` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_url` |
+| `HostResponse.redirected(self_: HostResponse) -> bool` | WebHostExtras | `readonly attribute boolean redirected` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_redirected` |
+| `HostResponse.status(self_: HostResponse) -> u16` | WebHostExtras | `readonly attribute unsigned short status` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_status` |
+| `HostResponse.ok(self_: HostResponse) -> bool` | WebHostExtras | `readonly attribute boolean ok` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_ok` |
+| `HostResponse.status_text(self_: HostResponse) -> str` | WebHost, WebHostExtras | `readonly attribute ByteString statusText` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_status_text` |
+| `HostResponse.headers(self_: HostResponse) -> HostHeaders` | WebHostExtras | `readonly attribute Headers headers` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_headers` |
+| `HostResponse.body_used(self_: HostResponse) -> bool` | WebHostExtras | `readonly attribute boolean bodyUsed` | [Body](https://fetch.spec.whatwg.org/) | `web_ext_response_body_used` |
+| `HostResponse.clone_response(self_: HostResponse) -> HostResponse` | WebHostExtras | `Response clone()` | [Response](https://fetch.spec.whatwg.org/) | `web_ext_response_clone_response` |

@@ -5,8 +5,8 @@
 `URL` parses and edits a URL entirely in Blood, including in native programs.
 
 The host surface is experimental and synchronous. It covers selected members
-of four interfaces by default. A separate extension adds 40 calls across
-eight interfaces. See [coverage and roadmap](SUPPORT.md) before choosing an API.
+of four interfaces by default. A separate extension adds 65 calls across
+ten interfaces. See [coverage and roadmap](SUPPORT.md) before choosing an API.
 
 Run the commands below from `pkg/web_sys`. Use `node scripts/native.mjs` for
 the [portable example](examples/native/src/main.blood).
@@ -71,13 +71,20 @@ const host = createExtendedHost({
   memory: () => instance.exports.memory,
   capabilities: ["URL", "URLSearchParams", "Headers", "TextEncoder"],
   extensions: ["URL", "URLSearchParams", "Headers", "TextEncoder",
-    "TextDecoder", "Event", "AbortController", "AbortSignal"],
+    "TextDecoder", "Event", "AbortController", "AbortSignal", "Request", "Response"],
 });
 ```
 
 These are the grants exercised by the example. Grant only the interfaces your
 application uses. Both lists default to empty. The default bridge never adds
 `web_ext_*` imports. The extension requires separate review in each embedding.
+
+`HostRequest.new(url)` uses the browser's URL resolution and default request
+options. `HostResponse.new()` creates an empty response; `HostResponse.with_text(body)`
+sets a text body. Neither constructor sends a request. To access `.headers()`,
+grant `Headers` in both lists. `.signal()` needs the `AbortSignal` extension.
+Use `clone_request()` or `clone_response()` for independent native objects;
+copying a handle keeps the same object. See the [extended example](examples/extended/main.blood.in).
 
 ## Use the Blood package
 

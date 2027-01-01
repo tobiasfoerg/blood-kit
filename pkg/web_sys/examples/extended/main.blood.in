@@ -133,6 +133,69 @@ priv fn compare() -> bool needs { web_sys.WebHost, web_sys.WebHostExtras } fails
     assert same_signal.aborted()? == true
     controller.abort()?
     assert signal.aborted()? == true
+
+    let request = web_sys.HostRequest.new("https://example.org/path?x=1")?
+    assert request.method()? == "GET"
+    assert request.url()? == "https://example.org/path?x=1"
+    assert request.referrer()? == "about:client"
+    assert request.integrity()? == ""
+    let request_headers = request.headers()?
+    assert request_headers.has("x-example")? == false
+    request_headers.set("X-Example", "base")?
+    assert request.headers()?.get("x-example")? == .Some("base")
+    assert request.signal()?.aborted()? == false
+    assert request.mode()? == .Cors
+    assert request.credentials()? == .SameOrigin
+    assert request.cache()? == .Default
+    assert request.redirect()? == .Follow
+    assert request.keepalive()? == false
+    assert request.body_used()? == false
+    let request_clone = request.clone_request()?
+    assert request_clone.method()? == "GET"
+    assert request_clone.url()? == request.url()?
+    assert request_clone.headers()?.get("x-example")? == .Some("base")
+    request_clone.headers()?.set("X-Example", "clone")?
+    assert request.headers()?.get("x-example")? == .Some("base")
+    assert request_clone.headers()?.get("x-example")? == .Some("clone")
+    request_headers.set("X-Example", "original")?
+    assert request_clone.headers()?.get("x-example")? == .Some("clone")
+    request_clone.headers()?.set("X-Clone-Only", "yes")?
+    assert request.headers()?.has("x-clone-only")? == false
+    let .Err(request_url_error) = try web_sys.HostRequest.new("http://[") else { return false }
+    if request_url_error != .TypeError { return false }
+    let .Err(request_credentials_error) = try web_sys.HostRequest.new("https://user:pass@example.org/") else { return false }
+    if request_credentials_error != .TypeError { return false }
+
+    let response = web_sys.HostResponse.new()?
+    assert response.type_()? == .Default
+    assert response.url()? == ""
+    assert response.redirected()? == false
+    assert response.status()? == 200
+    assert response.ok()? == true
+    assert response.status_text()? == ""
+    assert response.headers()?.has("content-type")? == false
+    assert response.body_used()? == false
+
+    let text_response = web_sys.HostResponse.with_text("hello")?
+    assert text_response.type_()? == .Default
+    assert text_response.url()? == ""
+    assert text_response.redirected()? == false
+    assert text_response.status()? == 200
+    assert text_response.ok()? == true
+    assert text_response.status_text()? == ""
+    assert text_response.headers()?.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert text_response.body_used()? == false
+    text_response.headers()?.set("X-Response", "base")?
+    let response_clone = text_response.clone_response()?
+    assert response_clone.status()? == 200
+    assert response_clone.headers()?.get("content-type")? == .Some("text/plain;charset=UTF-8")
+    assert response_clone.headers()?.get("x-response")? == .Some("base")
+    response_clone.headers()?.set("X-Response", "clone")?
+    assert text_response.headers()?.get("x-response")? == .Some("base")
+    text_response.headers()?.set("X-Response", "original")?
+    assert response_clone.headers()?.get("x-response")? == .Some("clone")
+    response_clone.headers()?.set("X-Clone-Only", "yes")?
+    assert text_response.headers()?.has("x-clone-only")? == false
     true
 }
 

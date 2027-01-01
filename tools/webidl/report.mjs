@@ -46,7 +46,7 @@ function signature(m) {
 }
 
 function projection(m, calls) {
-  const notes = [];
+  const notes = calls.flatMap((c) => c.limits);
   if (m.type === "attribute" && !m.readonly) notes.push("getter only");
   if (m.arguments) {
     const min = m.arguments.filter((a) => !a.optional).length;
@@ -158,6 +158,9 @@ export function report(model, bindings, provenance) {
     "Only the listed argument counts are emitted. An omitted trailing argument is left to the native implementation.",
     "Setters are not implied by attribute getters. The integer bridge limits `unsigned long` results to 2³¹−1.",
     "Strings and JSON-encoded string sequences must fit the 1 MiB transfer limit.",
+    "Request construction accepts only the URL string branch of `RequestInfo`. Response construction accepts no body or the text branch of `BodyInit`.",
+    "Fetch enum getters use the portable enum types. Unknown values fail with `HostError.InvalidData`.",
+    "The Fetch handles do not dispatch requests or expose asynchronous body readers.",
     "",
   ];
   for (const extra of [false, true]) {

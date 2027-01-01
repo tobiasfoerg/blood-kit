@@ -40,6 +40,31 @@ priv extern service WebExtraImports {
     fn abort_controller_signal(id: i32) -> i32 = "web_ext_abort_controller_signal"
     fn abort_controller_abort(id: i32) -> i32 = "web_ext_abort_controller_abort"
     fn abort_signal_aborted(id: i32) -> i32 = "web_ext_abort_signal_aborted"
+    fn request_new(input: [u8]) -> i32 = "web_ext_request_new"
+    fn request_method(id: i32) -> i32 = "web_ext_request_method"
+    fn request_url(id: i32) -> i32 = "web_ext_request_url"
+    fn request_headers(id: i32) -> i32 = "web_ext_request_headers"
+    fn request_referrer(id: i32) -> i32 = "web_ext_request_referrer"
+    fn request_mode(id: i32) -> i32 = "web_ext_request_mode"
+    fn request_credentials(id: i32) -> i32 = "web_ext_request_credentials"
+    fn request_cache(id: i32) -> i32 = "web_ext_request_cache"
+    fn request_redirect(id: i32) -> i32 = "web_ext_request_redirect"
+    fn request_integrity(id: i32) -> i32 = "web_ext_request_integrity"
+    fn request_keepalive(id: i32) -> i32 = "web_ext_request_keepalive"
+    fn request_signal(id: i32) -> i32 = "web_ext_request_signal"
+    fn request_body_used(id: i32) -> i32 = "web_ext_request_body_used"
+    fn request_clone_request(id: i32) -> i32 = "web_ext_request_clone_request"
+    fn response_new() -> i32 = "web_ext_response_new"
+    fn response_with_text(body: [u8]) -> i32 = "web_ext_response_with_text"
+    fn response_type_(id: i32) -> i32 = "web_ext_response_type_"
+    fn response_url(id: i32) -> i32 = "web_ext_response_url"
+    fn response_redirected(id: i32) -> i32 = "web_ext_response_redirected"
+    fn response_status(id: i32) -> i32 = "web_ext_response_status"
+    fn response_ok(id: i32) -> i32 = "web_ext_response_ok"
+    fn response_status_text(id: i32) -> i32 = "web_ext_response_status_text"
+    fn response_headers(id: i32) -> i32 = "web_ext_response_headers"
+    fn response_body_used(id: i32) -> i32 = "web_ext_response_body_used"
+    fn response_clone_response(id: i32) -> i32 = "web_ext_response_clone_response"
 }
 
 priv layer WasmWebExtras: web_sys.WebHostExtras needs { WebExtraImports } {
@@ -83,4 +108,29 @@ priv layer WasmWebExtras: web_sys.WebHostExtras needs { WebExtraImports } {
     fn abort_controller_signal(id: i32) -> i32 { WebExtraImports.abort_controller_signal(id) }
     fn abort_controller_abort(id: i32) -> i32 { WebExtraImports.abort_controller_abort(id) }
     fn abort_signal_aborted(id: i32) -> i32 { WebExtraImports.abort_signal_aborted(id) }
+    fn request_new(input: [u8]) -> i32 { WebExtraImports.request_new(input) }
+    fn request_method(id: i32) -> i32 { WebExtraImports.request_method(id) }
+    fn request_url(id: i32) -> i32 { WebExtraImports.request_url(id) }
+    fn request_headers(id: i32) -> i32 { WebExtraImports.request_headers(id) }
+    fn request_referrer(id: i32) -> i32 { WebExtraImports.request_referrer(id) }
+    fn request_mode(id: i32) -> i32 { WebExtraImports.request_mode(id) }
+    fn request_credentials(id: i32) -> i32 { WebExtraImports.request_credentials(id) }
+    fn request_cache(id: i32) -> i32 { WebExtraImports.request_cache(id) }
+    fn request_redirect(id: i32) -> i32 { WebExtraImports.request_redirect(id) }
+    fn request_integrity(id: i32) -> i32 { WebExtraImports.request_integrity(id) }
+    fn request_keepalive(id: i32) -> i32 { WebExtraImports.request_keepalive(id) }
+    fn request_signal(id: i32) -> i32 { WebExtraImports.request_signal(id) }
+    fn request_body_used(id: i32) -> i32 { WebExtraImports.request_body_used(id) }
+    fn request_clone_request(id: i32) -> i32 { WebExtraImports.request_clone_request(id) }
+    fn response_new() -> i32 { WebExtraImports.response_new() }
+    fn response_with_text(body: [u8]) -> i32 { WebExtraImports.response_with_text(body) }
+    fn response_type_(id: i32) -> i32 { WebExtraImports.response_type_(id) }
+    fn response_url(id: i32) -> i32 { WebExtraImports.response_url(id) }
+    fn response_redirected(id: i32) -> i32 { WebExtraImports.response_redirected(id) }
+    fn response_status(id: i32) -> i32 { WebExtraImports.response_status(id) }
+    fn response_ok(id: i32) -> i32 { WebExtraImports.response_ok(id) }
+    fn response_status_text(id: i32) -> i32 { WebExtraImports.response_status_text(id) }
+    fn response_headers(id: i32) -> i32 { WebExtraImports.response_headers(id) }
+    fn response_body_used(id: i32) -> i32 { WebExtraImports.response_body_used(id) }
+    fn response_clone_response(id: i32) -> i32 { WebExtraImports.response_clone_response(id) }
 }

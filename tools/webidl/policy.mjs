@@ -57,6 +57,31 @@ export const extras = [
   ["AbortController", "signal"],
   ["AbortController", "abort", 0],
   ["AbortSignal", "aborted"],
+  ["Request", "constructor", 1],
+  ["Request", "method"],
+  ["Request", "url"],
+  ["Request", "headers"],
+  ["Request", "referrer"],
+  ["Request", "mode"],
+  ["Request", "credentials"],
+  ["Request", "cache"],
+  ["Request", "redirect"],
+  ["Request", "integrity"],
+  ["Request", "keepalive"],
+  ["Request", "signal"],
+  ["Request", "bodyUsed"],
+  ["Request", "clone", 0, "clone_request"],
+  ["Response", "constructor", 0],
+  ["Response", "constructor", 1, "with_text"],
+  ["Response", "type", undefined, "type_"],
+  ["Response", "url"],
+  ["Response", "redirected"],
+  ["Response", "status"],
+  ["Response", "ok"],
+  ["Response", "statusText"],
+  ["Response", "headers"],
+  ["Response", "bodyUsed"],
+  ["Response", "clone", 0, "clone_response"],
 ];
 
 const specs = {
@@ -68,7 +93,24 @@ const specs = {
   Event: "dom",
   AbortController: "dom",
   AbortSignal: "dom",
+  Request: "fetch",
+  Response: "fetch",
 };
+
+// Only these two constructor positions admit the string branch of a union.
+// In particular, do not treat strings inside a sequence or record as branches.
+function stringBranch(t) {
+  if (t.extAttrs?.length || t.generic) return false;
+  return t.union ? t.idlType.some(stringBranch) : t.idlType === "USVString";
+}
+
+const enumResults = new Map([
+  ["Request.mode", "RequestMode"],
+  ["Request.credentials", "RequestCredentials"],
+  ["Request.cache", "RequestCache"],
+  ["Request.redirect", "RequestRedirect"],
+  ["Response.type", "ResponseType"],
+]);
 const snake = (name) =>
   name
     .replace(/([a-z])([A-Z])/g, "$1_$2")
@@ -118,7 +160,26 @@ export function select(model, rules, extra) {
     if (member.special && !(member.special === "stringifier" && attr))
       throw new Error(`${label}: unsupported special operation`);
     const args = (member.arguments ?? []).slice(0, arity ?? 0);
-    for (const arg of args) {
+    const limits = [];
+    for (const [i, arg] of args.entries()) {
+      const union =
+        ctor &&
+        i === 0 &&
+        extra &&
+        (type === "Request" ? "RequestInfo" : type === "Response" ? "BodyInit" : null);
+      if (union) {
+        const alias = model.typedefs[union];
+        if (
+          arg.variadic ||
+          idlType(arg.idlType) !== (union === "BodyInit" ? "BodyInit?" : "RequestInfo") ||
+          alias?.source !== "fetch" ||
+          !alias.resolvedType.union ||
+          !stringBranch(alias.resolvedType)
+        )
+          throw new Error(`${label}: missing reviewed ${union} string branch`);
+        limits.push(`${union}: USVString only`);
+        continue;
+      }
       if (arg.variadic || !["USVString", "ByteString", "DOMString"].includes(idlType(arg.idlType)))
         throw new Error(`${label}: unsupported input ${idlType(arg.idlType)}`);
     }
@@ -143,6 +204,15 @@ export function select(model, rules, extra) {
         throw new Error(`${label}: unsafe Blood identifier ${p}`);
     }
     if (new Set(params).size !== params.length) throw new Error(`Duplicate parameters: ${label}`);
+    const result = ctor ? type : idlType(member.idlType);
+    const enumeration = enumResults.get(`${type}.${name}`);
+    let variants;
+    if (enumeration) {
+      const d = definitions.get(enumeration);
+      if (result !== enumeration || d?.type !== "enum" || d.source !== "fetch" || d.extAttrs.length)
+        throw new Error(`${label}: expected Fetch enum ${enumeration}`);
+      variants = d.values.map((v) => v.value);
+    }
     return {
       type,
       name,
@@ -154,7 +224,9 @@ export function select(model, rules, extra) {
       extra,
       member,
       symbol: `web_${extra ? "ext_" : ""}${op}`,
-      result: ctor ? type : idlType(member.idlType),
+      result,
+      variants,
+      limits,
     };
   });
 }
