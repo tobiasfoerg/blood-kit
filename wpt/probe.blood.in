@@ -1,0 +1,702 @@
+namespace wpt_probe
+
+// Executes the selected web_sys.URL/Fetch cases through web_sys and prints one JSON
+// result line per case. Run in a disposable workspace; see README.md.
+
+priv fn arg(args: std.json.Value, i: u64) -> std.json.Value fails { NotFound } {
+    args.at(i)?
+}
+
+priv fn arg_str(args: std.json.Value, i: u64) -> str fails { NotFound } {
+    match arg(args, i)?.as_str() {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn arg_opt_str(args: std.json.Value, i: u64) -> Option<str> fails { NotFound } {
+    let value = args.at(i)?
+    if value.is_null() { return .None }
+    .Some(match value.as_str() { .Some(text) => text, .None => "" })
+}
+
+priv fn arg_u16(args: std.json.Value, i: u64, fallback: u16) -> u16 fails { NotFound } {
+    match arg(args, i)?.as_u64() {
+        .Some(value) => value.to_u16(),
+        .None => fallback,
+    }
+}
+
+priv fn arg_opt_u16(args: std.json.Value, i: u64) -> Option<u16> fails { NotFound } {
+    match args.at(i)?.as_u64() {
+        .Some(value) => .Some(value.to_u16()),
+        .None => .None,
+    }
+}
+
+priv fn arg_pairs(args: std.json.Value, i: u64) -> Vec<(str, str)> fails { NotFound } {
+    let value = args.at(i)?
+    let pairs: Vec<(str, str)> = []
+    if value.is_null() || !value.is_array() { return pairs }
+    let n = value.len()
+    let j: u64 = 0
+    while j < n {
+        let pair = value.at(j)?
+        let name = match pair.at(0)?.as_str() { .Some(text) => text, .None => "" }
+        let val = match pair.at(1)?.as_str() { .Some(text) => text, .None => "" }
+        pairs.push((name, val))
+        j += 1
+    }
+    pairs
+}
+
+priv fn decode_hex(value: str) -> Vec<u8> {
+    match (try std.enc.hex_decode_vec(value)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => [],
+    }
+}
+
+priv fn body_init(kind: str, value: str, extra: str) -> web_sys.BodyInit {
+    match kind {
+        "text" => .Text(value.clone()),
+        "bytes" => .Bytes(decode_hex(value)),
+        "blob" => .Blob(web_sys.Blob.new(decode_hex(value), extra)),
+        "usp" => .URLSearchParams(web_sys.URLSearchParams.new(value)),
+        _ => .Empty,
+    }
+}
+
+priv fn mode_option(value: Option<str>) -> Option<web_sys.RequestMode> {
+    match value {
+        .None => .None,
+        .Some(name) => .Some(match name {
+            "navigate" => .Navigate,
+            "same-origin" => .SameOrigin,
+            "no-cors" => .NoCors,
+            _ => .Cors,
+        }),
+    }
+}
+
+priv fn mode_name(mode: web_sys.RequestMode) -> str {
+    match mode {
+        .Navigate => "navigate",
+        .SameOrigin => "same-origin",
+        .NoCors => "no-cors",
+        .Cors => "cors",
+    }
+}
+
+priv fn credentials_name(value: web_sys.RequestCredentials) -> str {
+    match value {
+        .Omit => "omit",
+        .SameOrigin => "same-origin",
+        .Include => "include",
+    }
+}
+
+priv fn cache_name(value: web_sys.RequestCache) -> str {
+    match value {
+        .Default => "default",
+        .NoStore => "no-store",
+        .Reload => "reload",
+        .NoCache => "no-cache",
+        .ForceCache => "force-cache",
+        .OnlyIfCached => "only-if-cached",
+    }
+}
+
+priv fn redirect_name(value: web_sys.RequestRedirect) -> str {
+    match value {
+        .Follow => "follow",
+        .Error => "error",
+        .Manual => "manual",
+    }
+}
+
+priv fn response_type_name(value: web_sys.ResponseType) -> str {
+    match value {
+        .Default => "default",
+        .Error => "error",
+        .Basic => "basic",
+        .Cors => "cors",
+        .Opaque => "opaque",
+        .OpaqueRedirect => "opaqueredirect",
+    }
+}
+
+priv fn body_error_name(error: web_sys.BodyError) -> str {
+    match error {
+        .InvalidJson => "SyntaxError",
+        _ => "TypeError",
+    }
+}
+
+priv fn response_error_name(error: web_sys.ResponseError) -> str {
+    match error {
+        .InvalidStatus(_) | .InvalidRedirectStatus(_) => "RangeError",
+        _ => "TypeError",
+    }
+}
+
+priv fn write_error(mut w: std.json.Writer, name: str) {
+    w.begin_object()
+    w.field_str("error", name)
+    w.end_object()
+}
+
+priv fn write_bytes(mut w: std.json.Writer, bytes: [u8]) {
+    w.begin_array()
+    for byte in bytes { w.u64(byte.to_u64()) }
+    w.end_array()
+}
+
+priv fn write_headers(mut w: std.json.Writer, headers: web_sys.Headers) {
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for pair in headers.entries() {
+        w.begin_array()
+        w.str(pair.0)
+        w.str(pair.1)
+        w.end_array()
+    }
+    w.end_array()
+    w.key("keys")
+    w.begin_array()
+    for key in headers.keys() { w.str(key) }
+    w.end_array()
+    w.key("values")
+    w.begin_array()
+    for value in headers.values() { w.str(value) }
+    w.end_array()
+    w.key("setCookie")
+    w.begin_array()
+    for cookie in headers.get_set_cookie() { w.str(cookie) }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_url_snapshot(mut w: std.json.Writer, url: web_sys.URL) {
+    w.begin_object()
+    w.field_str("href", url.href())
+    w.field_str("origin", url.origin())
+    w.field_str("protocol", url.protocol())
+    w.field_str("username", url.username())
+    w.field_str("password", url.password())
+    w.field_str("host", url.host())
+    w.field_str("hostname", url.hostname())
+    w.field_str("port", url.port())
+    w.field_str("pathname", url.pathname())
+    w.field_str("search", url.search())
+    w.field_str("hash", url.hash())
+    w.field_str("searchParams", url.search_params().to_string())
+    w.end_object()
+}
+
+priv fn write_usp_entries(mut w: std.json.Writer, params: web_sys.URLSearchParams) {
+    w.begin_array()
+    for pair in params.entries() {
+        w.begin_array()
+        w.str(pair.0)
+        w.str(pair.1)
+        w.end_array()
+    }
+    w.end_array()
+}
+
+priv fn write_usp_snapshot(mut w: std.json.Writer, params: web_sys.URLSearchParams) {
+    w.begin_object()
+    w.field_str("string", params.to_string())
+    w.field_u64("size", params.size())
+    w.key("entries")
+    write_usp_entries(mut w, params)
+    w.end_object()
+}
+
+priv fn write_url_params_snapshot(mut w: std.json.Writer, url: web_sys.URL) {
+    w.begin_object()
+    w.field_str("href", url.href())
+    w.field_str("search", url.search())
+    let params = url.search_params()
+    w.field_str("string", params.to_string())
+    w.key("entries")
+    write_usp_entries(mut w, params.to_owned())
+    w.end_object()
+}
+
+priv fn write_request_snapshot(mut w: std.json.Writer, request: web_sys.Request) {
+    w.begin_object()
+    w.field_str("method", request.method)
+    w.field_str("url", request.url)
+    w.field_str("mode", mode_name(request.mode))
+    w.field_str("credentials", credentials_name(request.credentials))
+    w.field_str("cache", cache_name(request.cache))
+    w.field_str("redirect", redirect_name(request.redirect))
+    w.field_str("referrer", request.referrer)
+    w.field_bool("body_used", request.body_used())
+    w.field_bool("body_null", request.body.is_null())
+    w.key("headers")
+    write_headers(mut w, request.headers)
+    w.end_object()
+}
+
+priv fn write_response_snapshot(mut w: std.json.Writer, response: web_sys.Response) {
+    w.begin_object()
+    w.field_u64("status", response.status.to_u64())
+    w.field_str("status_text", response.status_text)
+    w.field_bool("ok", response.is_ok())
+    w.field_str("type", response_type_name(response.type_))
+    w.field_str("url", response.url)
+    w.field_bool("redirected", response.redirected)
+    w.field_bool("body_used", response.body_used())
+    w.field_bool("body_null", response.body.is_null())
+    w.key("headers")
+    write_headers(mut w, response.headers)
+    w.end_object()
+}
+
+priv fn write_blob(mut w: std.json.Writer, blob: web_sys.Blob) {
+    w.begin_object()
+    w.field_str("type", blob.type_().to_owned())
+    w.field_u64("size", blob.size())
+    let bytes = blob.bytes()
+    w.key("bytes")
+    write_bytes(mut w, bytes.view_of())
+    w.end_object()
+}
+
+priv fn write_body_request(mut w: std.json.Writer, request: web_sys.Request, kind: str) {
+    match kind {
+        "text" => match (try request.text()) {
+            .Ok(text) => w.str(text),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "bytes" => match (try request.array_buffer()) {
+            .Ok(bytes) => write_bytes(mut w, bytes.view_of()),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "json" => match (try request.read_json()) {
+            .Ok(value) => w.value(value),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "blob" => match (try request.blob()) {
+            .Ok(blob) => write_blob(mut w, blob),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "used" => w.bool(request.body_used()),
+        "null" => w.bool(request.body.is_null()),
+        _ => write_error(mut w, "UnsupportedOperation"),
+    }
+}
+
+priv fn write_body_response(mut w: std.json.Writer, response: web_sys.Response, kind: str) {
+    match kind {
+        "text" => match (try response.text()) {
+            .Ok(text) => w.str(text),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "bytes" => match (try response.array_buffer()) {
+            .Ok(bytes) => write_bytes(mut w, bytes.view_of()),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "json" => match (try response.read_json()) {
+            .Ok(value) => w.value(value),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "blob" => match (try response.blob()) {
+            .Ok(blob) => write_blob(mut w, blob),
+            .Err(error) => write_error(mut w, body_error_name(error)),
+        },
+        "used" => w.bool(response.body_used()),
+        "null" => w.bool(response.body.is_null()),
+        _ => write_error(mut w, "UnsupportedOperation"),
+    }
+}
+
+priv fn run_headers_op(mut w: std.json.Writer, mut headers: web_sys.Headers, action: str, name: str, value: str) {
+    if action == "snapshot" {
+        write_headers(mut w, headers)
+    } else if action == "get" {
+        match (try headers.get(name)) {
+            .Ok(found) => match found {
+                .Some(text) => w.str(text),
+                .None => w.null(),
+            },
+            .Err(_) => write_error(mut w, "TypeError"),
+        }
+    } else if action == "has" {
+        match (try headers.has(name)) {
+            .Ok(found) => w.bool(found),
+            .Err(_) => write_error(mut w, "TypeError"),
+        }
+    } else if action == "append" {
+        match (try headers.append(name, value)) {
+            .Ok(_) => w.null(),
+            .Err(_) => write_error(mut w, "TypeError"),
+        }
+    } else if action == "set" {
+        match (try headers.set(name, value)) {
+            .Ok(_) => w.null(),
+            .Err(_) => write_error(mut w, "TypeError"),
+        }
+    } else if action == "delete" {
+        match (try headers.delete(name)) {
+            .Ok(_) => w.null(),
+            .Err(_) => write_error(mut w, "TypeError"),
+        }
+    } else {
+        write_error(mut w, "UnsupportedOperation")
+    }
+}
+
+priv fn build_json_response(text: str, status: u16, status_text: str, headers: web_sys.Headers) -> Result<web_sys.Response, web_sys.ResponseError> {
+    let value = match (try std.json.Value.parse(text)) {
+        .Ok(parsed) => parsed,
+        .Err(_) => return .Err(.InvalidJson),
+    }
+    let init = web_sys.ResponseInit { status: status, status_text: status_text.clone(), headers: headers.clone() }
+    match (try web_sys.Response.json(value, init)) {
+        .Ok(response) => .Ok(response),
+        .Err(error) => .Err(error),
+    }
+}
+
+priv fn run_case(case: std.json.Value, mut w: std.json.Writer) fails {
+    NotFound, std.Malformed, web_sys.HeaderError, web_sys.RequestError, web_sys.ResponseError,
+} {
+    let url = web_sys.URL.new("https://example.invalid/")?
+    let usp = web_sys.URLSearchParams.new()
+    let headers = web_sys.Headers.new()?
+    let request = web_sys.Request.new("https://example.invalid/")?
+    let request_clone = web_sys.Request.new("https://example.invalid/")?
+    let response = web_sys.Response.new()?
+    let response_clone = web_sys.Response.new()?
+    let steps = case.get("steps")?
+    let count = steps.len()
+    let i: u64 = 0
+    while i < count {
+        let step = steps.at(i)?
+        let op = match step.get("op")?.as_str() { .Some(text) => text, .None => "" }
+        let args = step.get("args")?
+        if op == "url_new" {
+            let input = arg_str(args, 0)?
+            let base = arg_opt_str(args, 1)?
+            match (try web_sys.URL.new(input, base)) {
+                .Ok(next) => {
+                    url = next
+                    write_url_snapshot(mut w, url)
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "url_snapshot" {
+            write_url_snapshot(mut w, url)
+        } else if op == "url_set" {
+            let component = arg_str(args, 0)?
+            let value = arg_str(args, 1)?
+            if component == "href" {
+                match (try url.set_href(value)) {
+                    .Ok(_) => write_url_snapshot(mut w, url),
+                    .Err(_) => write_error(mut w, "TypeError"),
+                }
+            } else {
+                if component == "protocol" { url.set_protocol(value) }
+                else if component == "username" { url.set_username(value) }
+                else if component == "password" { url.set_password(value) }
+                else if component == "host" { url.set_host(value) }
+                else if component == "hostname" { url.set_hostname(value) }
+                else if component == "port" { url.set_port(value) }
+                else if component == "pathname" { url.set_pathname(value) }
+                else if component == "search" { url.set_search(value) }
+                else if component == "hash" { url.set_hash(value) }
+                write_url_snapshot(mut w, url)
+            }
+        } else if op == "url_params_op" {
+            let action = arg_str(args, 0)?
+            let name = arg_str(args, 1)?
+            let value = arg_opt_str(args, 2)?
+            if action == "append" { url.params.append(name, value ?? "") }
+            else if action == "set" { url.params.set(name, value ?? "") }
+            else if action == "delete" { url.params.delete(name, value) }
+            write_url_params_snapshot(mut w, url)
+        } else if op == "url_params_sort" {
+            url.params.sort()
+            write_url_params_snapshot(mut w, url)
+        } else if op == "url_params_snapshot" {
+            write_url_params_snapshot(mut w, url)
+        } else if op == "usp_new" {
+            usp = web_sys.URLSearchParams.new(arg_str(args, 0)?)
+            write_usp_snapshot(mut w, usp)
+        } else if op == "usp_append" {
+            usp.append(arg_str(args, 0)?, arg_str(args, 1)?)
+            w.null()
+        } else if op == "usp_set" {
+            usp.set(arg_str(args, 0)?, arg_str(args, 1)?)
+            w.null()
+        } else if op == "usp_delete" {
+            usp.delete(arg_str(args, 0)?, arg_opt_str(args, 1)?)
+            w.null()
+        } else if op == "usp_sort" {
+            usp.sort()
+            w.null()
+        } else if op == "usp_get" {
+            match usp.get(arg_str(args, 0)?) {
+                .Some(value) => w.str(value),
+                .None => w.null(),
+            }
+        } else if op == "usp_get_all" {
+            w.begin_array()
+            for value in usp.get_all(arg_str(args, 0)?) { w.str(value) }
+            w.end_array()
+        } else if op == "usp_has" {
+            w.bool(usp.has(arg_str(args, 0)?, arg_opt_str(args, 1)?))
+        } else if op == "usp_snapshot" {
+            write_usp_snapshot(mut w, usp)
+        } else if op == "headers_new" {
+            let pairs = arg_pairs(args, 0)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(next) => {
+                    headers = next
+                    write_headers(mut w, headers)
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "headers_from_record" {
+            let pairs = arg_pairs(args, 0)?
+            let record = Map.new<str, str>()
+            for pair in pairs { record.insert(pair.0.clone(), pair.1.clone()) }
+            match (try web_sys.Headers.from_record(record)) {
+                .Ok(next) => {
+                    headers = next
+                    write_headers(mut w, headers)
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "headers_request" {
+            let target = arg_str(args, 0)?
+            let mode = arg_opt_str(args, 1)?
+            let pairs = arg_pairs(args, 2)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(source) => match (try web_sys.Request.new(target, web_sys.RequestInit { mode: mode_option(mode), headers: .Some(source) })) {
+                    .Ok(built) => {
+                        headers = built.headers.clone()
+                        write_headers(mut w, headers)
+                    },
+                    .Err(_) => write_error(mut w, "TypeError"),
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "headers_response" {
+            let pairs = arg_pairs(args, 0)?
+            let status = arg_u16(args, 1, 200)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(source) => match (try web_sys.Response.new(.Empty, web_sys.ResponseInit { status: status, headers: source })) {
+                    .Ok(built) => {
+                        headers = built.headers.clone()
+                        write_headers(mut w, headers)
+                    },
+                    .Err(error) => write_error(mut w, response_error_name(error)),
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "headers_redirect" {
+            let target = arg_str(args, 0)?
+            let status = arg_opt_u16(args, 1)?
+            let built = match status {
+                .Some(code) => try web_sys.Response.redirect(target, code),
+                .None => try web_sys.Response.redirect(target),
+            }
+            match built {
+                .Ok(built) => {
+                    headers = built.headers.clone()
+                    write_headers(mut w, headers)
+                },
+                .Err(error) => write_error(mut w, response_error_name(error)),
+            }
+        } else if op == "headers_error" {
+            let built = web_sys.Response.error()
+            headers = built.headers.clone()
+            write_headers(mut w, headers)
+        } else if op == "headers_op" {
+            let action = arg_str(args, 0)?
+            let name = arg_str(args, 1)?
+            let value = arg_str(args, 2)?
+            run_headers_op(mut w, mut headers, action, name, value)
+        } else if op == "holder_headers_op" {
+            let target = arg_str(args, 0)?
+            let action = arg_str(args, 1)?
+            let name = arg_str(args, 2)?
+            let value = arg_str(args, 3)?
+            if target == "req" {
+                let copy = request.headers.clone()
+                run_headers_op(mut w, mut copy, action, name, value)
+                request.headers = copy
+            } else if target == "req_clone" {
+                let copy = request_clone.headers.clone()
+                run_headers_op(mut w, mut copy, action, name, value)
+                request_clone.headers = copy
+            } else if target == "resp" {
+                let copy = response.headers.clone()
+                run_headers_op(mut w, mut copy, action, name, value)
+                response.headers = copy
+            } else if target == "resp_clone" {
+                let copy = response_clone.headers.clone()
+                run_headers_op(mut w, mut copy, action, name, value)
+                response_clone.headers = copy
+            } else {
+                write_error(mut w, "UnsupportedOperation")
+            }
+        } else if op == "request_new" {
+            let target = arg_str(args, 0)?
+            let method = arg_opt_str(args, 1)?
+            let kind = arg_str(args, 2)?
+            let value = arg_str(args, 3)?
+            let extra = arg_str(args, 4)?
+            let mode = arg_opt_str(args, 5)?
+            let pairs = arg_pairs(args, 6)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(source) => match (try web_sys.Request.new(target, web_sys.RequestInit {
+                    method: method, headers: .Some(source), body: body_init(kind, value, extra), mode: mode_option(mode),
+                })) {
+                    .Ok(built) => {
+                        request = built
+                        write_request_snapshot(mut w, request)
+                    },
+                    .Err(_) => write_error(mut w, "TypeError"),
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "request_snapshot" {
+            write_request_snapshot(mut w, request)
+        } else if op == "response_new" {
+            let kind = arg_str(args, 0)?
+            let value = arg_str(args, 1)?
+            let extra = arg_str(args, 2)?
+            let status = arg_u16(args, 3, 200)?
+            let status_text = arg_opt_str(args, 4)? ?? ""
+            let pairs = arg_pairs(args, 5)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(source) => match (try web_sys.Response.new(body_init(kind, value, extra), web_sys.ResponseInit {
+                    status: status, status_text: status_text, headers: source,
+                })) {
+                    .Ok(built) => {
+                        response = built
+                        write_response_snapshot(mut w, response)
+                    },
+                    .Err(error) => write_error(mut w, response_error_name(error)),
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "response_snapshot" {
+            write_response_snapshot(mut w, response)
+        } else if op == "response_redirect" {
+            let target = arg_str(args, 0)?
+            let status = arg_opt_u16(args, 1)?
+            let built = match status {
+                .Some(code) => try web_sys.Response.redirect(target, code),
+                .None => try web_sys.Response.redirect(target),
+            }
+            match built {
+                .Ok(next) => {
+                    response = next
+                    write_response_snapshot(mut w, response)
+                },
+                .Err(error) => write_error(mut w, response_error_name(error)),
+            }
+        } else if op == "response_error" {
+            response = web_sys.Response.error()
+            write_response_snapshot(mut w, response)
+        } else if op == "response_json" {
+            let text = arg_str(args, 0)?
+            let status = arg_u16(args, 1, 200)?
+            let status_text = arg_opt_str(args, 2)? ?? ""
+            let pairs = arg_pairs(args, 3)?
+            match (try web_sys.Headers.new(pairs)) {
+                .Ok(source) => match build_json_response(text, status, status_text, source) {
+                    .Ok(built) => {
+                        response = built
+                        write_response_snapshot(mut w, response)
+                    },
+                    .Err(error) => write_error(mut w, response_error_name(error)),
+                },
+                .Err(_) => write_error(mut w, "TypeError"),
+            }
+        } else if op == "clone_state" {
+            let target = arg_str(args, 0)?
+            if target == "req" {
+                match (try request.try_clone()) {
+                    .Ok(next) => {
+                        request_clone = next
+                        w.null()
+                    },
+                    .Err(_) => write_error(mut w, "TypeError"),
+                }
+            } else if target == "resp" {
+                match (try response.try_clone()) {
+                    .Ok(next) => {
+                        response_clone = next
+                        w.null()
+                    },
+                    .Err(_) => write_error(mut w, "TypeError"),
+                }
+            } else {
+                write_error(mut w, "UnsupportedOperation")
+            }
+        } else if op == "body_read" {
+            let target = arg_str(args, 0)?
+            let kind = arg_str(args, 1)?
+            if target == "req" { write_body_request(mut w, request, kind) }
+            else if target == "req_clone" { write_body_request(mut w, request_clone, kind) }
+            else if target == "resp" { write_body_response(mut w, response, kind) }
+            else if target == "resp_clone" { write_body_response(mut w, response_clone, kind) }
+            else { write_error(mut w, "UnsupportedOperation") }
+        } else if op == "state_snapshot" {
+            let target = arg_str(args, 0)?
+            if target == "req" { write_request_snapshot(mut w, request) }
+            else if target == "req_clone" { write_request_snapshot(mut w, request_clone) }
+            else if target == "resp" { write_response_snapshot(mut w, response) }
+            else if target == "resp_clone" { write_response_snapshot(mut w, response_clone) }
+            else { write_error(mut w, "UnsupportedOperation") }
+        } else {
+            write_error(mut w, "UnsupportedOperation")
+        }
+        i += 1
+    }
+}
+
+priv fn run(path: str) -> str needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, NotFound, web_sys.HeaderError, web_sys.RequestError, web_sys.ResponseError,
+} {
+    let text = std.sys.Fs.read_text(path)?
+    let root = std.json.Value.parse(text)?
+    let cases = root.get("cases")?
+    let count = cases.len()
+    let output = ""
+    let i: u64 = 0
+    while i < count {
+        let entry = cases.at(i)?
+        let id = match entry.get("id")?.as_str() { .Some(value) => value, .None => "" }
+        let writer = std.json.Writer.new()
+        writer.begin_object()
+        writer.field_str("id", id)
+        writer.key("observations")
+        writer.begin_array()
+        run_case(entry, mut writer)?
+        writer.end_array()
+        writer.end_object()
+        output.push(writer.finish())
+        output.push("\n")
+        i += 1
+    }
+    output
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.arg(0) ?? ""
+        let output = run(path) catch { _ => { return 1 } }
+        std.sys.Stdio.write_out(std.bytes.of_str(output)) catch { _ => { return 2 } }
+        0
+    }
+}

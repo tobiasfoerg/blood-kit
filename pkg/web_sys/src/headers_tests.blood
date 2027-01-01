@@ -642,6 +642,43 @@ test "keys avoids cloning large dynamic values under allocation budget" {
     assert h120.keys()[29] == "x-field-9"
 }
 
+test "WPT no-cors guard rejects client hints and oversized accept appends" {
+    let req = Request.new("about:blank", RequestInit { mode: .Some(.NoCors) })?
+    for (name, value) in [
+        ("dpr", "2"), ("rtt", "1.0"), ("downlink", "-1.0"), ("ect", "6g"),
+        ("save-data", "on"), ("viewport-width", "100"), ("width", "100"), ("unknown", "doesitmatter"),
+    ] {
+        req.headers.append(name, value)?
+        assert !req.headers.has(name)?
+        req.headers.set(name, value)?
+        assert !req.headers.has(name)?
+    }
+    let long = std.text.repeat("s", 127)
+    req.headers.append("accept", long.clone())?
+    assert req.headers.get("accept")? == .Some(long.clone())
+    req.headers.append("accept", "")?
+    assert req.headers.get("accept")? == .Some(long.clone())
+    req.headers.append("accept", long.clone())?
+    assert req.headers.get("accept")? == .Some(long.clone())
+    req.headers.delete("accept")?
+    assert !req.headers.has("accept")?
+}
+
+test "WPT request guard drops forbidden method override values" {
+    for header in ["x-http-method-override", "x-method-override"] {
+        for value in ["TRACE", "\ttrack", "GET,track "] {
+            let req = Request.new("https://site.example/")?
+            req.headers.append(header, value)?
+            assert !req.headers.has(header)?
+        }
+        for value in ["GET", "\",TRACE\","] {
+            let req = Request.new("https://site.example/")?
+            req.headers.append(header, value)?
+            assert req.headers.get(header)? == .Some(value.clone())
+        }
+    }
+}
+
 test "keys handles varied field sizes and long repeated names" {
     let pattern = "field-data-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-"
     let mixed: Vec<(str, str)> = []

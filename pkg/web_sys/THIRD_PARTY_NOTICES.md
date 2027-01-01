@@ -9,7 +9,7 @@ This repository contains original code licensed under the MIT License (see `LICE
 | WHATWG URL, Fetch and Encoding interface definitions | `idl/host.webidl` and generated bindings (see [pinned sources and changes](idl/README.md)) | BSD 3-Clause for portions incorporated into source code; CC BY 4.0 for the upstream works otherwise |
 | WHATWG Encoding Standard data and derived fixtures | `src/encoding_labels.blood`, `src/encoding_single_byte_indices.blood`, `src/encoding_multibyte_indices.blood`, `src/encoding_fixtures_tests.blood`, `src/encoding_multibyte_tests.blood`, and other derived encoding material | BSD 3-Clause for portions incorporated into source code; CC BY 4.0 for the upstream work otherwise |
 | Unicode Character Database 18.0.0 | `src/url_idna_properties.blood` | Unicode License V3 |
-| Web Platform Tests (WPT) test material | `src/encoding_wpt_tests.blood`, `src/json_response_tests.blood`, and other WPT-derived test vectors if present | BSD 3-Clause |
+| Web Platform Tests (WPT) test material | `src/encoding_wpt_tests.blood`, `src/json_response_tests.blood`, `src/headers_tests.blood` and the repository `wpt/` corpus | BSD 3-Clause |
 
 The rest of the package is original code by Tobias Foerg (`tobiasfoerg`) under the MIT License in `LICENSE`. Standards documents referenced in comments (WHATWG Fetch, URL, Encoding, Streams, DOM, HTML, Infra, MIME Sniffing, XHR; W3C File API and Service Workers; Unicode UTS #46; RFCs) are cited as specifications, not bundled as source text.
 
@@ -130,7 +130,7 @@ authorization of the copyright holder.
 
 ## 3. Web Platform Tests (WPT)
 
-**Files:** `src/encoding_wpt_tests.blood`, `src/json_response_tests.blood`, and any other test vectors derived from WPT. `src/response.blood` also cites WPT behavior tests for redirect and Content-Type initialization.
+**Files:** `src/encoding_wpt_tests.blood`, `src/json_response_tests.blood`, `src/headers_tests.blood` and the selected repository-level [WPT corpus](../../wpt/provenance.json). `src/response.blood` also cites WPT behavior tests for redirect and Content-Type initialization.
 
 **Upstream revision:** `268d47fe0e5c674060fc32e088cf956d754715b0` of <https://github.com/web-platform-tests/wpt>
 
@@ -140,6 +140,8 @@ authorization of the copyright holder.
 - `encoding/textdecoder-mistakes.any.js`
 - `encoding/legacy-mb-schinese/gb18030/gb18030-decoder.any.js`
 - `fetch/api/response/response-static-json.any.js`
+- `fetch/api/headers/headers-no-cors.any.js`
+- `fetch/api/headers/headers-forbidden-override.any.js`
 - `fetch/api/response/response-static-redirect.any.js` (behavioral reference)
 - `fetch/api/response/response-init-contenttype.any.js` (behavioral reference)
 

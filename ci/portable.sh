@@ -27,3 +27,5 @@ cp -R pkg/web_sys pkg/router "$tmp/pkg/"
 )
 node pkg/web_sys/tests/consumer.mjs
 bash ci/router-consumer.sh
+node wpt/run.mjs
+node wpt/run.mjs --negative-control
