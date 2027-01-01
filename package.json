@@ -1,0 +1,17 @@
+{
+  "name": "bloods",
+  "private": true,
+  "scripts": {
+    "prepare": "sh .vite-hooks/setup",
+    "format": "vp fmt",
+    "format:check": "vp fmt --check",
+    "lint": "vp lint --deny-warnings",
+    "check:tooling": "pnpm run format:check && pnpm run lint"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "vite-plus": "1.11.1"
+  },
+  "packageManager": "pnpm@12.5.1"
+}
