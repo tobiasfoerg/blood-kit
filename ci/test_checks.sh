@@ -86,7 +86,7 @@ git() {
         rev-list) [[ $* == 'rev-list --first-parent refs/remotes/origin/main' ]] || return 42
             echo "${history-$sha}" ;;
         ls-tree)
-            if [[ $5 == updater/releases/version.txt ]]; then printf '%s' "${previous_record-$5}"
+            if [[ $5 == */releases/version.txt ]]; then printf '%s' "${previous_record-$5}"
             else printf '%s' "${registry-releases/components.json}"; fi ;;
         diff) printf '%s\0' "${record_path-updater/releases/version.txt}" ;;
         *) return 42 ;;
@@ -116,6 +116,14 @@ for invalid in '' main 0000000000000000000000000000000000000000; do base=$invali
     component=../escape rejects checkout
     printf '0.2.0\n\n' > updater/releases/version.txt
     rejects checkout
+    for component in glass updater; do
+        mkdir -p "pkg/$component/$component" "pkg/$component/releases"
+        touch "pkg/$component/$component/package.blood"
+        record_path="pkg/$component/releases/version.txt"
+        printf '0.2.0\n' > "$record_path"
+        checkout
+        previous_record='' rejects checkout
+    done
 )
 (
     verify() {

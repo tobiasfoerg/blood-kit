@@ -31,11 +31,11 @@
     "glass": {
       "inherits": true,
       "paths": [
-        "pkg/glass",
-        "apps/glass-starter",
-        "apps/glass-showcase",
-        "apps/settings-mock",
-        "tests/glass_subscription"
+        "pkg/glass/glass",
+        "pkg/glass/examples/glass-starter",
+        "pkg/glass/examples/glass-showcase",
+        "pkg/glass/examples/settings-mock",
+        "pkg/glass/tests/glass_subscription"
       ],
       "depends": []
     },
