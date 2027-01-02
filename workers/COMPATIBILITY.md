@@ -13,11 +13,11 @@ the previous pin. Use the version in the checkout for builds and tests.
 
 | Layer            | Current baseline                                                                                                                       | What it controls                                                                                                         |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Blood            | **0.0.30** in [the workspace](workspace.blood) and [the builder](worker_build/src/bundle.blood)                                        | The compiler and standard library used for the app and the temporary Wasm workspace. Keep both pins identical.           |
-| Local tools      | [pnpm 10.34.7 and Vite+ 1.12.0](package.json), [Wrangler 4.177.0](examples/basic/package.json), [workerd 1.20261217.1](pnpm-lock.yaml) | The example build and local runtime. Use `pnpm install --frozen-lockfile` and the workspace tools.                       |
+| Blood            | **0.0.30** in [the workspace](../workspace.blood) and [the builder](pkg/worker_build/src/bundle.blood)                                        | The compiler and standard library used for the app and the temporary Wasm workspace. Keep both pins identical.           |
+| Local tools      | [pnpm 12.5.1 and Vite+ 1.12.0](../package.json), [Wrangler 4.177.0](examples/basic/package.json), [workerd 1.20261217.1](../pnpm-lock.yaml) | The example build and local runtime. Use `pnpm install --frozen-lockfile` and the workspace tools.                       |
 | Workers behavior | The [examples](examples/basic/wrangler.jsonc) request `2026-12-29` with no explicit compatibility flags.                               | Each application selects its own `compatibility_date` and `compatibility_flags`. Review them for the target environment. |
 
-The locked workerd binary reports `2026-12-17`. The [direct workerd test](pkg/web_sys/tests/events-workerd.mjs)
+The locked workerd binary reports `2026-12-17`. The [direct workerd test](tests/events-workerd.mjs)
 uses that date. The examples request a later date. A local pass cannot
 establish behavior introduced after the local runtime was built. Record
 any fallback warning and the effective date when reporting a result.
@@ -43,13 +43,13 @@ Applications do not need to implement them.
 
 ## What the tests cover
 
-- [Portable Web APIs](pkg/web_sys/STANDARDS.md) and the router run in native
-  Blood tests. Check the [outbound options table](pkg/web_sys/STANDARDS.md#outbound-requestinit-behavior)
-  and [observed host inputs and migrations](pkg/web_sys/OUTBOUND.md) before
+- [Portable Web APIs](STANDARDS.md) and the router run in native
+  Blood tests. Check the [outbound options table](STANDARDS.md#outbound-requestinit-behavior)
+  and [observed host inputs and migrations](OUTBOUND.md) before
   relying on a request field during dispatch. Adapter checks are SDK-only
   verification; portable `web_sys` types and native tests stay independent of
   `worker`, `worker_build` and Cloudflare.
-- The [correctness checks](.github/CORRECTNESS.md) build generated adapters.
+- The [correctness checks](README.md#verify) build generated adapters.
   Test binding calls against local Wrangler resources using the example
   guides. Synthetic inputs can exercise failure handling but cannot confirm
   service behavior. Dynamic Dispatch uses generated namespace accessors and a
@@ -76,11 +76,11 @@ Applications do not need to implement them.
 1. Review changes between the pinned revisions. Upgrade the SDK, builder
    and templates together. Rebuild `worker.wasm` and `entrypoint.mjs` as a
    pair. Mixing generated artifacts across revisions is unsupported.
-2. From the app directory, regenerate [binding accessors](worker_build/README.md#generated-bindings)
+2. From the app directory, regenerate [binding accessors](pkg/worker_build/README.md#generated-bindings)
    with `blood run worker_build -- types`. Review the diff, then run
    `blood run worker_build -- types --check --strict`. Use the same `--config`
    and `--env` for generation, checks and build. The target, effective date
-   and flags contribute to the [drift marker](worker_build/src/bindings.blood).
+   and flags contribute to the [drift marker](pkg/worker_build/src/bindings.blood).
 3. Run [verification](README.md#verify) and exercise the affected example.
    When changing a date or flag, compare the old and new settings with the
    same toolchain. Document differences and any behavior still unverified.
@@ -92,7 +92,7 @@ behavior changes separate from tool updates so regressions can be isolated.
 
 Mark breaking changes with `!` in the [commit and squash title](AGENTS.md).
 Describe the old and new API, required regeneration and migration steps in
-the PR and affected guide. For example, the [typed steps guide](worker/README.md#typed-steps)
+the PR and affected guide. For example, the [typed steps guide](pkg/worker/README.md#typed-steps)
 explains moving from `CacheStep` to `Step<State>`. Pin a known working
 revision until the app has migrated. The project makes no cross-revision
 ABI or release schedule guarantee.
