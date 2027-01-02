@@ -91,6 +91,9 @@ export function createBridge({ memory, capabilities = [], extensions = [] }, ext
         if (value == null) return unavailable;
         if (isHandle(result)) return store(result, value);
         if (result === "boolean") return typeof value === "boolean" ? Number(value) : badData;
+        if (result === "unsigned short") {
+          return Number.isInteger(value) && value >= 0 && value <= 65535 ? value : badData;
+        }
         if (result === "unsigned long") {
           if (!Number.isInteger(value) || value < 0) return badData;
           return value > 0x7fffffff ? full : value;

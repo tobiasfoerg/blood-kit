@@ -8,7 +8,11 @@ import { generate, update } from "./generate.mjs";
 import { select } from "./policy.mjs";
 import { createHost } from "../../pkg/web_sys/host/index.mjs";
 import { symbols } from "../../pkg/web_sys/host/generated.mjs";
-import { createExtendedHost, extraSymbols } from "../../pkg/web_sys/host/extended.mjs";
+import {
+  createExtendedHost,
+  extraOperations,
+  extraSymbols,
+} from "../../pkg/web_sys/host/extended.mjs";
 
 const generated = await generate();
 update(generated, "--check");
@@ -19,7 +23,14 @@ assert.equal(provenance.counts.declarations, 3729);
 assert.equal(provenance.counts.members, 11783);
 assert.equal(provenance.counts.legacyNoInterfaceObjectDiagnostics, 60);
 assert.equal(bindings.filter((b) => !b.extra).length, 12);
-assert.equal(extraSymbols.length, 40);
+assert.equal(extraSymbols.length, 65);
+// Preserve the e771ef7 extension table, including operation order and arities.
+assert.equal(
+  createHash("sha256")
+    .update(JSON.stringify(extraOperations.slice(0, 40)))
+    .digest("hex"),
+  "7cd748a6f50198a0a2d344038f0234c1b37c094ff4a33fcea4e401fad9fd93be",
+);
 for (const d of model.definitions) {
   assert.ok(d.coverage);
   for (const m of d.members ?? [])
@@ -38,7 +49,7 @@ for (const [file, digest] of Object.entries(legacy)) {
   assert.equal(createHash("sha256").update(body).digest("hex"), digest, file);
 }
 assert.equal(symbols.length, 14);
-assert.equal(new Set([...symbols, ...extraSymbols]).size, 54);
+assert.equal(new Set([...symbols, ...extraSymbols]).size, 79);
 const original = createHost({ extensions: ["Event"] });
 assert.deepEqual(Object.keys(original.imports).sort(), [...symbols].sort());
 assert.throws(() => createHost({ capabilities: ["Event"] }), /Unknown/);
@@ -81,6 +92,84 @@ assert.throws(() => choose([{ ...href, extAttrs: [{ name: "SecureContext" }] }])
 assert.throws(() => select(model, [["URL", "constructor", 0]], true), /missing/);
 assert.throws(() => select(model, [["Headers", "constructor", 1]], true), /unsupported input/);
 assert.throws(() => select(model, [["URL", "canParse", 1]], true), /special/);
+
+for (const [type, union] of [
+  ["Request", "RequestInfo"],
+  ["Response", "BodyInit"],
+]) {
+  const d = model.definitions.find((d) => d.name === type);
+  const ctor = d.members.find((m) => m.type === "constructor");
+  assert.ok(ctor.binding.limits.includes(`${union}: USVString only`));
+  assert.ok(ctor.binding.limits.includes("arity 2 not selected"));
+  assert.throws(() => select(model, [[type, "constructor", 2]], true), /unsupported input/);
+  const broken = structuredClone(model.typedefs[union]);
+  broken.resolvedType.idlType = [{ generic: "sequence", idlType: [{ idlType: "USVString" }] }];
+  assert.throws(
+    () => select({ ...model, typedefs: { [union]: broken } }, [[type, "constructor", 1]], true),
+    /string branch/,
+  );
+  assert.throws(() => createHost({ capabilities: [type] }), /Unknown/);
+  assert.equal(d.members.find((m) => m.name === "text").binding.unsupported, "async completion");
+}
+const oldGrants = createExtendedHost({
+  capabilities: ["URL", "URLSearchParams", "Headers", "TextEncoder"],
+  extensions: [...new Set(extraOperations.slice(0, 40).map((row) => row[1]))],
+});
+oldGrants.run(() => {
+  for (const name of extraSymbols.slice(40)) assert.equal(oldGrants.imports[name](), -1, name);
+});
+
+// Check returned handle grants independently of the rest of the example.
+const memory = new WebAssembly.Memory({ initial: 1 });
+const url = new TextEncoder().encode("https://example.org/");
+new Uint8Array(memory.buffer).set(url);
+for (const headers of ["none", "baseline", "extension", "both"]) {
+  const host = createExtendedHost({
+    memory: () => memory,
+    capabilities: ["baseline", "both"].includes(headers) ? ["Headers"] : [],
+    extensions: [
+      "Request",
+      "Response",
+      ...(["extension", "both"].includes(headers) ? ["Headers"] : []),
+    ],
+  });
+  const api = host.imports;
+  const response = host.run(() => {
+    const req = api.web_ext_request_new(0, url.length);
+    const res = api.web_ext_response_new();
+    assert.ok(req > 0 && res > 0);
+    assert.equal(api.web_ext_request_signal(req), -1);
+    for (const id of [api.web_ext_request_headers(req), api.web_ext_response_headers(res)]) {
+      if (headers === "both") assert.ok(id > 0);
+      else assert.equal(id, -1);
+    }
+    assert.equal(api.web_ext_response_status(req), -2);
+    assert.equal(api.web_ext_response_status(res), 200);
+    return res;
+  });
+  assert.equal(
+    host.run(() => api.web_ext_response_status(response)),
+    -2,
+  );
+}
+
+// Exercise the bridge's unsigned short conversion before Wasm can truncate it.
+const status = createExtendedHost({ extensions: ["Response"] });
+const descriptor = Object.getOwnPropertyDescriptor(Response.prototype, "status");
+try {
+  for (const value of [0, 65535, -1, 65536, 1.5, NaN, "200"]) {
+    Object.defineProperty(Response.prototype, "status", { ...descriptor, get: () => value });
+    status.run(() => {
+      const id = status.imports.web_ext_response_new();
+      assert.equal(
+        status.imports.web_ext_response_status(id),
+        value === 0 || value === 65535 ? value : -5,
+      );
+    });
+  }
+} finally {
+  Object.defineProperty(Response.prototype, "status", descriptor);
+}
 
 const dir = mkdtempSync(join(tmpdir(), "webidl-drift-"));
 try {

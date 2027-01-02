@@ -2,8 +2,8 @@
 
 Generated from @webref/idl 3.88.3 with webidl2 24.5.0.
 Parsed 349 specifications, 3729 declarations and 11783 directly declared members.
-After resolution, 47 of 79242 effective member entries have at least one binding.
-There are 12 default calls and 40 opt-in calls.
+After resolution, 71 of 79242 effective member entries have at least one binding.
+There are 12 default calls and 65 opt-in calls.
 
 Counts include mixin and inherited members on their receiving types, fields, constants and collection declarations.
 Overloads count separately. Multiple arities of one declaration count once in the bound column.
@@ -17,6 +17,8 @@ These figures describe generated host calls. Portable Blood implementations have
 | AbortSignal | 1 | 11 | static member: 3; outside reviewed call list: 5; union conversion: 2 |
 | Event | 7 | 23 | outside reviewed call list: 11; container conversion: 1; const: 4 |
 | Headers | 7 | 8 | iterable: 1 |
+| Request | 14 | 28 | outside reviewed call list: 8; async completion: 6 |
+| Response | 10 | 21 | static member: 3; outside reviewed call list: 2; async completion: 6 |
 | TextDecoder | 4 | 5 | outside reviewed call list: 1 |
 | TextEncoder | 3 | 4 | outside reviewed call list: 1 |
 | URL | 14 | 18 | static member: 4 |
@@ -59,7 +61,7 @@ Each entry has one primary reason. A type outside the reviewed list may also req
 | maplike | 14 |
 | mixin (count bindings on including interfaces) | 1318 |
 | namespace | 133 |
-| outside reviewed call list | 2661 |
+| outside reviewed call list | 2637 |
 | restricted or unspecified exposure | 64377 |
 | setlike | 10 |
 | setter member | 2 |
