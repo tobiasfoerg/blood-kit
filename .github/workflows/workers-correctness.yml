@@ -1,0 +1,114 @@
+name: Workers correctness
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: workers-correctness-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      check: ${{ steps.plan.outputs.check }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --quiet --no-renames "$BASE" HEAD -- \
+            workers pkg/web_sys pkg/router ci .github/workflows tools .vite-hooks \
+            package.json pnpm-lock.yaml pnpm-workspace.yaml vite.config.ts \
+            workspace.blood package.lock; then
+            echo 'check=no' >> "$GITHUB_OUTPUT"
+          else
+            test "$?" = 1
+            echo 'check=yes' >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    needs: scope
+    if: needs.scope.outputs.check == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [sdk, deltick]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        with:
+          version-file: package.json
+          node-version: "24.24.0"
+          run-install: false
+          cache: false
+          cache-toolchain: false
+      - name: Prepare the portable compiler and local tools
+        working-directory: ${{ runner.temp }}
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld zip unzip
+          if [[ "$SUITE" == sdk ]]; then
+            sudo apt-get install -y postgresql
+            postgres_bin=$(dirname "$(find /usr/lib/postgresql -name initdb -type f -print -quit)")
+            test -x "$postgres_bin/postgres"
+            echo "POSTGRES_BIN=$postgres_bin" >> "$GITHUB_ENV"
+          fi
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o compiler.tar.gz
+          echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  compiler.tar.gz' | sha256sum -c -
+          mkdir compiler
+          tar xzf compiler.tar.gz -C compiler
+          test -x compiler/blood
+          test -s compiler/std-store/sysroot.k2
+          echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+          echo "BLOOD_WASM_LD=$(command -v wasm-ld)" >> "$GITHUB_ENV"
+      - name: Verify the shared toolchain and lock
+        run: |
+          test "$(blood --version | awk '{print $2}')" = 0.0.30
+          test "$(pnpm --version)" = 12.5.1
+          pnpm install --frozen-lockfile --ignore-scripts
+          test "$(pnpm --dir workers exec node --version)" = v24.24.0
+      - name: Check generated bindings, local workerd and Git consumption
+        if: matrix.suite == 'sdk'
+        run: bash ci/workers.sh
+      - name: Verify Deltick against the same revision
+        if: matrix.suite == 'deltick'
+        timeout-minutes: 10
+        run: bash ci/workers-bench.sh
+
+  required:
+    name: Workers Blood correctness
+    needs: [scope, verify]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          PLAN: ${{ needs.scope.outputs.check }}
+          SCOPE: ${{ needs.scope.result }}
+          RESULT: ${{ needs.verify.result }}
+        run: |
+          test "$SCOPE" = success
+          case "$PLAN:$RESULT" in
+            yes:success|no:skipped) ;;
+            *) exit 1 ;;
+          esac

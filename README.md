@@ -42,10 +42,10 @@ pnpm --dir workers run dev
 ```
 
 The last command starts the basic example on local Wrangler. Use `pnpm bench:check`
-for the [Workers benchmark](workers/bench/README.md). Browser benchmarks use
+with the [Workers benchmark prerequisites](workers/bench/README.md). Browser benchmarks use
 the separate commands above.
 
-For an external app, pin `workers/pkg/worker` to a reviewed Bloods commit.
+For an [external app](workers/EXTERNAL.md), pin `workers/pkg/worker` to a reviewed Bloods commit.
 Its `router` and `web_sys` dependencies resolve from that commit. Run the
 builder from a matching source checkout as described in the SDK guide.
 `worker_build` is a workspace CLI; adding it to the app's dependencies would
@@ -165,6 +165,17 @@ checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
 the same commit from GitHub after publication.
 
 ### What CI runs
+
+[Workers correctness](.github/workflows/workers-correctness.yml) runs for
+Workers, Web, router and shared tooling changes. `bash ci/workers.sh` verifies
+the committed external consumer and stages the portable members for native
+tests, generated bindings, all example builds and local runtime checks. It
+needs the root's frozen JS dependencies, `timeout`, a Wasm linker and
+`POSTGRES_BIN` pointing to PostgreSQL's `bin` directory. Run it as a
+non-root user. The separate `bash ci/workers-bench.sh` job checks response
+correctness on a clean checkout, with no speed threshold. See the
+[benchmark guide](workers/bench/README.md) for the trusted comparison,
+reporting permissions and `queue: max` validation with older actionlint.
 
 The required [Bloods checks / bloods](.github/workflows/checks.yml) job
 checks the exact event SHA. Only new PR events for the same workflow and PR
