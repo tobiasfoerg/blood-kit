@@ -1,4 +1,4 @@
-// From the root: node pkg/web_sys/tests/interrupted-put.mjs
+// From workers/: node tests/interrupted-put.mjs
 // Local Wrangler diagnostic. See interrupted-put.md for interpretation.
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
@@ -9,10 +9,11 @@ import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
-import { bloodToolchain, wrangler } from "../../../bench/build.mjs"
+import { bloodToolchain, wrangler } from "../bench/build.mjs"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
 const require = createRequire(
-  import.meta.resolve("../../../examples/kv/node_modules/wrangler/package.json"),
+  import.meta.resolve("../examples/kv/node_modules/wrangler/package.json"),
 )
 const { compiler, env, tool } = bloodToolchain()
 const firstPort = Number(process.env.INTERRUPTED_PUT_PORT ?? 23250)
@@ -30,9 +31,7 @@ const counts = {}
 let changed = 0
 
 function build() {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   for (const name of ["kv", "r2"]) {
     const cwd = join(root, "examples", name)
     for (const file of ["package.blood", "src", "wrangler.jsonc"]) {
@@ -44,7 +43,7 @@ function build() {
       const point = "                return .Kv(kv.put_stream(STREAM_KEY, move source, options)"
       assert.equal(source.split(point).length, 2, "KV example insertion point changed")
       const guard = readFileSync(
-        "pkg/web_sys/fixtures/interrupted-put-length-guard.blood.in",
+        "fixtures/interrupted-put-length-guard.blood.in",
         "utf8",
       )
       writeFileSync(file, source.replace(point, guard + point))
@@ -189,7 +188,7 @@ async function run(kind, native, port) {
   const kv = kind === "kv"
   const name = `${kind}-${native ? "native" : "sdk"}`
   const dir = join(root, name)
-  if (native) cpSync("pkg/web_sys/fixtures/interrupted-put-native.mjs", join(dir, "entrypoint.mjs"))
+  if (native) cpSync("fixtures/interrupted-put-native.mjs", join(dir, "entrypoint.mjs"))
   else cpSync(join(root, "examples", kind, "build"), dir, { recursive: true })
   // Do not load a project's build command, credentials, or binding targets.
   const config = {

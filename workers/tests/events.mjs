@@ -6,13 +6,13 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-event-probe-"))
 const app = join(root, "examples/probe")
 const info = console.info
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"])
-    cpSync(path, join(root, path), { recursive: true })
+  stageWorkspace(root)
   for (const file of [
     "queue_tests",
     "transport_tests",
@@ -34,10 +34,13 @@ try {
     "bindings_hyperdrive_tests",
   ]) {
     const pkg = file.startsWith("bindings") ? "worker_build" : "worker"
-    cpSync(`pkg/web_sys/fixtures/${file}.blood.in`, join(root, pkg, "src", `${file}.blood`))
+    cpSync(
+      `fixtures/${file}.blood.in`,
+      join(root, "workers/pkg", pkg, "src", `${file}.blood`),
+    )
   }
   mkdirSync(join(app, "src"), { recursive: true })
-  const fixture = readFileSync("pkg/web_sys/fixtures/events.blood.in", "utf8")
+  const fixture = readFileSync("fixtures/events.blood.in", "utf8")
   const main = join(app, "src/main.blood")
   writeFileSync(main, fixture)
   writeFileSync(
@@ -55,7 +58,7 @@ try {
       queues: { producers: [{ binding: "JOBS", queue: "jobs" }] },
     }),
   )
-  for (const pkg of ["worker", "worker_build"]) {
+  for (const pkg of ["workers/pkg/worker", "workers/pkg/worker_build"]) {
     for (const flags of [[], ["--release"]]) {
       execFileSync("blood", ["test", pkg, "--engine", "native", ...flags], {
         cwd: root,

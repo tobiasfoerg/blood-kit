@@ -7,7 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-queues-"))
 const app = join(root, "examples/probe")
@@ -73,8 +73,7 @@ function trigger(messages) {
 let decisions = []
 
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"])
-    cpSync(path, join(root, path), { recursive: true })
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
   writeFileSync(
     join(app, "package.blood"),
@@ -85,7 +84,7 @@ try {
     src: "src"
 }`,
   )
-  cpSync("pkg/web_sys/fixtures/queues.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/queues.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "wrangler.json"),
     JSON.stringify({ queues: { producers: [{ binding: "JOBS", queue: "jobs" }] } }),

@@ -1,4 +1,4 @@
-// From the root: vp run events#build && node pkg/web_sys/tests/tail.mjs
+// From workers/: vp run events#build && node tests/tail.mjs
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 

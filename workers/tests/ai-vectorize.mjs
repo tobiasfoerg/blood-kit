@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-ai-vectorize-"))
 const app = join(root, "examples/probe")
@@ -65,11 +65,10 @@ const module = new WebAssembly.Module(readFileSync(${JSON.stringify(wasm)}))`,
 try {
   const buildEnv = { ...process.env }
   delete buildEnv.BLOOD_DB
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"])
-    cpSync(path, join(root, path), { recursive: true })
-  rmSync(join(root, "worker_build/build"), { recursive: true, force: true })
+  stageWorkspace(root)
+  rmSync(join(root, "workers/pkg/worker_build/build"), { recursive: true, force: true })
   mkdirSync(join(app, "src"), { recursive: true })
-  cpSync("pkg/web_sys/fixtures/ai_vectorize.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/ai_vectorize.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "package.blood"),
     `Package {

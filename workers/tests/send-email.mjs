@@ -6,6 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-send-email-"))
 const app = join(root, "examples/probe")
@@ -40,11 +41,10 @@ async function load(dir, name) {
 }
 
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"])
-    cpSync(path, join(root, path), { recursive: true })
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
   cpSync("examples/send-email/package.blood", join(app, "package.blood"))
-  cpSync("pkg/web_sys/fixtures/send_email.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/send_email.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "wrangler.json"),
     JSON.stringify({

@@ -1,4 +1,4 @@
-// node --unhandled-rejections=strict pkg/web_sys/tests/outbound.mjs
+// From workers/: node --unhandled-rejections=strict tests/outbound.mjs
 // Real local Wrangler service, assets and global Fetch outbound options.
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
@@ -8,7 +8,7 @@ import http from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const ports = {
   service: 26340,
@@ -126,7 +126,7 @@ function origin2Handler() {
 function writeApp(name, packageName, fixture, config) {
   const dir = join(root, "examples", name)
   mkdirSync(join(dir, "src"), { recursive: true })
-  cpSync(join("pkg/web_sys/fixtures", fixture), join(dir, "src/main.blood"))
+  cpSync(join("fixtures", fixture), join(dir, "src/main.blood"))
   writeFileSync(
     join(dir, "package.blood"),
     `Package {
@@ -253,9 +253,7 @@ async function originRequests() {
 }
 
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   const serviceConfig = {
     name: "outbound-service",
     main: "build/entrypoint.mjs",

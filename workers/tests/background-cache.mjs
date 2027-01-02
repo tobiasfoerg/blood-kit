@@ -1,4 +1,4 @@
-// From the repository root: node pkg/web_sys/tests/background-cache.mjs
+// From workers/: node tests/background-cache.mjs
 import assert from "node:assert/strict"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { execFileSync } from "node:child_process"
@@ -6,7 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-background-"))
 const app = join(root, "examples/background")
@@ -14,11 +14,9 @@ const { caches, scheduler } = globalThis
 const info = console.info
 const traced = process.argv.includes("--tracing")
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
-  cpSync("pkg/web_sys/fixtures/background_cache.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/background_cache.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "package.blood"),
     `Package {
@@ -196,7 +194,7 @@ try {
       { enterSpan: fail },
       {
         get enterSpan() {
-          fail()
+          return fail()
         },
       },
       {

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
-const dir = new URL("../../../examples/rpc/build/", import.meta.url)
+const dir = new URL("../examples/rpc/build/", import.meta.url)
 const wasm = new WebAssembly.Module(readFileSync(new URL("worker.wasm", dir)))
 const source = readFileSync(new URL("entrypoint.mjs", dir), "utf8")
   .replace('import module from "./worker.wasm";', "export default function make(module, fetch) {")
@@ -96,7 +96,7 @@ assert.equal(fallback, 0)
 console.log("RPC shapes, closed dispatch, invocation isolation and disposal passed")
 
 // Exercise the exported server with arguments a typed caller could not send.
-const serverDir = new URL("../../../examples/rpc-server/build/", import.meta.url)
+const serverDir = new URL("../examples/rpc-server/build/", import.meta.url)
 const serverSource = readFileSync(new URL("entrypoint.mjs", serverDir), "utf8")
   .replace('import module from "./worker.wasm";', "export default function make(module) {")
   .replace(

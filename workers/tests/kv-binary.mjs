@@ -1,4 +1,4 @@
-// From the repository root: node pkg/web_sys/tests/kv-binary.mjs
+// From workers/: node tests/kv-binary.mjs
 // Exercise the generated adapter and real Wasm with deterministic KV faults.
 // The live binding counterpart is pnpm bench:check.
 import assert from "node:assert/strict"
@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { build } from "../../../bench/build.mjs"
+import { build } from "../bench/build.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "kv-binary-"))
 const cap = 4 * 1024 * 1024

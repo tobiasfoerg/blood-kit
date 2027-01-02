@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
 import { fixture, reference } from "./event-target-reference.mjs"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
 const expected = await reference()
 const port = Number(process.env.EVENT_TARGET_PORT ?? 26318)
@@ -27,21 +28,14 @@ process.on("exit", () => stop("SIGKILL"))
 process.on("SIGINT", () => process.exit(130))
 process.on("SIGTERM", () => process.exit(143))
 try {
-  for (const path of [
-    "workspace.blood",
-    "worker",
-    "worker_build",
-    "package.lock",
-    "examples/basic/package.blood",
-  ]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
-  mkdirSync(join(app, "src"))
+  stageWorkspace(root)
+  mkdirSync(join(app, "src"), { recursive: true })
+  cpSync("examples/basic/package.blood", join(app, "package.blood"))
   writeFileSync(
     join(app, "src/main.blood"),
     `namespace app
 ${fixture}
-${readFileSync("pkg/web_sys/fixtures/stream_pipe.blood.in", "utf8")}
+${readFileSync("fixtures/stream_pipe.blood.in", "utf8")}
 @derive(worker.Start)
 pub fn start() {}
 

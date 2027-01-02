@@ -14,7 +14,7 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
-import { dependency, webPath } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace, webPath } from "../tools/bloods.mjs"
 import { pathToFileURL } from "node:url"
 
 const host = join(webPath, "host")
@@ -138,9 +138,7 @@ try {
     },
   })
   assert.equal(version.trim(), "4.177.0")
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
   writeFileSync(
     join(app, "package.blood"),
@@ -151,7 +149,7 @@ try {
     src: "src"
 }`,
   )
-  cpSync("pkg/web_sys/fixtures/web_host.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/web_host.blood.in", join(app, "src/main.blood"))
   execFileSync("blood", ["run", "worker_build", "--", "app.fetch", "--web-host"], {
     cwd: app,
     env,
@@ -194,7 +192,7 @@ try {
   )
   writeFileSync(
     join(browser, "main.blood"),
-    readFileSync("pkg/web_sys/fixtures/web_example.blood.in", "utf8") +
+    readFileSync("fixtures/web_example.blood.in", "utf8") +
       "\n" +
       readFileSync(join(host, "wasm.blood.in"), "utf8"),
   )
@@ -210,7 +208,7 @@ try {
   )
   for (const file of ["index.mjs", "generated.mjs"])
     cpSync(join(host, file), join(browser, "host", file))
-  cpSync("pkg/web_sys/fixtures/wrangler-worker.mjs", join(browser, "wrangler-worker.mjs"))
+  cpSync("fixtures/wrangler-worker.mjs", join(browser, "wrangler-worker.mjs"))
   writeFileSync(
     join(browser, "wrangler.json"),
     JSON.stringify({

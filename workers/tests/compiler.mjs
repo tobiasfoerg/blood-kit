@@ -16,7 +16,8 @@ test("builder and benchmarks reject a stale compiler override", t => {
   assert.equal(builder.status, 1)
   assert.match(builder.stderr, /worker_build requires Blood 0\.0\.30/)
   const bench = spawnSync(process.execPath, ["--input-type=module", "-e",
-    'import { bloodToolchain } from "./bench/build.mjs"; bloodToolchain()'], { env, encoding: "utf8" })
+    'import { bloodToolchain } from "../bench/build.mjs"; bloodToolchain()'],
+    { cwd: import.meta.dirname, env, encoding: "utf8" })
   assert.equal(bench.status, 1)
   assert.match(bench.stderr, /Need Blood 0\.0\.30, got blood 0\.0\.1/)
 })

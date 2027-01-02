@@ -1,4 +1,4 @@
-// From the root: vp run basic#build, then node --expose-gc pkg/web_sys/tests/upload-reservation.mjs
+// From workers/: vp run basic#build, then node --expose-gc tests/upload-reservation.mjs
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
@@ -10,9 +10,10 @@ import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as wait } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
 const require = createRequire(
-  import.meta.resolve("../../../examples/basic/node_modules/wrangler/package.json"),
+  import.meta.resolve("../examples/basic/node_modules/wrangler/package.json"),
 )
 const workerd = require.resolve("workerd/bin/workerd")
 const full = Buffer.alloc(4 << 20, 97)
@@ -212,17 +213,10 @@ const config :Workerd.Config = (
 try {
   const basic = join(root, "basic")
   cpSync("examples/basic/build", basic, { recursive: true })
-  for (const path of [
-    "workspace.blood",
-    "worker",
-    "worker_build",
-    "package.lock",
-    "examples/basic/package.blood",
-  ]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
+  cpSync("examples/basic/package.blood", join(root, "examples/basic/package.blood"))
   const app = join(root, "examples/basic")
-  cpSync("pkg/web_sys/fixtures/upload_plan.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/upload_plan.blood.in", join(app, "src/main.blood"))
   execFileSync("blood", ["run", "worker_build", "--", "app.fetch"], { cwd: app, stdio: "inherit" })
   for (const dir of [basic, join(app, "build")]) {
     for (const chunked of [false, true]) await reset(dir, chunked)

@@ -1,4 +1,4 @@
-// From the root: vp run environment#build && node pkg/web_sys/tests/environment.mjs
+// From workers/: vp run environment#build && node tests/environment.mjs
 // Run the generated adapter with synthetic inputs, including failures that
 // cannot be requested from a correctly configured Wrangler binding.
 import assert from "node:assert/strict"

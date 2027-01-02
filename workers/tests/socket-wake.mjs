@@ -4,23 +4,18 @@ import { execFileSync } from "node:child_process"
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { stageWorkspace } from "../tools/bloods.mjs"
 
-const dir = new URL("../../../examples/sockets/build/", import.meta.url)
+const dir = new URL("../examples/sockets/build/", import.meta.url)
 // Pair support also works without a namespace, a resume hook or an object class.
 const root = mkdtempSync(join(tmpdir(), "blood-socket-pair-"))
 try {
-  for (const path of [
-    "workspace.blood",
-    "worker",
-    "worker_build",
-    "package.lock",
-    "examples/basic/package.blood",
-    "examples/basic/src",
-  ]) {
+  stageWorkspace(root)
+  for (const path of ["examples/basic/package.blood", "examples/basic/src"]) {
     cpSync(path, join(root, path), { recursive: true })
   }
   const cwd = join(root, "examples/basic")
-  const fixture = readFileSync("pkg/web_sys/fixtures/socket_pair.blood.in", "utf8")
+  const fixture = readFileSync("fixtures/socket_pair.blood.in", "utf8")
   const file = join(cwd, "src/socket.blood")
   const build = () =>
     execFileSync("blood", ["run", "worker_build", "--", "app.fetch"], { cwd, stdio: "pipe" })

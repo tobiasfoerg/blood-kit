@@ -7,7 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-dispatch-"))
 const app = join(root, "examples/dispatch-probe")
@@ -15,11 +15,9 @@ const originalFetch = globalThis.fetch
 const bloodEnv = { ...process.env, BLOOD_DB: undefined, BLOOD_OFFLINE: "1" }
 const privateText = "private-diagnostic-do-not-leak"
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
-  cpSync("pkg/web_sys/fixtures/dispatch.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/dispatch.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "package.blood"),
     `Package {

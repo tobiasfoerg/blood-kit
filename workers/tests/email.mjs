@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
 const adapter = readFileSync(
-  new URL("../../../worker_build/entrypoint.mjs", import.meta.url),
+  new URL("../pkg/worker_build/entrypoint.mjs", import.meta.url),
   "utf8",
 )
 const source = adapter.slice(

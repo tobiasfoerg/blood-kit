@@ -1,10 +1,10 @@
-// After `vp run kv#build`: node pkg/web_sys/tests/adapter-retirement.mjs
+// From workers/: vp run kv#build, then node tests/adapter-retirement.mjs
 // Use the generated adapter's actual timer, outbound and cleanup paths. Only
 // the first instance gets a fault; recovery must instantiate fresh Wasm.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 
-const dir = new URL("../../../examples/kv/build/", import.meta.url)
+const dir = new URL("../examples/kv/build/", import.meta.url)
 const module = new WebAssembly.Module(readFileSync(new URL("worker.wasm", dir)))
 const source = readFileSync(new URL("entrypoint.mjs", dir), "utf8")
   .replace('import module from "./worker.wasm";',

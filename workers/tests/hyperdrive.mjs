@@ -6,7 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { dependency } from "../../../tools/bloods.mjs"
+import { dependency, stageWorkspace } from "../tools/bloods.mjs"
 
 const root = mkdtempSync(join(tmpdir(), "blood-hyperdrive-"))
 const app = join(root, "examples/probe")
@@ -62,11 +62,9 @@ function connectError(message) {
 }
 
 try {
-  for (const path of ["workspace.blood", "worker", "worker_build", "package.lock"]) {
-    cpSync(path, join(root, path), { recursive: true })
-  }
+  stageWorkspace(root)
   mkdirSync(join(app, "src"), { recursive: true })
-  cpSync("pkg/web_sys/fixtures/hyperdrive.blood.in", join(app, "src/main.blood"))
+  cpSync("fixtures/hyperdrive.blood.in", join(app, "src/main.blood"))
   writeFileSync(
     join(app, "package.blood"),
     `Package {

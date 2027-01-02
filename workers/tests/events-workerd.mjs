@@ -6,7 +6,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-const require = createRequire(import.meta.resolve("../../../examples/events/node_modules/wrangler/package.json"))
+const require = createRequire(import.meta.resolve("../examples/events/node_modules/wrangler/package.json"))
 const workerd = require.resolve("workerd/bin/workerd")
 const root = mkdtempSync(join(tmpdir(), "blood-event-test-"))
 try {
