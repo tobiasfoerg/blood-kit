@@ -57,3 +57,26 @@ control runs. A matching native result means the behavior can occur without
 the Blood adapter. The test cannot distinguish a Wrangler proxy effect from
 storage emulation, establish production behavior, or prove durability
 beyond the observation window.
+
+## Migration replay
+
+With Blood 0.0.30, Wrangler 4.177.0 and workerd 1.20261217.1, the SDK and
+direct KV binding gave the same storage results immediately and after 400 ms:
+
+| Deliberate fault | Visible value in both KV paths |
+| --- | --- |
+| TCP reset or half-close, raw or length-guarded (16 attempts total) | All bytes sent before the cut, replacing the seed |
+| Complete HTTP request, 1 MiB sent to a stream expecting 2 MiB | All 1 MiB despite rejection |
+| Complete HTTP request, 2 MiB sent to a stream expecting 1 MiB | First 1,007,248 bytes despite rejection |
+
+Only the last case produced `shorter-prefix`, once per KV path. The SDK
+returned 400 and the native control returned 502 for both mismatches.
+The prefix length is an observation from this run and can vary. All 14 R2
+fault attempts retained the seed. All seven valid 8 MiB controls and all
+34 subsequent 1 MiB recovery writes read back byte for byte. Recovery
+requires a fresh write; it does not mean the failed PUT rolled back.
+
+Treat the target KV value as uncertain after an interrupted or rejected
+streaming PUT. If readers must never see a partial replacement, upload to
+a separate key and verify the complete contents before publishing that key
+to readers. A length guard alone did not preserve the previous value here.
