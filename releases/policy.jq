@@ -9,36 +9,58 @@ def acyclic:
     | acyclic
   end;
 
+# Map a family member back to its previous Git path. This is also the
+# identity used to compare registries across a move, never a package copy.
+def previous:
+  if . == "pkg/glass/glass" then "pkg/glass"
+  elif startswith("pkg/glass/examples/") then sub("^pkg/glass/examples/";"apps/")
+  elif startswith("pkg/glass/tests/") then ltrimstr("pkg/glass/")
+  elif startswith("pkg/updater/apps/") or startswith("pkg/updater/tests/") then ltrimstr("pkg/")
+  elif startswith("pkg/updater/") then "updater/pkg/"+ltrimstr("pkg/updater/")
+  elif startswith("pkg/web/") then "pkg/"+ltrimstr("pkg/web/")
+  elif startswith("pkg/worker/examples/") then "workers/"+ltrimstr("pkg/worker/")
+  elif startswith("pkg/worker/") then "workers/pkg/"+ltrimstr("pkg/worker/")
+  else . end;
+
+def valid_member($owner):
+  if startswith("pkg/glass/") then $owner=="glass" and test("\\Apkg/glass/(glass|(examples|tests)/[a-z][a-z0-9_-]*)\\z")
+  elif startswith("pkg/updater/") then $owner=="updater" and test("\\Apkg/updater/(updater|updatehelper|macarchive|macidentity|macprocess|apps/update-helper|tests/updater_consumer)\\z")
+  elif startswith("pkg/web/") then ($owner=="router" or $owner=="web_sys") and .=="pkg/web/"+$owner
+  elif startswith("pkg/worker/") then $owner=="workers" and test("\\Apkg/worker/(worker|worker_build|examples/[a-z][a-z0-9_-]*)\\z")
+  elif startswith("workers/") then $owner=="workers" and test("\\Aworkers/(pkg|examples)/[a-z][a-z0-9_-]*\\z")
+  elif $owner=="workers" or .=="pkg/worker" or .=="pkg/updater" or .=="pkg/web" then false
+  else (startswith("updater/")|not or $owner=="updater") and
+    test("\\A(updater/)?(pkg|apps|tests)/(?!\\.{1,2}\\z)[A-Za-z0-9_.-]+\\z") end;
+
 def registry:
   require(keys == ["baseline","components"] and .baseline == "v0.1.0"; "invalid baseline or registry")
   | .components
   | require(type == "object" and length > 0; "empty registry")
   | keys as $names
   | require(all(to_entries[];
+      .key as $owner |
       (.key | test("\\A[a-z][a-z0-9_-]*\\z")) and
       (.value |
         (keys - ["paths","depends","inherits"] == []) and
         (if has("inherits") then (.inherits|type == "boolean") else true end) and
         (.paths | type == "array" and length > 0 and
-          all(.[]; test("\\A((updater/)?(pkg|apps|tests)|workers/(pkg|examples))/(?!\\.{1,2}\\z)[A-Za-z0-9_.-]+\\z"))) and
+          all(.[]; valid_member($owner)) and
+          (map(.==previous)|unique|length)==1) and
         (.depends | type == "array" and length == (unique|length) and (. - $names == []))
       )); "invalid component or dependency")
   | require([.[].paths[]] | length == (unique|length); "overlapping ownership")
-  | require(all(to_entries[]; .key=="updater" or all(.value.paths[]; startswith("updater/")|not));
-      "nested Updater packages must belong to updater")
-  | require(all(to_entries[]; .key=="workers" or all(.value.paths[]; startswith("workers/")|not));
-      "nested Workers packages must belong to workers")
-  | require(all(to_entries[] | select(.key=="workers");
-      all(.value.paths[]; startswith("workers/")));
-      "Workers paths must belong to workers")
+  | require([.[].paths[]|previous] | length == (unique|length); "duplicate historical member")
   | . as $units | acyclic | $units;
 
 def retired: ["pkg/updater","pkg/updatehelper","pkg/macarchive","pkg/macidentity",
               "pkg/macprocess","apps/update-helper","tests/updater_consumer"];
 
 # Diffs include deleted paths, and the planner reads history before the move.
+def members:
+  [to_entries[] | .key as $name | .value.paths[] | {key:.,value:$name}] | from_entries;
+
 def owners:
-  [to_entries[] | .key as $name | .value.paths[] | {key:.,value:$name}] | from_entries
+  members | . + (with_entries(.key |= previous))
   | reduce retired[] as $path (.;
       if .["updater/"+$path]=="updater" then
         require(has($path)|not; "duplicate legacy Updater path")
@@ -50,14 +72,24 @@ def expand($units):
   | (. + [$units|to_entries[]|select(any(.value.depends[]; . as $d | $seen | index($d)))|.key] | unique)
   | if . == $seen then . else expand($units) end;
 
-def classify($paths):
-  . as $units | owners as $map
+def classify_paths($paths; $live):
+  . as $units | (if $live then members else owners end) as $map
   | reduce $paths[] as $p ({direct:[], review:[]};
       ($p|split("/")) as $parts
-      | (if $parts[0]=="updater" or $parts[0]=="workers" then 3 else 2 end) as $depth
-      | $map[$parts[:$depth]|join("/")] as $owner
-      | if $owner then .direct += [$owner]
-        elif $parts[0]=="workers" and ($units|has("workers")) and
+      | $parts[:2] as $family
+      | ($map[$parts[:4]|join("/")] // $map[$parts[:3]|join("/")] // $map[$family|join("/")]) as $owner
+      | if $parts[0]=="pkg" and ($parts[1]=="updater" or $parts[1]=="glass") and $parts[2]=="releases" then
+          require(($parts|length)==4 and ($parts[3]=="version.txt" or $parts[3]=="CHANGELOG.md");
+            "unknown family release path: \($p)")
+          | .review += [$parts[1]]
+        elif $owner then .direct += [$owner]
+        elif $family==["pkg","worker"] and ($map|has("pkg/worker/worker")) and
+             (["tests","bench","fixtures","tools","docs"]|index($parts[2])!=null or ($parts|length)==3) then .direct += ["workers"]
+        elif $family==["pkg","web"] and ($map|has("pkg/web/web_sys")) and
+             (["tools","wpt","bench","README.md"]|index($parts[2])!=null) then .review += ["web_sys"]
+        elif $parts[0]=="pkg" and ($parts[1]=="updater" or $parts[1]=="glass") and
+             $parts[2]=="README.md" and ($parts|length)==3 then .direct += [$parts[1]]
+        elif $parts[0]=="workers" and ($map|has("workers/pkg/worker")) and
              $parts[1]!="pkg" and $parts[1]!="examples" then .direct += ["workers"]
         elif $parts[:2]==["updater","releases"] then
           require(($parts|length)==3 and ($parts[2]=="version.txt" or $parts[2]=="CHANGELOG.md");
@@ -72,6 +104,8 @@ def classify($paths):
           | .review += [$parts[1]]
         else .review = ($units|keys) end)
   | .direct |= unique | .review = ((.direct+.review)|unique|expand($units));
+
+def classify($paths): classify_paths($paths; false);
 
 def severity:
   . as $msg | split("\n")[0]

@@ -29,7 +29,10 @@ read_at() {
 }
 
 release_dir() {
-    if [[ $1 == updater ]]; then echo updater/releases; else echo "releases/$1"; fi
+    if [[ ( $1 == glass || $1 == updater ) && -f pkg/$1/$1/package.blood ]]; then
+        echo "pkg/$1/releases"
+    elif [[ $1 == updater ]]; then echo updater/releases
+    else echo "releases/$1"; fi
 }
 
 validate() {
@@ -52,8 +55,8 @@ validate() {
 classify() {
     # Git paths stay NUL-delimited up to the JSON boundary.
     utf8 "$tmp/paths"
-    policy 'classify($paths|split("\u0000")|map(select(length>0)))' \
-        -c --rawfile paths "$tmp/paths" < "$tmp/units" > "$tmp/owners"
+    policy 'classify_paths($paths|split("\u0000")|map(select(length>0)); $live)' \
+        -c --argjson live "${1:-false}" --rawfile paths "$tmp/paths" < "$tmp/units" > "$tmp/owners"
 }
 
 changed() {
@@ -105,7 +108,8 @@ plan() {
     else
         start=$(git rev-parse --verify "refs/tags/$tag^{commit}")
         git merge-base --is-ancestor "$start" "$ref"
-        last=$(git log -1 --first-parent --format=%H "$ref" -- "$vfile")
+        # A byte-identical relocation is not a version commit.
+        last=$(git log -1 --first-parent --follow -M100% --diff-filter=AM --format=%H "$ref" -- "$vfile")
         [[ $last == "$start" ]] || fail "$tag does not point to the version commit"
     fi
     if [[ ! -f $tmp/$start ]]; then history "$start" "$ref"; fi
@@ -157,14 +161,17 @@ verify_update() {
 
 # The layout change may relocate the two records only as a byte-exact pair.
 relocated_records() {
-    local base=$1 file old new before after
+    local base=$1 name=$2 file old new before after
+    local dest="pkg/$name/releases" src="releases/$name"
+    [[ $(release_dir "$name") == "$dest" ]] || return 1
+    if [[ $name == updater ]]; then src=updater/releases; fi
     for file in version.txt CHANGELOG.md; do
-        old=releases/updater/$file
-        new=updater/releases/$file
+        old=$src/$file
+        new=$dest/$file
         before=$(git ls-tree "$base" -- "$old" "$new") || return 1
         after=$(git ls-tree HEAD -- "$old" "$new") || return 1
         [[ $before == "100644 blob "*$'\t'"$old" && $before != *$'\n'* ]] || return 1
-        [[ $after == "${before%$old}$new" ]] || return 1
+        [[ $after == "${before%"$old"}$new" ]] || return 1
     done
 }
 
@@ -178,8 +185,10 @@ check() {
     while IFS= read -r -d '' file; do
         case $file in
             version.txt|CHANGELOG.md|.release-please-manifest.json) fail 'legacy release metadata is frozen' ;;
-            releases/updater/*|updater/releases/*)
-                if ! relocated_records "$base"; then proposal=updater; fi ;;
+            updater/releases/*|pkg/updater/releases/*)
+                if ! relocated_records "$base" updater; then proposal=updater; fi ;;
+            releases/glass/*|pkg/glass/releases/*)
+                if ! relocated_records "$base" glass; then proposal=glass; fi ;;
             releases/*/*) proposal=${file#releases/}; proposal=${proposal%%/*} ;;
         esac
     done < "$tmp/diff"
@@ -210,16 +219,24 @@ check() {
 }
 
 main() {
-    local command=${1-preview} name dir
+    local command=${1-preview} name dir path
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/bloods-plan.XXXXXXXX")
     trap 'rm -rf -- "$tmp"' EXIT
     parse_registry "$registry" > "$tmp/units"
     validate
+    for name in glass updater; do
+        dir=$(release_dir "$name")
+        for path in "releases/$name" "pkg/$name/releases" "$name/releases"; do
+            [[ $dir == "$path" || ! -e $path ]] || fail "stale release directory: $path"
+        done
+    done
     git ls-files --cached --others --exclude-standard -z > "$tmp/paths"
-    policy 'all($paths|split("\u0000")[]; (split("/")[:2]|join("/")) as $p |
-        ((retired + ["releases/updater"])|index($p)) == null)' \
+    policy 'members as $active | all($paths|split("\u0000")[];
+        (split("/")[:2]|join("/")) as $p |
+        if $p=="pkg/updater" then ($active|has("pkg/updater/updater")) and .!="pkg/updater/package.blood"
+        else ((retired + ["releases/updater"])|index($p)) == null end)' \
         -e --rawfile paths "$tmp/paths" < "$tmp/units" >/dev/null || fail "retired Updater package path"
-    classify
+    classify true
     if [[ $command == stage || $command == check ]]; then
         [[ $# == 2 ]] || fail 'use stage NEW_DIRECTORY or check BASE'
         git status --porcelain > "$tmp/status"
