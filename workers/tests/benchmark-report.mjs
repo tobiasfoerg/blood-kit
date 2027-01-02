@@ -69,6 +69,65 @@ test("git plan includes earlier changes, renames, deletions and rejects symlinks
   }
 });
 
+test("cross-layout renames keep affected scope through the git plan", (t) => {
+  const cwd = scratch(t);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const commit = () => {
+    git("add", "-A");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test");
+    return git("rev-parse", "HEAD");
+  };
+  mkdirSync(join(cwd, "pkg/web_sys/src"), { recursive: true });
+  writeFileSync(join(cwd, json), "source");
+  const base = commit();
+  const moved = "pkg/web/web_sys/src/json_response.blood";
+  mkdirSync(join(cwd, "pkg/web/web_sys/src"), { recursive: true });
+  renameSync(join(cwd, json), join(cwd, moved));
+  const head = commit();
+  git("checkout", "-q", base);
+  const workers = join(cwd, "workers");
+  mkdirSync(workers);
+  const output = join(cwd, "output");
+  execFileSync(process.execPath, [resolve("bench/ci/measure.mjs"), "plan"], {
+    cwd: workers,
+    env: { ...process.env, BENCH_BASE: base, BENCH_HEAD: head, GITHUB_OUTPUT: output },
+  });
+  assert.equal(readFileSync(output, "utf8"), "cases=json-c1,json-c8\npairs=8\n");
+});
+
+test("new package roots match existing elements, exclusions and package.lock", () => {
+  const movedJson = "pkg/web/web_sys/src/json_response.blood";
+  const movedKv = "pkg/worker/worker/src/kv.blood";
+  assert.deepEqual(affected([movedJson]), selected);
+  assert.equal(affected(["pkg/worker/worker_build/kv.blood.in"]).length, 18);
+  assert.equal(affected([movedKv]).length, 18);
+  assert.equal(affected([movedKv, movedJson]).length, 20);
+  assert.equal(affected(["package.lock"]).length, 24);
+  for (const path of [
+    "pkg/worker/worker/src/worker.blood",
+    "pkg/worker/worker_build/entrypoint.mjs",
+    "pkg/web/web_sys/src/body.blood",
+    "pkg/web/web_sys/host/index.mjs",
+    "pkg/web/router/src/pattern.blood",
+  ]) {
+    assert.equal(affected([movedJson, path]).length, 24);
+  }
+  assert.deepEqual(
+    affected([
+      "pkg/worker/worker/README.md",
+      "pkg/worker/worker_build/README.md",
+      "pkg/web/web_sys/README.md",
+      "pkg/web/router/README.md",
+      "pkg/web/web_sys/bench/main.blood",
+      "pkg/web/web_sys/fixtures/main.blood",
+      "pkg/web/web_sys/tests/scope.test.ts",
+      "pkg/web/web_sys/src/stream_tests.blood",
+    ]),
+    [],
+  );
+});
+
 test("full path union, including deleted sources and conservative fallback", () => {
   assert.deepEqual(
     affected(["docs/setup.mdx", "README.md", "pkg/web_sys/src/stream_tests.blood"]),
@@ -269,6 +328,8 @@ async function simulate({
   final = live,
   comments = [bot],
   docs,
+  filename = "README.md",
+  previousFilename = docs ? undefined : json,
   artifact = data,
 } = {}) {
   const writes = [];
@@ -289,7 +350,7 @@ async function simulate({
         case "pulls/7/files?per_page=100&page=1":
           return Array(100).fill({ filename: "docs/a.md" });
         case "pulls/7/files?per_page=100&page=2":
-          return [{ filename: "README.md", previous_filename: docs ? undefined : json }];
+          return [{ filename, previous_filename: previousFilename }];
         default:
           assert.fail(path);
       }
@@ -313,6 +374,16 @@ test("pagination, rename source, create/update, remove duplicate bot comments", 
   assert.equal(updated.method, "PATCH");
   assert.equal(removed.method, "DELETE");
   assert.deepEqual(await simulate({ comments: [{ ...bot, body: created.body }] }), []);
+});
+
+test("new layout paths and cross-layout GitHub rename sources affect report scope", async () => {
+  const moved = "pkg/web/web_sys/src/json_response.blood";
+  const [direct] = await simulate({ docs: true, filename: moved, comments: [] });
+  assert.match(direct.body, /Smoke scope: 2 of 2 affected cases/);
+  assert.match(direct.body, /json-c1/);
+  const [renamed] = await simulate({ filename: moved, previousFilename: json, comments: [] });
+  assert.match(renamed.body, /Smoke scope: 2 of 2 affected cases/);
+  assert.match(renamed.body, /json-c1/);
 });
 
 test("never report bootstrap runs without a trusted base driver", async () => {
