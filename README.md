@@ -3,13 +3,13 @@
 [Glass](pkg/glass/README.md) builds macOS settings windows. Updater is an experimental update client
 with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.30.
 
-[web_sys](pkg/web_sys/README.md) provides portable Web API values and experimental
-Wasm bindings. See the [API matrix and roadmap](pkg/web_sys/SUPPORT.md) and
-[third-party notices](pkg/web_sys/THIRD_PARTY_NOTICES.md).
+[web_sys](pkg/web/web_sys/README.md) provides portable Web API values and experimental
+Wasm bindings. See the [API matrix and roadmap](pkg/web/web_sys/SUPPORT.md) and
+[third-party notices](pkg/web/web_sys/THIRD_PARTY_NOTICES.md).
 
 For browser performance measurements, compare [Blood Wasm with direct
-JavaScript](pkg/web_sys/bench/README.md) or add [Rust `web-sys` as a third
-implementation](bench/browser-rust/README.md). Both benchmarks are optional.
+JavaScript](pkg/web/web_sys/bench/README.md) or add [Rust `web-sys` as a third
+implementation](pkg/web/bench/browser-rust/README.md). Both benchmarks are optional.
 
 On Linux or macOS with Blood 0.0.30, Node 24, pnpm 12.5.1, a Wasm linker and
 Chrome, run `pnpm install --frozen-lockfile --ignore-scripts` and then
@@ -20,14 +20,14 @@ and fetches committed Git dependencies. Set `CHROME_BIN` to the browser
 executable if it is outside the usual locations.
 The full workspace below requires macOS.
 
-[router](pkg/router/README.md) dispatches requests in memory using only
+[router](pkg/web/router/README.md) dispatches requests in memory using only
 `web_sys`. Pin both Git subdirectories to the same commit. The
-[greeting example](pkg/router/examples/greeting_tests.blood.in) runs without
+[greeting example](pkg/web/router/examples/greeting_tests.blood.in) runs without
 a Worker, server or additional capabilities.
 
 ## Build a Cloudflare Worker
 
-The [Workers SDK](workers/README.md) shares `pkg/web_sys` and `pkg/router`
+The [Workers SDK](workers/README.md) shares `pkg/web/web_sys` and `pkg/web/router`
 with the rest of the workspace. Its packages live in `workers/pkg/` and its
 examples in `workers/examples/`. See the [migration guide](workers/MIGRATION.md)
 for the original repository, issue history and package paths.
@@ -58,28 +58,28 @@ corpus and WebIDL parser pinned in the root development dependencies.
 After installing the frozen lockfile, run these offline from the root:
 
 ```sh
-node tools/webidl/generate.mjs --diff
-node tools/webidl/generate.mjs --check
-node tools/webidl/fixtures.mjs
+node pkg/web/tools/webidl/generate.mjs --diff
+node pkg/web/tools/webidl/generate.mjs --check
+node pkg/web/tools/webidl/fixtures.mjs
 ```
 
-See the [generator guide](tools/webidl/README.md), [coverage matrix](tools/webidl/coverage.md),
-[source hashes](tools/webidl/provenance.json), [binding signatures](pkg/web_sys/idl/README.md)
-and [roadmap](pkg/web_sys/SUPPORT.md). Use `node tools/webidl/generate.mjs --model`
+See the [generator guide](pkg/web/tools/webidl/README.md), [coverage matrix](pkg/web/tools/webidl/coverage.md),
+[source hashes](pkg/web/tools/webidl/provenance.json), [binding signatures](pkg/web/web_sys/idl/README.md)
+and [roadmap](pkg/web/web_sys/SUPPORT.md). Use `node pkg/web/tools/webidl/generate.mjs --model`
 to inspect the full normalized model on standard output.
 
 For an upstream update, start on a clean branch. Pass the reviewed **exact**
 WebRef and parser versions, in that order. For example, to replay the initial pins:
 
 ```sh
-node tools/webidl/update.mjs 3.88.3 24.5.0
+node pkg/web/tools/webidl/update.mjs 3.88.3 24.5.0
 ```
 
 This command can contact the package registry. It leaves the pins and lockfile
 in the checkout and reports drift without rewriting bindings. Review the
 integrity hashes, specification provenance, notices and proposed changes.
 Keep the existing 14 imports and four grants stable. Review any new host
-access separately. Run `node tools/webidl/generate.mjs` to write the outputs,
+access separately. Run `node pkg/web/tools/webidl/generate.mjs` to write the outputs,
 inspect `git diff`, then run `bash ci/portable.sh` and `pnpm run check:tooling`.
 Commit the reviewed inputs, lockfile, generated code and documentation together.
 
@@ -146,7 +146,7 @@ bash ci/test_members.sh
 blood check
 blood lint
 blood test
-blood test pkg/glass/glass/ pkg/web_sys/ pkg/router/ pkg/updater/{updater,updatehelper,macarchive,macidentity,macprocess}/ workers/pkg/ --engine native --release
+blood test pkg/glass/glass/ pkg/web/web_sys/ pkg/web/router/ pkg/updater/{updater,updatehelper,macarchive,macidentity,macprocess}/ workers/pkg/ --engine native --release
 blood test pkg/glass/examples/ pkg/glass/tests/ pkg/updater/apps/ pkg/updater/tests/ workers/examples/ --engine native --release
 mkdir -p target
 blood build update_helper.main -o target/BloodUpdater

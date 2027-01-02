@@ -15,7 +15,7 @@ export default defineConfig({
     singleQuote: false,
     ignorePatterns: [
       ...ignored,
-      "pkg/web_sys/host/generated.mjs",
+      "pkg/web/web_sys/host/generated.mjs",
       "workers/pkg/worker_build/entrypoint.mjs",
       "**/*.md",
       "pnpm-lock.yaml",

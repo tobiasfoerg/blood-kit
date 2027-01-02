@@ -414,8 +414,8 @@ Workspace {
 }
 """)?
     // Keep platform packages, their grants and the monorepo lock out of Wasm.
-    stage_package("$root/pkg/web_sys", "$stage/web_sys")?
-    stage_package("$root/pkg/router", "$stage/router")?
+    stage_package("$root/pkg/web/web_sys", "$stage/web_sys")?
+    stage_package("$root/pkg/web/router", "$stage/router")?
     stage_package("$root/workers/pkg/worker", "$stage/worker")?
     let hooks = fetch_hooks(app, fetch, !workflow_class(m).is_empty())?
     let http = hooks.contains("$app.$fetch")
@@ -969,7 +969,7 @@ pub fn workflow_step_resume(state: [u8], info: [u8], bytes: [u8], metadata: [u8]
         _ => ?,
     }
     let provider = if traced { "ConsoleOutput, StructuredOutput, Console" } else { "ConsoleOutput, Console" }
-    let web_host = "$root/pkg/web_sys/host"
+    let web_host = "$root/pkg/web/web_sys/host"
     if web {
         let layer_source = std.sys.Fs.read_text("$web_host/wasm.blood.in") catch {
             std.Malformed { .. } => fail std.sys.io(.Invalid, "wasm.blood.in"),

@@ -1,8 +1,8 @@
 {
   "baseline": "v0.1.0",
   "components": {
-    "router": { "paths": ["pkg/router"], "depends": ["web_sys"] },
-    "web_sys": { "paths": ["pkg/web_sys"], "depends": [] },
+    "router": { "paths": ["pkg/web/router"], "depends": ["web_sys"] },
+    "web_sys": { "paths": ["pkg/web/web_sys"], "depends": [] },
     "workers": {
       "paths": [
         "workers/pkg/worker",

@@ -9,11 +9,11 @@ if [[ -n ${CHROME_BIN:-} && ! -x $CHROME_BIN ]]; then
     exit 1
 fi
 export BLOOD_TOOLCHAIN_AUTO=0
-node tools/webidl/generate.mjs --check
-node tools/webidl/fixtures.mjs
-mkdir "$tmp/pkg"
-echo 'Workspace { toolchain: "0.0.30", members: ["pkg/web_sys", "pkg/router"] }' > "$tmp/workspace.blood"
-cp -R pkg/web_sys pkg/router "$tmp/pkg/"
+node pkg/web/tools/webidl/generate.mjs --check
+node pkg/web/tools/webidl/fixtures.mjs
+mkdir -p "$tmp/pkg/web"
+echo 'Workspace { toolchain: "0.0.30", members: ["pkg/web/*"] }' > "$tmp/workspace.blood"
+cp -R pkg/web/web_sys pkg/web/router "$tmp/pkg/web/"
 (
     cd "$tmp"
     blood pkg lock
@@ -21,12 +21,12 @@ cp -R pkg/web_sys pkg/router "$tmp/pkg/"
     blood --frozen lint
     blood --frozen test --engine native --dev
     blood --frozen test --engine native --release
-    cd pkg/web_sys
+    cd pkg/web/web_sys
     node scripts/native.mjs --test
     node tests/compare.mjs
     node tests/browser.mjs
 )
-node pkg/web_sys/tests/consumer.mjs
+node pkg/web/web_sys/tests/consumer.mjs
 bash ci/router-consumer.sh
-node wpt/run.mjs
-node wpt/run.mjs --negative-control
+node pkg/web/wpt/run.mjs
+node pkg/web/wpt/run.mjs --negative-control

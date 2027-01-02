@@ -11,7 +11,7 @@ retains its source history, issues and pull requests.
 | `examples/` | `workers/examples/` |
 | `pkg/web_sys/tests/`, `pkg/web_sys/fixtures/` | `workers/tests/`, `workers/fixtures/` |
 | `bench/`, `pkg/web_sys/bench/` | `workers/bench/`, `workers/bench/fixture/` |
-| Git dependencies on Web and router | Workspace members `pkg/web_sys/` and `pkg/router/` |
+| Git dependencies on Web and router | Workspace members `pkg/web/web_sys/` and `pkg/web/router/` |
 
 ## Move an app
 

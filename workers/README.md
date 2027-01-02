@@ -5,7 +5,7 @@ requests, background events and bindings. The [builder](pkg/worker_build/README.
 compiles the handler to WebAssembly and generates the JavaScript entrypoint
 that connects it to the Workers runtime. The SDK, builder and examples are
 workspace packages in Bloods; the portable `web_sys` and `router` packages live
-in the root [`pkg/`](../pkg) directory.
+in the root [`pkg/web/`](../pkg/web) directory.
 
 For standalone builds, the wrapper script and external Git app constraints, see
 [EXTERNAL.md](EXTERNAL.md). For migrating from the previous layout, see
@@ -41,7 +41,7 @@ the [compatibility policy](COMPATIBILITY.md) and the [roadmap](ROADMAP.md).
 
 | Area                                                                     | Status       | Scope                                                                                                                                                                                                                 |
 | ------------------------------------------------------------------------ | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Portable Blood                                                           | Supported    | [Fetch values, URLs, forms and encoding](WEB.md) and the [router](../pkg/router/README.md) are workspace packages in the root `pkg/` and run without Workers.                                                        |
+| Portable Blood                                                           | Supported    | [Fetch values, URLs, forms and encoding](WEB.md) and the [router](../pkg/web/router/README.md) are workspace packages in the root `pkg/web/` and run without Workers.                                                        |
 | HTTP and Cache                                                           | Supported    | [Serve requests](examples/basic/README.md), [fetch and cache responses](examples/proxy/README.md) and resume [typed steps](pkg/worker/README.md#typed-steps).                                                           |
 | [Fetch options](STANDARDS.md#outbound-requestinit-behavior)              | Partial      | See the [dispatch matrix](OUTBOUND.md) for all three targets, rejected options and credential handling.                                                                                                                |
 | [Streams](pkg/worker/README.md#streaming)                                | Partial      | Bounded local writable and transform streams, plus invocation-scoped uploads and responses. See [pipe limits](STANDARDS.md#phase-3-replay).                                                                           |
@@ -98,8 +98,8 @@ Bloods root with `printf '%s\n' "$title" | pnpm exec commitlint`.
 ## License
 
 [MIT](LICENSE). Source and redistribution notices accompany the
-[WHATWG labels](../pkg/web_sys/src/encoding_labels.blood),
-[single-byte](../pkg/web_sys/src/encoding_single_byte_indices.blood) and
-[multibyte indexes](../pkg/web_sys/src/encoding_multibyte_indices.blood),
-[Unicode properties](../pkg/web_sys/src/url_idna_properties.blood) and
-[adapted Web Platform Tests](../pkg/web_sys/src/encoding_wpt_tests.blood).
+[WHATWG labels](../pkg/web/web_sys/src/encoding_labels.blood),
+[single-byte](../pkg/web/web_sys/src/encoding_single_byte_indices.blood) and
+[multibyte indexes](../pkg/web/web_sys/src/encoding_multibyte_indices.blood),
+[Unicode properties](../pkg/web/web_sys/src/url_idna_properties.blood) and
+[adapted Web Platform Tests](../pkg/web/web_sys/src/encoding_wpt_tests.blood).

@@ -16,7 +16,7 @@ node workers/tests/external.mjs local
 # workspace. Reuse the root installation, without running a second install.
 work=$(mktemp -d "${TMPDIR:-/tmp}/bloods-workers.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-git archive HEAD pkg/web_sys pkg/router workers package.json pnpm-workspace.yaml \
+git archive HEAD pkg/web/web_sys pkg/web/router workers package.json pnpm-workspace.yaml \
     pnpm-lock.yaml vite.config.ts | tar xf - -C "$work"
 ln -s "$root/node_modules" "$work/node_modules"
 for link in "$root"/workers/node_modules "$root"/workers/examples/*/node_modules; do
@@ -28,7 +28,7 @@ cat > workspace.blood <<'EOF'
 Workspace {
     toolchain: "0.0.30"
     members: [
-        "pkg/web_sys", "pkg/router",
+        "pkg/web/*",
         "workers/pkg/worker", "workers/pkg/worker_build", "workers/examples/*"
     ]
 }
@@ -37,8 +37,8 @@ export BLOOD_OFFLINE=1
 blood pkg lock
 blood --frozen check
 blood --frozen lint
-blood --frozen test pkg/web_sys pkg/router --engine native --dev
-blood --frozen test pkg/web_sys pkg/router --engine native --release
+blood --frozen test pkg/web --engine native --dev
+blood --frozen test pkg/web --engine native --release
 
 cd workers
 node --test tests/compiler.mjs

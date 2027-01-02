@@ -19,7 +19,7 @@ constraints, see [EXTERNAL.md](../../EXTERNAL.md).
 
 [`src/bundle.blood`](src/bundle.blood) discovers handler hooks and stages a
 temporary Blood workspace containing `web_sys` and `router` from the root
-`pkg/` directories, `worker` from `workers/pkg/worker`, the consumer and a
+`pkg/web/` directories, `worker` from `workers/pkg/worker`, the consumer and a
 generated entry, together with the `.blood.in` adapters. It copies no lockfile
 and uses no package cache. It checks Wasm imports and fills in the host calls
 in [`entrypoint.mjs`](entrypoint.mjs).

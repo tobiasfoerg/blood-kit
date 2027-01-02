@@ -1,8 +1,8 @@
 # Portable Web APIs in Blood
 
-`web_sys` and `router` are workspace packages under the root `pkg/` directory
+`web_sys` and `router` are workspace packages under the root `pkg/web/` directory
 of Bloods. `worker` and the examples depend on them as workspace siblings, and
-the [Worker builder](pkg/worker_build/README.md) stages them from `pkg/` with
+the [Worker builder](pkg/worker_build/README.md) stages them from `pkg/web/` with
 `worker`, the consumer and a generated entry. Builds use no cross-revision Git
 pin or package cache. See [MIGRATION.md](MIGRATION.md) for migrating a
 previous Git-pinned layout.
@@ -12,7 +12,7 @@ correctness checks. The first Worker exercises the generated router and host
 adapter. The second runs the Bloods Wasm example twice per request, observes
 workerd API calls, denies each grant separately and injects a wrong URL. Keep
 `fixtures/web_example.blood.in` identical to the root package's
-[Wasm example](../pkg/web_sys/examples/wasm/main.blood.in).
+[Wasm example](../pkg/web/web_sys/examples/wasm/main.blood.in).
 
 `web_sys` contains the shared Fetch values. `worker` adds Cloudflare `cf` and
 the handler derives. Both packages use the same
@@ -370,7 +370,7 @@ accessors in a disposable copy. From the Bloods root:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/invocation.XXXXXX")
-cp -R pkg/web_sys pkg/router "$scratch/"
+cp -R pkg/web/web_sys pkg/web/router "$scratch/"
 cp -R workers/pkg/worker "$scratch/worker"
 printf 'Workspace { toolchain: "0.0.30", members: ["web_sys", "router", "worker"] }\n' \
   > "$scratch/workspace.blood"
@@ -398,7 +398,7 @@ Bloods root:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/web-idna.XXXXXX")
-cp -R pkg/web_sys "$scratch/web_sys"
+cp -R pkg/web/web_sys "$scratch/web_sys"
 curl -fsSL https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/resources/IdnaTestV2.json -o "$scratch/idna.json"
 base64 < "$scratch/idna.json" | awk 'NR==FNR{data=data $0;next} {sub(/FIXTURE_BASE64/,data);print}' - workers/fixtures/idna_tests.blood.in > "$scratch/web_sys/src/raw_idna_tests.blood"
 cd "$scratch/web_sys"
@@ -422,7 +422,7 @@ Like the IDNA differential it is staged only for the test. The regular
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/d1-first-column.XXXXXX")
-cp -R pkg/web_sys pkg/router "$scratch/"
+cp -R pkg/web/web_sys pkg/web/router "$scratch/"
 cp -R workers/pkg/worker "$scratch/worker"
 printf 'Workspace { toolchain: "0.0.30", members: ["web_sys", "router", "worker"] }\n' \
   > "$scratch/workspace.blood"

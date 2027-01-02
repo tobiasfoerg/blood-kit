@@ -27,8 +27,8 @@
     "watch_dir": [
       "src",
       "../../pkg/worker/src",
-      "../../../pkg/web_sys/src",
-      "../../../pkg/router/src",
+      "../../../pkg/web/web_sys/src",
+      "../../../pkg/web/router/src",
       "../../pkg/worker_build",
     ],
   },
