@@ -15,6 +15,18 @@ without an inherited version. The first feature proposes 0.1.0; the planner
 writes the manifest version, changelog and version record together. Verify
 `bash ci/portable.sh` on the candidate before requesting publication.
 
+`workers-vX.Y.Z` covers the entire `workers/` tree: the SDK in
+`workers/pkg/worker`, the builder CLI in `workers/pkg/worker_build`, the
+benchmark pilot in `workers/bench/pilot`, all workspace examples under
+`workers/examples/`, plus fixtures, tests, benchmarks, package tooling and
+documentation. The pilot runs in a disposable workspace and has no release
+version. Workers starts without an inherited version. The first feature
+proposes 0.1.0 for the two SDK packages and 18 examples. The planner writes
+their versions, changelog and version record together. Workers depends on `web_sys` and
+`router`: changes to either request Workers review, while only direct Workers
+changes advance its version. Keep all owned Workers manifests together at the
+proposed version.
+
 [components.json](components.json) assigns each workspace member to one
 release. `glass-vX.Y.Z` covers Glass UI. `updater-vX.Y.Z` covers Updater,
 `updatehelper`, BloodUpdater and the macOS support packages. The original
@@ -72,8 +84,13 @@ is 0.1.0. Other commits do not request releases. Paths determine ownership;
 scopes and `Release-As` text cannot redirect or override a proposal.
 
 A mixed change can produce several independent PRs. Shared files such as
-`workspace.blood`, `package.lock`, tooling and workflows require all checks
-and review. A component change also requests review by its transitive
+`workspace.blood`, `package.lock`, root tooling, CI and workflows (`ci/`,
+`.github/`, `tools/`) and the release registry require all checks and review.
+Changes under `workers/pkg/` or `workers/examples/` must match a registered
+workspace member; the rest of `workers/` belongs to the Workers component.
+Workers-owned tests, fixtures and benchmarks are direct Workers changes, while
+shared CI that invokes them requires review by every component. A component
+change also requests review by its transitive
 dependents. Neither case automatically increments an unaffected version.
 If a shared change needs shipping in a component, include a qualifying change
 to that member. Review the shared changes reported by the planner. The
