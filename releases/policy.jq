@@ -50,6 +50,11 @@ def registry:
       )); "invalid component or dependency")
   | require([.[].paths[]] | length == (unique|length); "overlapping ownership")
   | require([.[].paths[]|previous] | length == (unique|length); "duplicate historical member")
+  | require((has("router")|not) or .router.depends==["web_sys"]; "router must review web_sys")
+  | require((has("workers")|not) or (.workers.depends|sort)==["router","web_sys"];
+      "workers must review router and web_sys")
+  | require(all(to_entries[] | select(.key=="glass" or .key=="updater" or .key=="web_sys");
+      .value.depends==[]); "independent component has release dependencies")
   | . as $units | acyclic | $units;
 
 def retired: ["pkg/updater","pkg/updatehelper","pkg/macarchive","pkg/macidentity",

@@ -112,6 +112,11 @@ cat > "$tmp/families" <<'JSON'
  "workers":{"paths":["pkg/worker/worker","pkg/worker/worker_build","pkg/worker/examples/basic"],"depends":["router","web_sys"]}}}
 JSON
 parse_registry "$tmp/families" > "$tmp/future"
+for change in '.router.depends=[]' '.workers.depends=["router"]' '.workers.depends=["web_sys"]' \
+    '.glass.depends=["updater"]' '.updater.depends=["glass"]'; do
+    jq ".components |= ($change)" "$tmp/families" > "$tmp/input"
+    denied 'error' parse_registry "$tmp/input"
+done
 policy 'classify(["pkg/updater/client.blood","updater/pkg/updater/a","pkg/updater/updater/b"]).direct==["updater"] and
     classify(["pkg/glass/glass/a","apps/glass-starter/a","tests/glass_subscription/b"]).direct==["glass"] and
     classify(["pkg/worker/bench/pilot/package.blood","workers/pkg/worker/a","pkg/worker/examples/basic/a"]).direct==["workers"] and
