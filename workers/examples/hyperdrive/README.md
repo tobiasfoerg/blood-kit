@@ -35,15 +35,17 @@ caller-owned database client. Redaction cannot prevent deliberate
 
 ## Run offline
 
-From the repository root with the pinned tools and dependencies installed:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Then build the example and run the offline test:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm exec vp run hyperdrive#build
-node pkg/web_sys/tests/hyperdrive.mjs
+cd workers/examples/hyperdrive
+blood run worker_build -- hyperdrive_demo.fetch --tracing --typed
+cd ../..
+node tests/hyperdrive.mjs
 ```
 
-`pkg/web_sys/tests/hyperdrive.mjs` builds a temporary fixture and loads its
+`tests/hyperdrive.mjs` builds a temporary fixture and loads its
 Wasm with controlled fake bindings. It checks generated accessors, redacted
 values, missing and wrong bindings, throwing getters, malformed runtime URLs,
 size limits, silent SDK paths, and that changing the configured connection
@@ -56,10 +58,10 @@ start Wrangler or a database.
 
 For the real local database and Wrangler check, provide disposable PostgreSQL
 tools on `PATH` or set `POSTGRES_BIN` to a directory containing `initdb`,
-`pg_ctl` and `postgres`:
+`pg_ctl` and `postgres`. From `workers/`:
 
 ```sh
-POSTGRES_BIN=/path/to/postgresql/bin node pkg/web_sys/tests/hyperdrive-local.mjs
+POSTGRES_BIN=/path/to/postgresql/bin node tests/hyperdrive-local.mjs
 ```
 
 The test creates a fresh trust-authenticated cluster under the system
@@ -90,8 +92,15 @@ synthetic placeholder in [wrangler.jsonc](wrangler.jsonc). The placeholder has
 no real Cloudflare ID or credentials; the route only reads binding
 configuration and does not connect to a database.
 
+From `workers/examples/hyperdrive`:
+
 ```sh
-pnpm exec vp run hyperdrive#dev --port 20191 --inspector-port 20192
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 20191 --inspector-port 20192
+```
+
+Then:
+
+```sh
 curl -i http://127.0.0.1:20191/
 ```
 
@@ -132,7 +141,7 @@ punctuation need a stable alias in `bindings.aliases.jsonc`. `Vars` and
 Regenerate the checked-in accessors after editing the configuration:
 
 ```sh
-cd examples/hyperdrive
+cd workers/examples/hyperdrive
 blood run worker_build -- types --strict
 blood run worker_build -- types --check --strict
 ```

@@ -6,11 +6,11 @@ a placeholder Secrets Store binding through generated
 ships no secret files or credential values, creates no credentials, and never
 logs, returns or stores secret values.
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/environment` start Wrangler:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run environment#dev --port 18939 --inspector-port 18940
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18939 --inspector-port 18940
 ```
 
 In another terminal:
@@ -59,7 +59,7 @@ curl -i "$BASE/stored"
 
 ## Test redaction with public data
 
-Stop the first server. From `examples/environment`, use the public greeting
+Stop the first server. From `workers/examples/environment`, use the public greeting
 file as synthetic input for both bindings. Keep the directory free of `.env`
 and `.dev.vars` files. Wrangler 4.177.0 supports a local Secrets Store.
 Keep `--remote=false` and use a fresh local state path. `--value` is for
@@ -75,6 +75,7 @@ BLOOD_FIXTURE_TOKEN="$(cat ../fetchers/public/hello.txt)" \
 ```
 
 Check `/secrets/token`, `/secrets/plain`, `/stored` and `/stored/wrong`.
-For deterministic failures, UTF-8 size limits and trace redaction, run
-`vp run environment#build` then `node pkg/web_sys/tests/environment.mjs`
-from the repository root.
+For deterministic failures, UTF-8 size limits and trace redaction, build the
+example from `workers/examples/environment` with
+`blood run worker_build -- environment_demo.fetch --tracing --typed`, then run
+`node tests/environment.mjs` from `workers/`.

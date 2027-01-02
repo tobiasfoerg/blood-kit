@@ -7,11 +7,14 @@ use a separate event, capability and result.
 
 ## Run offline
 
-From the repository root with the pinned tools and dependencies installed:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Then build the example and run the offline test:
 
 ```sh
-pnpm exec vp run send-email#build
-node --unhandled-rejections=strict pkg/web_sys/tests/send-email.mjs
+cd workers/examples/send-email
+blood run worker_build -- send_email_demo.fetch --typed --strict
+cd ../..
+node --unhandled-rejections=strict tests/send-email.mjs
 ```
 
 The test loads the compiled example and a disposable Worker in Node. Every

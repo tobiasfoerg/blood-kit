@@ -1,10 +1,10 @@
 # Interrupted streaming PUTs in local Wrangler
 
-Run from the repository root with Node and the pinned Blood toolchain:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`,
+then run from `workers/` with Node and the pinned Blood toolchain:
 
 ```sh
-pnpm install --frozen-lockfile
-node pkg/web_sys/tests/interrupted-put.mjs
+node tests/interrupted-put.mjs
 ```
 
 The script builds disposable copies of the KV and R2 examples, then starts

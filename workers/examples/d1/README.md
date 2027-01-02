@@ -2,17 +2,17 @@
 
 The [handler](src/main.blood) uses [env.DB()](src/ext/bindings.blood)
 with a local placeholder database. Use disposable data: URLs, SQL and
-bookmarks can appear in logs and traces. See [D1 safety](../../worker/README.md#d1).
+bookmarks can appear in logs and traces. See [D1 safety](../../pkg/worker/README.md#d1).
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/d1` start Wrangler:
 
 ```sh
-pnpm install
-vp run d1#dev --port 18935 --inspector-port 18936
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18935 --inspector-port 18936
 ```
 
 The demo reuses fixed names. For a fresh database, stop Wrangler and remove
-`examples/d1/.wrangler/state`. In another terminal:
+`workers/examples/d1/.wrangler/state`. In another terminal:
 
 ```sh
 BASE=http://127.0.0.1:18935

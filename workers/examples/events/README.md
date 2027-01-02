@@ -1,12 +1,13 @@
 # Fetch, Queues and Cron
 
-The same module handles [synthetic inbound email](EMAIL.md). Run
-`vp run events#build` and `node pkg/web_sys/tests/events-local.mjs` (override
-`EVENTS_PORT` when needed) for a local Wrangler check with disposable state.
-For binary queues and metrics, run `node pkg/web_sys/tests/queues-local.mjs`
-on its default local port range 20170–20179 (default 20172, override
-`QUEUES_PORT`). See [Tail and workerd tests](tail.md) for a local producer and
-consumer.
+The same module handles [synthetic inbound email](EMAIL.md). Build the events
+example from `workers/examples/events` with
+`blood run worker_build -- events_demo.fetch --typed --strict`, then run
+`node tests/events-local.mjs` from `workers/` (override `EVENTS_PORT` when
+needed) for a local Wrangler check with disposable state. For binary queues
+and metrics, run `node tests/queues-local.mjs` on its default local port range
+20170–20179 (default 20172, override `QUEUES_PORT`). See
+[Tail and workerd tests](tail.md) for a local producer and consumer.
 
 The HTTP and scheduled handlers send jobs through `env.JOBS()`. Both wait for
 the producer result in `fetch_resume`. HTTP returns `202 queued` when the send
@@ -17,10 +18,11 @@ with `.Done` or `.Fail`.
 existing text/JSON and scheduled sends, `.QueueMetrics` returns the metrics
 JSON below, and `.Stream`/`.Email` keep the inbound email forwarding path.
 
-From the repository root, run:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Then from `workers/examples/events` start Wrangler:
 
 ```sh
-vp run events#dev --port 18937 --inspector-port 18938
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18937 --inspector-port 18938
 ```
 
 In another terminal:
@@ -121,21 +123,23 @@ runtime coverage.
 
 ## Tests and runtime coverage
 
-- `node pkg/web_sys/tests/queues.mjs` builds a disposable fixture with
+Run these checks from `workers/`:
+
+- `node tests/queues.mjs` builds a disposable fixture with
   controlled in-memory bindings and mocks. It checks binary single/batch
   framing, empty and arbitrary bytes, validation before dispatch, send
   failures, consumer byte preservation and view offsets, and mocked metrics
   normalization/errors. It does not start Wrangler.
-- `node pkg/web_sys/tests/queues-local.mjs` runs the built example in local
+- `node tests/queues-local.mjs` runs the built example in local
   Wrangler with fresh temporary state on ports 20170–20179 (default 20172).
   It checks real local empty/arbitrary binary single/batch round trips, mixed
   text/JSON/binary delivery, mixed retry/ack preservation, failure retry,
   bounded validation via unchanged backlog metrics, and real local metrics
   units/freshness/empty/drain/missing/wrong. It needs no account, credentials,
   deployment or billable call.
-- `node pkg/web_sys/tests/events-local.mjs` checks the preserved text/JSON
+- `node tests/events-local.mjs` checks the preserved text/JSON
   routes, inbound email, retries and Cron against local Wrangler. Set
   `EVENTS_PORT=20176` if running it alongside the queues test port range.
-- `pkg/web_sys/fixtures/queue_tests.blood.in` covers packet validation, stale
+- `fixtures/queue_tests.blood.in` covers packet validation, stale
   scope redaction, binary limits, metrics packets/results and `Message`
   compatibility through the native suite in `events.mjs`.

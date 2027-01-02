@@ -3,7 +3,7 @@
 Build `app.fetch` with a `@derive(worker.Start)` startup function and any
 combination of these public callbacks. The builder discovers exact sibling
 names with `blood map` and compiles direct calls in the staged entrypoint.
-The [mixed example](../examples/events/src/main.blood) uses one `State`
+The [mixed example](../../examples/events/src/main.blood) uses one `State`
 and one `fetch_resume` across HTTP and scheduled sends.
 
 | Callback                                           | First argument                                     | Successful completion |
@@ -11,8 +11,8 @@ and one `fetch_resume` across HTTP and scheduled sends.
 | `fetch` (derive `worker.Fetch`)                    | `worker.Request`                                   | HTTP response         |
 | `fetch_scheduled`                                  | `worker.ScheduledEvent`                            | `.Done`               |
 | `fetch_queue`                                      | `worker.MessageBatch`                              | `.Done`               |
-| `fetch_email`                                      | [`worker.EmailEvent`](../examples/events/EMAIL.md) | `.Done`               |
-| `fetch_tail`                                       | [`worker.TailBatch`](../examples/events/tail.md)   | `.Done`               |
+| `fetch_email`                                      | [`worker.EmailEvent`](../../examples/events/EMAIL.md) | `.Done`               |
+| `fetch_tail`                                       | [`worker.TailBatch`](../../examples/events/tail.md)   | `.Done`               |
 | `fetch_trace` (legacy alternative to `fetch_tail`) | `worker.TailBatch`                                 | `.Done`               |
 | `fetch_tail_stream` (experimental `tailStream`)    | `worker.TailFrame`                                 | `.Done` per callback  |
 | `fetch_test`                                       | `worker.TestController` (empty, `workerd test`)    | `.Done`               |
@@ -127,13 +127,13 @@ the public beta [inbound TCP/UDP `connect`](https://developers.cloudflare.com/wo
 handler. It owns a socket or datagram flow. An HTTP `CONNECT` request or an
 outbound `cloudflare:sockets` connection cannot substitute for that event.
 
-The [Durable Object example](../examples/objects/README.md) exports a local
-class with a buffered Fetch handler and an [alarm callback](../examples/objects/STORAGE.md).
+The [Durable Object example](../../examples/objects/README.md) exports a local
+class with a buffered Fetch handler and an [alarm callback](../../examples/objects/STORAGE.md).
 Alarms belong to an object ID and are independent of Cron.
-The [socket example](../examples/sockets/README.md) handles ordinary
-WebSocket events and Durable Object hibernation callbacks. The [RPC server](../examples/rpc-server/)
+The [socket example](../../examples/sockets/README.md) handles ordinary
+WebSocket events and Durable Object hibernation callbacks. The [RPC server](../../examples/rpc-server/)
 exports declared methods on a named `WorkerEntrypoint`.
-The [Workflow example](../examples/workflows/README.md) covers the generated
+The [Workflow example](../../examples/workflows/README.md) covers the generated
 `WorkflowEntrypoint` class, its `workflow_run`, `workflow_resume`,
 `workflow_step` and optional `workflow_step_resume` callbacks, and real local
 platform `step.do`/`step.sleep` execution. Pipeline transformation classes and
@@ -143,17 +143,20 @@ an incoming event.
 
 ## Verification
 
-After `pnpm install --frozen-lockfile` and `vp run events#build`, run:
+Install the workspace from the Bloods root (`pnpm install --frozen-lockfile`),
+build the events example from `workers/examples/events`
+(`blood run worker_build -- events_demo.fetch --typed --strict`), then run from
+`workers/`:
 
 ```sh
-node pkg/web_sys/tests/events-local.mjs
-node pkg/web_sys/tests/events-workerd.mjs
-node pkg/web_sys/tests/events.mjs
-node pkg/web_sys/tests/email.mjs
-node pkg/web_sys/tests/queues.mjs
-node pkg/web_sys/tests/queues-local.mjs
-node pkg/web_sys/tests/tail.mjs
-node pkg/web_sys/tests/workflows.mjs
+node tests/events-local.mjs
+node tests/events-workerd.mjs
+node tests/events.mjs
+node tests/email.mjs
+node tests/queues.mjs
+node tests/queues-local.mjs
+node tests/tail.mjs
+node tests/workflows.mjs
 ```
 
 The local Wrangler and workerd tests exercise real delivery; `queues.mjs`,

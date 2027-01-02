@@ -2,13 +2,13 @@
 
 The [handler](src/main.blood) uses [env.FILES()](src/ext/bindings.blood)
 with a local bucket. Use disposable data: logs and traces can reveal URLs,
-keys, ETags and upload IDs. See [R2 limits](../../worker/README.md#r2).
+keys, ETags and upload IDs. See [R2 limits](../../pkg/worker/README.md#r2).
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/r2` start Wrangler:
 
 ```sh
-pnpm install
-vp run r2#dev --port 18933 --inspector-port 18934
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18933 --inspector-port 18934
 ```
 
 Slots 1–8 map to `demo/slot-1` through `demo/slot-8`. Uploads need a known
@@ -61,7 +61,7 @@ curl -i -X DELETE --url-query "upload_id=$ABORT_ID" "$BASE/r2/multipart/abort?sl
 for slot in 1 2 3 4 5; do curl -i -X DELETE "$BASE/r2/object?slot=$slot"; done
 ```
 
-To reset the bucket, stop Wrangler and remove `examples/r2/.wrangler/state`.
+To reset the bucket, stop Wrangler and remove `workers/examples/r2/.wrangler/state`.
 
 ### Verify streamed downloads
 
@@ -71,7 +71,7 @@ locally, build without `--tracing` and start Wrangler with a copy of the
 config that has no custom build step:
 
 ```sh
-cd examples/r2
+cd workers/examples/r2
 blood run worker_build -- r2_demo.fetch --stream --typed
 mkdir -p .wrangler/untraced
 cp build/entrypoint.mjs build/worker.wasm .wrangler/untraced/

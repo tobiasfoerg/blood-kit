@@ -1,6 +1,11 @@
 # Workers SDK
 
-Start with the [basic handler](../examples/basic/src/main.blood). Use
+`worker` is a workspace package in Bloods under `workers/pkg/worker`. It
+depends on the sibling `web_sys` and `router` packages in the root `pkg/`
+directory; the builder stages all three from the checkout with the consumer and
+a generated entry.
+
+Start with the [basic handler](../../examples/basic/src/main.blood). Use
 `fetch(req)` for a direct response or `fetch(req, env, ctx)` for bindings
 and lifecycle hooks. `@derive(worker.Start)` runs once per Wasm instance.
 A Wasm trap or an exception escaping a host import retires the instance.
@@ -8,9 +13,10 @@ The adapter skips further Wasm calls, including buffer and reply cleanup,
 so a second trap cannot mask the first. Subsequent requests start fresh.
 The host doesn't replay interrupted work.
 
-After `vp run kv#build`, run `node pkg/web_sys/tests/adapter-retirement.mjs`
-from the repository root to check timer expiry, cleanup and recovery after
-injected failures in the generated adapter.
+After building the KV example from `workers/examples/kv`
+(`blood run worker_build -- kv_demo.fetch --tracing --typed`), run
+`node tests/adapter-retirement.mjs` from `workers/` to check timer expiry,
+cleanup and recovery after injected failures in the generated adapter.
 
 ## Observability
 
@@ -50,7 +56,7 @@ span update). Keep secrets, identifiers, raw errors and payloads out of both
 messages and fields. Integers beyond JavaScript's safe range can lose
 precision. Review automatic platform attributes separately: URLs, email
 addresses, storage keys and SQL can be captured without application logs.
-Run `node pkg/web_sys/tests/background-cache.mjs --tracing` for a synthetic
+Run `node tests/background-cache.mjs --tracing` from `workers/` for a synthetic
 adapter check. It cannot verify hosted sampling, retention or delivery.
 
 ## Typed steps
@@ -58,7 +64,7 @@ adapter check. It cannot verify hosted sampling, retention or delivery.
 For asynchronous I/O, return `worker.Step<State>` and define a public
 `State` with `@derive(std.Json)` in the handler namespace. The host runs one
 operation, then calls `fetch_resume(move event, state, ctx)`. Return the next
-step or `.Reply(move response)`. The [proxy](../examples/proxy/src/main.blood)
+step or `.Reply(move response)`. The [proxy](../../examples/proxy/src/main.blood)
 shows the entire cache → Fetch → reply flow.
 
 Choose the narrowest event type that covers the handler. Each row includes
@@ -67,17 +73,17 @@ resume signature to select host calls.
 
 | Resume parameter           | Additional steps    | Example                                                |
 | -------------------------- | ------------------- | ------------------------------------------------------ |
-| `worker.Event`             | `.Fetch`, `.Cache`  | [Proxy](../examples/proxy/README.md)                   |
-| `worker.ResourceEvent`     | `.Kv`, `.Stream`    | [KV](../examples/kv/README.md)                         |
-| `worker.R2Event`           | `.R2`               | [R2](../examples/r2/README.md)                         |
-| `worker.D1Event`           | `.D1`               | [D1](../examples/d1/README.md)                         |
-| `worker.SecretEvent`       | Secrets Store `get` | [Environment](../examples/environment/README.md)       |
-| `worker.QueueEvent`        | `.Queue`, `.Email`  | [Events](../examples/events/README.md)                 |
-| `worker.RateLimitEvent`    | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)           |
-| `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../examples/send-email/README.md)         |
-| `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../examples/events/README.md)                 |
-| `worker.AiEvent`           | `.Ai`               | [AI and Vectorize](../examples/ai-vectorize/README.md) |
-| `worker.WorkflowEvent`     | `.Workflow`         | [Workflows](../examples/workflows/README.md)           |
+| `worker.Event`             | `.Fetch`, `.Cache`  | [Proxy](../../examples/proxy/README.md)                   |
+| `worker.ResourceEvent`     | `.Kv`, `.Stream`    | [KV](../../examples/kv/README.md)                         |
+| `worker.R2Event`           | `.R2`               | [R2](../../examples/r2/README.md)                         |
+| `worker.D1Event`           | `.D1`               | [D1](../../examples/d1/README.md)                         |
+| `worker.SecretEvent`       | Secrets Store `get` | [Environment](../../examples/environment/README.md)       |
+| `worker.QueueEvent`        | `.Queue`, `.Email`  | [Events](../../examples/events/README.md)                 |
+| `worker.RateLimitEvent`    | `.RateLimit`        | [Telemetry](../../examples/telemetry/README.md)           |
+| `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../../examples/send-email/README.md)         |
+| `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../../examples/events/README.md)                 |
+| `worker.AiEvent`           | `.Ai`               | [AI and Vectorize](../../examples/ai-vectorize/README.md) |
+| `worker.WorkflowEvent`     | `.Workflow`         | [Workflows](../../examples/workflows/README.md)           |
 
 For [non-HTTP callbacks](EVENTS.md) return `.Done` or `.Fail` after the last
 operation. The same module can serve Fetch and receive other events.
@@ -108,8 +114,9 @@ the reservation can remain charged. The limit covers retained staging buffers.
 Copies during growth, streams and Wasm use additional memory, and a retired
 runtime can overlap its replacement after a trap.
 
-To check disconnect recovery, run `vp run basic#build` and then
-`node --expose-gc pkg/web_sys/tests/upload-reservation.mjs` from the root.
+To check disconnect recovery, build the basic example from
+`workers/examples/basic` with `blood run worker_build -- app.fetch`, then run
+`node --expose-gc tests/upload-reservation.mjs` from `workers/`.
 The test uses the installed workerd on `127.0.0.1:23200` (override with
 `UPLOAD_PORT`) for fixed-length and chunked TCP resets. Controlled readers
 exercise late completions and cancellation failures. `--expose-gc` also
@@ -121,7 +128,7 @@ Platform quotas apply separately. For independent background work, declare
 exception. Only an untouched upload can be forwarded. A normal HTTP error
 response does not trigger fallback.
 
-Run `node pkg/web_sys/tests/background-cache.mjs` from the repository root
+Run `node tests/background-cache.mjs` from `workers/`
 to test the generated adapter with a controlled scheduler and cache. The test
 holds two requests' callbacks until both replies finish, checks the task and
 payload limits, and verifies metadata across cache resumes and the bytes of
@@ -129,7 +136,7 @@ buffered and streamed hits.
 
 ## HTTP
 
-`worker.Request` and `worker.Response` wrap [portable Web values](../pkg/web_sys/README.md)
+`worker.Request` and `worker.Response` wrap [portable Web values](../../WEB.md)
 in `.inner`. Worker constructors use server header rules. Local workerd
 preserved separate `Set-Cookie` lines and manual gzip bytes. Worker JSON
 retains exact `std.Json` bytes (`1.0`, full-width integers); portable
@@ -151,7 +158,7 @@ Service binding follows a redirect by dispatching the redirected URL to the
 bound service. Use `.Manual` and validate each destination for sensitive
 requests. `.Error` rejects redirect statuses even without `Location`. HTTP
 4xx/5xx responses arrive as `.Fetched`; transport errors arrive as `.Failed`.
-See [outbound Fetch options](../pkg/web_sys/OUTBOUND.md) for the per-target
+See [outbound Fetch options](../../OUTBOUND.md) for the per-target
 classification, observed host inputs and migration guidance.
 
 Request construction and cloning preserve `integrity` metadata. The Worker
@@ -204,7 +211,7 @@ Choose the input strategy **before** reading the request:
   returns `BodyStep<State>`: `.Continue` on chunks, `.Reply` to finish or
   `.Async` to hand off to `fetch_resume`. Cancellation is best effort.
 - For direct forwarding, define `fetch_stream(req: worker.Request) -> bool`
-  as in [KV](../examples/kv/src/main.blood), or build with `--stream` for
+  as in [KV](../../examples/kv/src/main.blood), or build with `--stream` for
   all uploads. These selectors are mutually exclusive with `BodyPlan`.
   Transfer `req.stream()` into a `.Stream` body. Set `duplex: .Some(.Half)`
   for portable Fetch compatibility.
@@ -235,7 +242,7 @@ after headers. KV and R2 streaming writes require a known byte count.
 After a disconnect, verify the stored value before assuming an upload
 completed or the previous value survived. A length declaration alone
 doesn't establish the outcome of an interrupted write. See the
-[local KV and R2 diagnostic](../pkg/web_sys/tests/interrupted-put.md).
+[local KV and R2 diagnostic](../../tests/interrupted-put.md).
 Pass `web_sys.ResponseInit` directly to `worker.Response.new` or `.json`.
 The shared constructor checks status, status text and body restrictions.
 Set the returned `response.manual_encoding` when bytes already carry
@@ -288,7 +295,7 @@ operation and allows 64 KiB of UTF-8. Missing or wrong bindings, invalid names,
 stale scope and limit failures are distinct. Native rejection, including a
 missing value inside the store, yields `.Unavailable` without diagnostic text.
 There is no store enumeration, mutation, or cancellation API. See the
-[local redaction checks](../examples/environment/README.md).
+[local redaction checks](../../examples/environment/README.md).
 
 ### Version metadata, rate limiting and analytics
 
@@ -298,7 +305,7 @@ named environments; pass the same `--env` and `--config` when generating types
 and building. Binding names that collide with `Env` methods or contain
 punctuation need a stable alias in `bindings.aliases.jsonc`. Resource IDs,
 limits, periods, scopes and dataset names stay out of generated source. The
-[local telemetry example](../examples/telemetry/README.md) documents local
+[local telemetry example](../../examples/telemetry/README.md) documents local
 runtime support and hosted-only behavior.
 
 **Deployment version metadata.** `env.VERSION_METADATA().read()` returns
@@ -373,7 +380,7 @@ unchanged; use `worker.QueueMetricsEvent` for metrics plus earlier results.
 `worker.Message` gained `is_binary` and `bytes` fields with defaults, so
 text/JSON fixtures and existing JSON bodies stay compatible. Regenerate
 accessors with `blood run worker_build -- types` after adding queues. The
-[events example](../examples/events/README.md) shows typed binary and metrics
+[events example](../../examples/events/README.md) shows typed binary and metrics
 routes and the local/synthetic test split.
 
 ### Hyperdrive
@@ -408,7 +415,7 @@ values out of generated source and compiled artifacts. Unknown field errors do
 not echo field keys. Named environments must declare their own `hyperdrive`
 entries. Names colliding with `worker.Env` methods, including `hyperdrive`,
 need a stable alias in `bindings.aliases.jsonc`; `Vars` and `Secrets` may use
-the name. The [Hyperdrive example](../examples/hyperdrive/README.md) documents
+the name. The [Hyperdrive example](../../examples/hyperdrive/README.md) documents
 ownership, local database access and hosted-only behavior.
 
 **Migration:** custom `worker.Environment` layers need `read_hyperdrive`.
@@ -422,7 +429,7 @@ Construct a `worker.EmailMessage { from, to, subject, text }` and return
 `.SendEmail(env.NOTIFY().send(move message), state)`. Match `.SendEmail(result)`
 in `fetch_resume` with `worker.SendEmailEvent`. Only one outbound send attempt
 is permitted per invocation, including retries after a rejection. See the
-[offline example, limits and error mapping](../examples/send-email/README.md).
+[offline example, limits and error mapping](../../examples/send-email/README.md).
 Inbound `.Email` forwarding continues to use the incoming message.
 
 **Migration:** exhaustive matches on `worker.Operation` must add
@@ -479,7 +486,7 @@ and `Unavailable`. Malformed host outputs are `Invalid` and oversized outputs
 are `LimitExceeded`. Inputs, embeddings, metadata and native error text are
 never logged or copied into results. `worker.AiEvent` includes every
 `worker.QueueMetricsEvent` case. See the
-[offline example and full limits](../examples/ai-vectorize/README.md).
+[offline example and full limits](../../examples/ai-vectorize/README.md).
 
 **Migration:** exhaustive matches on `worker.Operation` must add `.Ai(action)`
 and resume handlers use `worker.AiEvent`. If a generated `Env` accessor already
@@ -522,7 +529,7 @@ Rejected SDK packets, host exceptions and malformed results are not echoed.
 
 The SDK bounds workflow JSON text (state, step input, step result, workflow
 output and run payload) at 64 KiB, names and IDs as listed in the
-[example limits](../examples/workflows/README.md#limits-and-serialization), and
+[example limits](../../examples/workflows/README.md#limits-and-serialization), and
 retry/timeout/sleep values conservatively. `.Do` actions use the real platform
 `step.do(name, config, callback)` with retries, backoff and timeout, and
 `.Sleep` uses real `step.sleep`; step bodies run `workflow_step` and can continue asynchronous
@@ -532,7 +539,7 @@ enforces the configured retry policy. Completed step results are persisted by
 the Workflow engine and replayed without re-invoking completed step callbacks.
 Local Wrangler implements step, retry, sleep, cancel, restart and history
 persistence for inspection, but the engine is a simulation; see the
-[local simulation limits and restart proofs](../examples/workflows/README.md#verification-and-local-limits).
+[local simulation limits and restart proofs](../../examples/workflows/README.md#verification-and-local-limits).
 
 **Migration:** exhaustive matches on `worker.Operation` must add
 `.Workflow(action)`. Existing resume event types are unchanged; use
@@ -545,7 +552,7 @@ with `blood run worker_build -- types` and rebuild with the same `--config` and
 
 ### Durable Object namespaces
 
-The [counter example](../examples/objects/README.md) calls a local object through
+The [counter example](../../examples/objects/README.md) calls a local object through
 `env.COUNTERS()`. Name resolution, unique ID generation and parsing a saved ID
 require `worker.DurableObjects`. The SDK accepts nonempty names up to 2,048
 UTF-8 bytes. `id_from_string` checks 64 hexadecimal digits, then asks the
@@ -570,14 +577,14 @@ Use safe JavaScript integers for exact numeric round trips. Name result
 columns distinctly and use `row.text("name")` or another typed getter.
 
 `worker.ObjectStorage.transaction` stages SQL and KV writes before
-committing them together. The [example](../examples/objects/STORAGE.md)
+committing them together. The [example](../../examples/objects/STORAGE.md)
 shows which operations participate, how rollback works, and when an alarm
 can be retried. The SDK limits a batch to 1,000 operations and bounds
 encoded requests and responses at 4 MiB each. Platform limits still apply.
 
 ### Service Binding RPC
 
-The [client example](../examples/rpc/README.md) calls a named Worker
+The [client example](../../examples/rpc/README.md) calls a named Worker
 entrypoint. `rpc_API_echo(env, arg, move state)` returns a `Step` and
 resumes through `worker.RpcEvent`. The adapter accepts only declared
 binding and method pairs. It checks input and result types at the host
@@ -611,7 +618,7 @@ Use `--typed` to verify accessors. `env.service(name)` and `env.assets(name)`
 can select only declared names in their own family. The runtime checks for a
 callable `fetch`; Wrangler supplies the configured receiver. Only HTTP is
 supported; RPC and dynamic dispatch are outside this API. See the
-[local example](../examples/fetchers/README.md) and
+[local example](../../examples/fetchers/README.md) and
 [Dynamic Dispatch](#dynamic-dispatch).
 
 ### Dynamic Dispatch
@@ -667,14 +674,14 @@ namespace, and a pre-dispatch abort or stream cancellation does not resolve a
 binding or fall back.
 
 The request follows the shared [outbound HTTP rules](#http) and
-[options matrix](../pkg/web_sys/OUTBOUND.md), including credential filtering,
+[options matrix](../../OUTBOUND.md), including credential filtering,
 redirects, signal snapshots, streaming and the 16-operation invocation budget.
 Each dispatch consumes one operation; a failed lookup does not repeat side
 effects, and concurrent invocations have separate handles, state and cleanup.
 Non-dispatch Fetch commands omit the optional dispatch wire object entirely,
 preserving the previous command shape and 128 KiB metadata boundary.
 Pinned Wrangler 4.177.0 refuses local `dispatch_namespaces` development; use
-the [controlled adapter test](../examples/dispatch/README.md) for local
+the [controlled adapter test](../../examples/dispatch/README.md) for local
 coverage and verify real Workers for Platforms dispatch on hosted resources.
 
 **Migration:** an Env binding accessor named `dispatch_namespace` now requires
@@ -705,7 +712,7 @@ Return `.R2(env.FILES().get(key), move state)`. A failed read condition
 returns metadata without a body. For `.Body`, use the returned range for
 the slice and `object.size` for the whole object. Replay HTTP metadata with
 `write_http_metadata` and set `ETag` separately from `http_etag`. The
-[example](../examples/r2/src/main.blood) verifies size with HEAD before
+[example](../../examples/r2/src/main.blood) verifies size with HEAD before
 mapping ambiguous native code 0 to HTTP 416 at EOF. A concurrent write
 can change size between calls. On untraced builds, an unmodified R2 body
 with an active request signal and unchanged declared length pipes directly

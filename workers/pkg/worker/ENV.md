@@ -32,6 +32,6 @@ Producer handles support `QueueSend.text`, `QueueSend.json`,
 `QueueSend.bytes` (raw binary), `send`, `send_batch` and `Queue.metrics()`
 (realtime backlog snapshot, resumed through `worker.QueueMetricsEvent`). See
 [queue delivery](EVENTS.md#queues) for binary byte fields, metrics units,
-freshness, error categories and limits. The [events example](../examples/events/README.md)
+freshness, error categories and limits. The [events example](../../examples/events/README.md)
 exercises typed `JOBS` and `BACKLOG` accessors, binary round trips and local
 metrics.

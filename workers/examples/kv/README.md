@@ -2,16 +2,16 @@
 
 The [handler](src/main.blood) uses [env.STORE()](src/ext/bindings.blood)
 with local `demo:*` keys. Use disposable data: logs and traces can include
-URLs, keys and prefixes. See [KV limits](../../worker/README.md#kv).
+URLs, keys and prefixes. See [KV limits](../../pkg/worker/README.md#kv).
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/kv` start Wrangler:
 
 ```sh
-pnpm install
-vp run kv#dev --port 18931 --inspector-port 18932
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18931 --inspector-port 18932
 ```
 
-State persists under `examples/kv/.wrangler/state`. In another terminal:
+State persists under `workers/examples/kv/.wrangler/state`. In another terminal:
 
 ```sh
 BASE=http://127.0.0.1:18931
@@ -57,4 +57,4 @@ curl -i -X DELETE "$BASE/kv/json"
 curl -i -X DELETE "$BASE/kv/stream"
 ```
 
-To reset the namespace, stop Wrangler and remove `examples/kv/.wrangler/state`.
+To reset the namespace, stop Wrangler and remove `workers/examples/kv/.wrangler/state`.

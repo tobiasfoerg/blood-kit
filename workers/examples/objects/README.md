@@ -52,12 +52,12 @@ blood run worker_build -- types --check
 
 ## Run locally
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/objects` build the example and start Wrangler:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run objects#build
-vp run objects#dev --port 18939 --inspector-port 18940
+blood run worker_build -- objects_demo.fetch --tracing --typed
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18939 --inspector-port 18940
 ```
 
 Wait for Wrangler to report ready. In another terminal:
@@ -118,10 +118,10 @@ curl -i "$BASE/objects/id/name?name="
 
 ## Validation script
 
-After `vp run objects#build`, run this from the workspace root:
+After building the example as above, run this from `workers/`:
 
 ```sh
-node pkg/web_sys/tests/objects.mjs
+node tests/objects.mjs
 ```
 
 The script starts local Wrangler in a temporary directory on ports 23324

@@ -1,25 +1,32 @@
 # worker_build
 
 Run the builder from the **example directory**. Its working directory selects
-the consumer package and Wrangler config. For example, from `examples/r2`:
+the consumer package and Wrangler config. For example, from
+`workers/examples/r2`:
 
 ```sh
 blood run worker_build -- types --check
 blood run worker_build -- r2_demo.fetch --stream --tracing --typed
 ```
 
-The equivalent build from the repository root is `vp run r2#build`.
+Each example's package `build` script runs the matching command.
 `--stream` selects live uploads; `--tracing` enables the
 [structured std.Log subscriber](../worker/README.md#observability). `--typed` verifies the
 generated accessors before compiling.
 
+For standalone and external use, including the wrapper script and Git app
+constraints, see [EXTERNAL.md](../../EXTERNAL.md).
+
 [`src/bundle.blood`](src/bundle.blood) discovers handler hooks and stages a
-temporary Blood workspace with the `.blood.in` adapters. It checks Wasm
-imports and fills in the host calls in [`entrypoint.mjs`](entrypoint.mjs).
+temporary Blood workspace containing `web_sys` and `router` from the root
+`pkg/` directories, `worker` from `workers/pkg/worker`, the consumer and a
+generated entry, together with the `.blood.in` adapters. It copies no lockfile
+and uses no package cache. It checks Wasm imports and fills in the host calls
+in [`entrypoint.mjs`](entrypoint.mjs).
 Wrangler loads `build/entrypoint.mjs` alongside `build/worker.wasm`.
 Use Blood 0.0.30 for both the builder and its compiler subprocesses.
 `BLOOD_BIN` can select an absolute compiler path. A version mismatch stops
-the command before generation or staging. See the [upgrade notes](../COMPATIBILITY.md#blood-0030).
+the command before generation or staging. See the [upgrade notes](../../COMPATIBILITY.md#blood-0030).
 Set `BLOOD_WASM_LD` to the linker path if `wasm-ld` isn't on `PATH`.
 
 ## Binding boundary
@@ -69,9 +76,9 @@ regenerating. Use matching `--config` and `--env` options for generation,
 checks, the Worker build and Wrangler:
 
 ```sh
-worker_build types d1_demo --config wrangler.jsonc --env staging
-worker_build types d1_demo --config wrangler.jsonc --env staging --check --strict
-worker_build d1_demo.fetch --tracing --typed --config wrangler.jsonc --env staging
+blood run worker_build -- types d1_demo --config wrangler.jsonc --env staging
+blood run worker_build -- types d1_demo --config wrangler.jsonc --env staging --check --strict
+blood run worker_build -- d1_demo.fetch --tracing --typed --config wrangler.jsonc --env staging
 ```
 
 The local parser looks for `wrangler.jsonc` then `wrangler.json`. It
@@ -91,7 +98,7 @@ accessor. Set `run_worker_first` when matching files should reach your handler.
 The generated selector pairs each name with its family and exposes only
 `fetch(request)` through the existing HTTP continuation.
 
-[`dispatch_namespaces`](../examples/dispatch/README.md) generates
+[`dispatch_namespaces`](../../examples/dispatch/README.md) generates
 `worker.DispatchNamespace` accessors and a closed `get` selector for each
 declared binding name. Named environments do not inherit these declarations.
 The parser validates the pinned Wrangler shape (`binding`, optional `namespace`,
@@ -117,13 +124,13 @@ metadata boundary. Pinned Wrangler 4.177.0 rejects local dispatch namespace
 development, so the example documents synthetic local tests and hosted-only
 verification.
 
-[`send_email`](../examples/send-email/README.md) generates `worker.SendEmail`
+[`send_email`](../../examples/send-email/README.md) generates `worker.SendEmail`
 accessors. Declare the bindings separately for each named environment. The
 adapter for `worker.SendEmailEvent` includes the selected address restrictions
 in its generated JavaScript. Treat build artifacts as sensitive. Rebuild after
 editing an address, even when the generated Blood accessor is unchanged.
 
-[`ai` and `vectorize`](../examples/ai-vectorize/README.md) generate independent
+[`ai` and `vectorize`](../../examples/ai-vectorize/README.md) generate independent
 `worker.Ai` and `worker.Vectorize` accessors and selectors. Validate `ai`
 objects with a binding name and optional boolean `staging`/`remote`, and
 `vectorize` arrays with a binding name, a 1–64 byte `index_name` and optional
@@ -151,7 +158,7 @@ integer `namespace_id`, `simple.limit`, `period` 10 or 60, optional
 `scope: "global"`, dataset names and optional boolean `remote`) while
 configuration values such as limits, periods, scopes, namespace IDs and
 dataset names are omitted from generated source. See the
-[local telemetry example](../examples/telemetry/README.md).
+[local telemetry example](../../examples/telemetry/README.md).
 
 `hyperdrive` generates `worker.Hyperdrive` accessors with the same aliases,
 collision checks and named-environment isolation. Entries require a binding
@@ -167,11 +174,11 @@ once, uses a zeroed host buffer and adds no native binding method, port or
 resume family. Declared Hyperdrive names are guarded from generic environment
 reads (kind other than 4). The name `hyperdrive` is reserved only for `Env`
 methods, not for `Vars` or `Secrets`. See the
-[Hyperdrive example](../examples/hyperdrive/README.md).
+[Hyperdrive example](../../examples/hyperdrive/README.md).
 
 `durable_objects.bindings` generates `worker.DurableObjectNamespace`
 accessors. Declare the local class and its migration in Wrangler as in the
-[counter example](../examples/objects/README.md). Select one class per build.
+[counter example](../../examples/objects/README.md). Select one class per build.
 For a handler named `fetch`, provide `fetch_resume`, a JSON-serializable
 `ObjectState`, `fetch_object_init(id)` and
 `fetch_object(req, env, ctx, id, mut state)`. The builder exports the
@@ -183,7 +190,7 @@ instance retains its state, as at most 64 KiB of owned JSON. The handler
 reads the previous snapshot after body buffering and replaces it on a
 successful turn, including ordinary HTTP error replies. A trap or invalid
 reply discards the pending update. Eviction releases the snapshot without
-a final callback. For [persistent state and alarms](../examples/objects/STORAGE.md),
+a final callback. For [persistent state and alarms](../../examples/objects/STORAGE.md),
 use a SQLite-backed class. The optional `fetch_object_alarm(env, ctx, id, mut state)`
 hook returns `true` to acknowledge or `false` to request retry. Its presence
 enables the alarm service and the generated class's `alarm()` method.
@@ -218,7 +225,7 @@ validated JSON output and `.Fail` throws `NonRetryableError`. Step bodies return
 `Step.Value(json)` (64 KiB), `Step.Retry(message)` for platform-managed retries,
 or `Step.Fatal(message)` for immediate failure. The generated class keeps only
 owned state between platform calls and releases each Wasm invocation scope even
-when a step or run fails. See the [Workflow example](../examples/workflows/README.md).
+when a step or run fails. See the [Workflow example](../../examples/workflows/README.md).
 
 The builder rejects missing `workflow_run`, `workflow_resume` or `workflow_step`
 callbacks when a local Workflow is declared. A Worker can declare a Workflow
@@ -233,8 +240,8 @@ types` after changing `workflows` or aliases. `worker.Operation` has a new
 Declare `needs { web_sys.WebHost }` on a Fetch handler and build with
 `blood run worker_build -- app.fetch --web-host`. This enables access to
 the runtime's URL, URLSearchParams, Headers and TextEncoder through typed
-Wasm imports. See the [consumer](../pkg/web_sys/fixtures/web_host.blood.in)
-and [local Wrangler test](../pkg/web_sys/tests/web-host.mjs).
+Wasm imports. See the [consumer](../../fixtures/web_host.blood.in)
+and [local Wrangler test](../../tests/web-host.mjs).
 
 The builder copies the pre-generated host modules into `build/web_sys/`
 and supplies the upstream `WasmWeb` layer in the generated entry. Handles
@@ -268,7 +275,7 @@ to that target. Encoded scalar inputs and outputs are limited to 64 KiB.
 ### WebSocket upgrades
 
 Define `fetch_upgrade` and `fetch_socket` together to enable the
-[WebSocket adapter](../examples/sockets/README.md). Requests with
+[WebSocket adapter](../../examples/sockets/README.md). Requests with
 `Upgrade: websocket` go directly to the upgrade hook. Apply authentication
 and routing there too; the regular Fetch handler does not run first.
 The hook returns `worker.Upgrade.Pair(attachment)` to accept,
@@ -310,11 +317,14 @@ the host cannot infer whether an unlisted string is sensitive.
 ### Bootstrap and migration
 
 If the app already calls missing accessors, `blood run` can fail before the
-generator starts. Build a standalone tool in a working copy of the same SDK
-revision, then use it from the affected application directory:
+generator starts. `worker_build` is a checkout-only CLI package: in Blood 0.0.30
+it cannot be a fetched Git application dependency. Build a standalone tool
+from the matching Bloods checkout, then use it from the affected application
+directory. See [EXTERNAL.md](../../EXTERNAL.md) for the wrapper and external
+layout.
 
 ```sh
-# From the working workspace root:
+# From the Bloods root:
 mkdir -p "$HOME/.local/bin"
 blood build worker_build -o "$HOME/.local/bin/worker_build"
 # From the affected app:

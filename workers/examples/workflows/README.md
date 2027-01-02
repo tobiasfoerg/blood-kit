@@ -52,12 +52,12 @@ blood run worker_build -- types --check --strict
 
 ## Routes and local run
 
-From the repository root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/workflows` build the example and start Wrangler:
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm exec vp run workflows#build
-pnpm exec vp run workflows#dev --port 20210 --inspector-port 20211
+blood run worker_build -- workflows_demo.fetch --typed --strict
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 20210 --inspector-port 20211
 ```
 
 `GET /health` returns `ok`. Every route below uses reserved local names only;
@@ -115,10 +115,10 @@ than an in-process loop.
 
 ## Verification and local limits
 
-After `vp run workflows#build`, run from the repository root:
+After building the example, run from `workers/`:
 
 ```sh
-node pkg/web_sys/tests/workflows.mjs
+node tests/workflows.mjs
 ```
 
 The test starts local Wrangler on ports `20210` and `20211` (override with

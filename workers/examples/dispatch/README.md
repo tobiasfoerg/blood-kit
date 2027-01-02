@@ -35,7 +35,7 @@ env.TENANTS().fetch(target, move request, options, state)
 The call returns `worker.Step<State>` through `worker.BoundFetch` and resumes
 as `.Fetched` or `.Failed` on an HTTP-capable event. Reacquire the namespace
 from `ctx.env()` on resume. The request follows the shared
-[outbound rules](../../worker/README.md#http) and consumes one operation from
+[outbound rules](../../pkg/worker/README.md#http) and consumes one operation from
 the 16-operation invocation budget.
 
 ## Results and isolation
@@ -74,12 +74,14 @@ resource, secret or paid operation is used.
 
 ## Verify
 
-Build the example and run the controlled adapter test from the repository
-root:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Then build the example and run the controlled adapter test:
 
 ```sh
-pnpm exec vp run dispatch#build
-node --unhandled-rejections=strict pkg/web_sys/tests/dispatch.mjs
+cd workers/examples/dispatch
+blood run worker_build -- dispatch_demo.fetch --typed --strict
+cd ../..
+node --unhandled-rejections=strict tests/dispatch.mjs
 ```
 
 `dispatch.mjs` loads the real generated Wasm and adapter with synthetic

@@ -42,13 +42,13 @@ blood run worker_build -- types
 blood run worker_build -- types --check
 ```
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/rpc-server` build and start the example:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run rpc-server#build
-vp run rpc-server#dev --port 18945 --inspector-port 18946
+blood run worker_build -- rpc_server.fetch --typed
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18945 --inspector-port 18946
 ```
 
-Run `node pkg/web_sys/tests/rpc.mjs` from the workspace root after building
-both examples to validate the local Worker pair through Wrangler.
+Run `node tests/rpc.mjs` from `workers/` after building both examples to
+validate the local Worker pair through Wrangler.

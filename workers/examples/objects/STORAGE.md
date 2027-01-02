@@ -6,15 +6,17 @@ belong to the object ID and survive instance replacement. Every object starts
 with its own empty database. The Wrangler migration creates the namespace;
 the application creates its own tables.
 
-Run `vp run objects#build`, then `node pkg/web_sys/tests/objects.mjs`.
+Build the example from `workers/examples/objects` with
+`blood run worker_build -- objects_demo.fetch --tracing --typed`, then run
+`node tests/objects.mjs` from `workers/`.
 The test starts local Wrangler twice in the same temporary directory. It
 checks the stored value and alarm receipt after restart while the in-memory
 counter starts over. It removes the temporary directory on completion.
 
 ## Try it locally
 
-Start `vp run objects#dev --port 18939 --inspector-port 18940` from the
-workspace root. In another terminal:
+Start `pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18939 --inspector-port 18940`
+from `workers/examples/objects`. In another terminal:
 
 ```sh
 BASE=http://127.0.0.1:18939/objects

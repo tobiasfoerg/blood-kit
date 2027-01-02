@@ -58,9 +58,10 @@ are capped at 1 MiB, charging 16 bytes per message plus the payload; exceeding
 that budget also closes with `1009`. A handler failure or exception closes with
 `1011`.
 
-To try it manually, run `vp run sockets#dev --port 18941 --inspector-port 18942`
-and point a WebSocket client at `ws://127.0.0.1:18941/echo` or
-`ws://127.0.0.1:18941/room?name=alpha`.
+To try it manually, run
+`pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18941 --inspector-port 18942`
+from `workers/examples/sockets` and point a WebSocket client at
+`ws://127.0.0.1:18941/echo` or `ws://127.0.0.1:18941/room?name=alpha`.
 
 ## Configuration and migration
 
@@ -116,11 +117,13 @@ connection state in object fields and no Wasm state survives a call.
 
 ## Validation script
 
-After `vp run sockets#build`, run from the workspace root:
+Build the example from `workers/examples/sockets` with
+`blood run worker_build -- sockets_demo.fetch --typed`, then run from
+`workers/`:
 
 ```sh
-node pkg/web_sys/tests/sockets.mjs
-node pkg/web_sys/tests/socket-wake.mjs
+node tests/sockets.mjs
+node tests/socket-wake.mjs
 ```
 
 The script starts local Wrangler in a temporary directory on ports 23326 and

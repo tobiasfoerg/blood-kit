@@ -8,12 +8,13 @@ on Workers Paid and Enterprise. The local example needs no producer or account.
 
 [`fetch_tail`](src/tail.blood) receives a `worker.TailBatch`, `worker.Env`
 and `worker.Context`. It counts log and exception records and returns `.Done`.
-From the repository root, run the generated handler with synthetic data:
+Build the events example from `workers/examples/events` with
+`blood run worker_build -- events_demo.fetch --typed --strict`, then run the
+generated handler with synthetic data from `workers/`:
 
 ```sh
-vp run events#build
-node pkg/web_sys/tests/tail.mjs
-node pkg/web_sys/tests/events-workerd.mjs
+node tests/tail.mjs
+node tests/events-workerd.mjs
 ```
 
 The second check uses `workerd test` and a local service binding to produce

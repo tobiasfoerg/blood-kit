@@ -77,19 +77,27 @@ so their arguments and tokens never mix.
 
 ## Local development
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then build both
+examples:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run rpc-server#build
-vp run rpc#build
+cd workers/examples/rpc-server
+blood run worker_build -- rpc_server.fetch --typed
+cd ../rpc
+blood run worker_build -- rpc_demo.fetch --typed
+cd ../..
 ```
 
 Start the server Worker first, then the client Worker, in separate terminals:
 
 ```sh
-vp run rpc-server#dev --port 18945 --inspector-port 18946
-vp run rpc#dev --port 18943 --inspector-port 18944
+cd workers/examples/rpc-server
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18945 --inspector-port 18946
+```
+
+```sh
+cd workers/examples/rpc
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18943 --inspector-port 18944
 ```
 
 Both configuration files name the same local Wrangler service
@@ -111,10 +119,10 @@ methods and HTTP fetch share the generated `BloodRpc` WorkerEntrypoint.
 
 ## Validation script
 
-After building both examples, run from the workspace root:
+After building both examples, run from `workers/`:
 
 ```sh
-node pkg/web_sys/tests/rpc.mjs
+node tests/rpc.mjs
 ```
 
 The script copies both builds and Wrangler configurations into a temporary

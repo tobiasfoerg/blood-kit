@@ -2,7 +2,7 @@
 
 The [handler](src/main.blood) uses generated [binding
 accessors](src/ext/bindings.blood) for a linked local Worker and local static
-assets. Both handles return [`worker.Step<State>`](../../worker/README.md#typed-steps)
+assets. Both handles return [`worker.Step<State>`](../../pkg/worker/README.md#typed-steps)
 and resume through `worker.Event`.
 
 - [`examples/basic`](../basic/README.md) is the linked service worker
@@ -16,23 +16,23 @@ and resume through `worker.Event`.
 Everything stays local. The service binding has `remote: false`, and no
 account or remote resources are used.
 
-From the workspace root, install and start the basic Worker in one terminal:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then start the
+basic Worker from `workers/examples/basic` in one terminal:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run basic#dev --port 18929 --inspector-port 18928
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18929 --inspector-port 18928
 ```
 
-Wait for the basic Worker to report ready, then start this example in another
-terminal:
+Wait for the basic Worker to report ready, then from
+`workers/examples/fetchers` start this example in another terminal:
 
 ```sh
-vp run fetchers#dev --port 18937 --inspector-port 18938
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18937 --inspector-port 18938
 ```
 
 Wrangler connects the service binding through its local multi-worker registry
-by Worker name. Check that `origin` reports `[connected]`. In a third
-terminal:
+by Worker name. Check that `origin` reports `[connected]`. From the Bloods
+root in a third terminal:
 
 ```sh
 BASE=http://127.0.0.1:18937
@@ -74,7 +74,7 @@ returned live response without buffering it in Blood:
 
 ```sh
 curl -i "$BASE/service/stream"
-curl -fsS "$BASE/assets/stream" | cmp - examples/fetchers/public/hello.txt
+curl -fsS "$BASE/assets/stream" | cmp - workers/examples/fetchers/public/hello.txt
 ```
 
 The `/chain` route starts with the service, reacquires `ctx.env().ASSETS()` on
@@ -93,5 +93,5 @@ curl -i "$BASE/dynamic/cross-family"
 curl -i "$BASE/dynamic/missing"
 ```
 
-Run `node pkg/web_sys/tests/fetchers.mjs` from the root for deterministic
-dispatch, deadline, stream cancellation and limit tests with the Wasm adapter.
+Run `node tests/fetchers.mjs` from `workers/` for deterministic dispatch,
+deadline, stream cancellation and limit tests with the Wasm adapter.

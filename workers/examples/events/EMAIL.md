@@ -4,9 +4,13 @@ This example uses [Wrangler's simulated email endpoint](https://developers.cloud
 Keep it local. It accepts only the synthetic envelope below and forwards only
 to a fixed `.invalid` address. Do not configure a live route for this demo.
 
-From the repository root, run `vp run events#build`, then `node pkg/web_sys/tests/email.mjs` for the
-synthetic stream and host decision tests. Start the example with
-`vp run events#dev --port 18937 --inspector-port 18938`. In another terminal:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Build the events example from `workers/examples/events` with
+`blood run worker_build -- events_demo.fetch --typed --strict`, then run
+`node tests/email.mjs` from `workers/` for the synthetic stream and host
+decision tests. Start the example from `workers/examples/events` with
+`pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18937 --inspector-port 18938`.
+In another terminal:
 
 ```sh
 for action in reject forward read; do

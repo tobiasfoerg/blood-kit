@@ -8,11 +8,14 @@ or deployment is used by the build or offline suite.
 
 ## Run offline
 
-From the repository root with the pinned tools and dependencies installed:
+Install the workspace from the Bloods root with `pnpm install --frozen-lockfile`.
+Then build the example and run the offline test:
 
 ```sh
-pnpm exec vp run ai-vectorize#build
-node --unhandled-rejections=strict pkg/web_sys/tests/ai-vectorize.mjs
+cd workers/examples/ai-vectorize
+blood run worker_build -- ai_vectorize_demo.fetch --typed --strict
+cd ../..
+node --unhandled-rejections=strict tests/ai-vectorize.mjs
 ```
 
 The test loads the compiled example and a disposable Worker in Node. Every AI
@@ -117,8 +120,8 @@ rebuild after adding the bindings.
 
 ## Tests
 
-- `node pkg/web_sys/tests/ai-vectorize.mjs` builds a disposable fixture and
-  drives generated Wasm with controlled in-memory bindings. It covers both
+- `node tests/ai-vectorize.mjs` (from `workers/`) builds a disposable fixture
+  and drives generated Wasm with controlled in-memory bindings. It covers both
   models, pinned embedding shape/pooling validation, embeddings and vector
   bounds, duplicate metadata/filter keys, flat metadata output including
   nonfinite rejection, `top_k` caps for metadata/values, upsert/query/delete
@@ -127,9 +130,9 @@ rebuild after adding the bindings.
   invocation cleanup, the inference-to-query example chain with exact vector
   forwarding and state inspection, example routes and silent operation logs.
   It never starts Wrangler or contacts Cloudflare.
-- `pkg/web_sys/fixtures/ai_vectorize_tests.blood.in` exercises packet
+- `fixtures/ai_vectorize_tests.blood.in` exercises packet
   validation, result decoding and error categories through the native worker
-  tests in `node pkg/web_sys/tests/events.mjs`.
-- `pkg/web_sys/fixtures/bindings_ai_vectorize_tests.blood.in` covers
+  tests in `node tests/events.mjs` (from `workers/`).
+- `fixtures/bindings_ai_vectorize_tests.blood.in` covers
   configuration validation, aliases, collisions, named environments and
   generated accessors/selectors through the same native builder suite.

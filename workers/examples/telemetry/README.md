@@ -6,11 +6,11 @@ Limiting** and **Analytics Engine**. All three bindings run in local Wrangler
 with local placeholder settings; no Cloudflare credentials or remote writes
 are used.
 
-From the workspace root:
+From the Bloods root run `pnpm install --frozen-lockfile`. Then from
+`workers/examples/telemetry` start Wrangler:
 
 ```sh
-pnpm install --frozen-lockfile
-vp run telemetry#dev --port 18941 --inspector-port 18942
+pnpm exec wrangler dev --local --ip 127.0.0.1 --port 18941 --inspector-port 18942
 ```
 
 In another terminal:
@@ -89,25 +89,28 @@ point, binding values, dataset name or native exception text.
 
 ## Tests and reproducibility
 
-- `node pkg/web_sys/tests/telemetry.mjs` builds a temporary fixture and drives
+- `node tests/telemetry.mjs` builds a temporary fixture and drives
   the generated Wasm adapter with controlled fake bindings. It checks metadata
   success and invocation-context separation, absent and wrong binding types,
   unavailable getters and rejected calls, allowed and denied weighted rate-limit
   decisions, deferred promises, every Analytics point bound and the 250-write
   invocation limit, and that writes emit no console records. This suite is
   synthetic; it does not exercise Wrangler or hosted services.
-- `node pkg/web_sys/tests/telemetry-wrangler.mjs` starts the built example in
+- `node tests/telemetry-wrangler.mjs` starts the built example in
   local Wrangler and checks real local version metadata fields, local rate-limit
   allow/deny decisions, weighted deltas, and local Analytics Engine acceptance
   plus SDK validation errors. It uses local placeholders only.
-- `pkg/web_sys/fixtures/bindings_telemetry_tests.blood.in` covers configuration
+- `fixtures/bindings_telemetry_tests.blood.in` covers configuration
   validation, aliases, collisions and generated accessors/selectors through the
-  native builder tests run by `node pkg/web_sys/tests/events.mjs`.
+  native builder tests run by `node tests/events.mjs` (from `workers/`).
 
-Run the example build and both checks from the repository root:
+After installing the workspace from the Bloods root, build the example and
+run both checks:
 
 ```sh
-vp run telemetry#build
-node pkg/web_sys/tests/telemetry.mjs
-node pkg/web_sys/tests/telemetry-wrangler.mjs
+cd workers/examples/telemetry
+blood run worker_build -- telemetry_demo.fetch --tracing --typed
+cd ../..
+node tests/telemetry.mjs
+node tests/telemetry-wrangler.mjs
 ```

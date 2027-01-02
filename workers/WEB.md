@@ -1,22 +1,18 @@
 # Portable Web APIs in Blood
 
-The SDK uses `pkg/web_sys` and `pkg/router` from **tobiasfoerg/bloods** at
-the same revision. Here `pkg/web_sys` holds SDK tests, fixtures and documentation.
-Run `blood pkg fetch` to populate Blood's cache over HTTPS, then
-`blood check --frozen`. The locked package includes native tests, the license
-and pre-generated host files. Worker builds need no WebIDL generator.
+`web_sys` and `router` are workspace packages under the root `pkg/` directory
+of Bloods. `worker` and the examples depend on them as workspace siblings, and
+the [Worker builder](pkg/worker_build/README.md) stages them from `pkg/` with
+`worker`, the consumer and a generated entry. Builds use no cross-revision Git
+pin or package cache. See [MIGRATION.md](MIGRATION.md) for migrating a
+previous Git-pinned layout.
 
-To update, review the upstream commit, replace the full revision in the
-Worker, example and benchmark pilot manifests, then run `blood pkg lock`.
-Review both content hashes in `package.lock` and run `node tools/bloods.mjs test`
-to verify the dependency graph and run both native suites in both profiles.
-
-Run `node pkg/web_sys/tests/web-host.mjs` from the SDK root for the local
-Wrangler correctness checks. The first Worker exercises the generated router
-and host adapter. The second runs the Bloods Wasm example twice per request,
-observes workerd API calls, denies each grant separately and injects a wrong
-URL. Keep `fixtures/web_example.blood.in` identical to the upstream
-`pkg/web_sys/examples/wasm/main.blood.in` when updating the pin.
+Run `node tests/web-host.mjs` from `workers/` for the local Wrangler
+correctness checks. The first Worker exercises the generated router and host
+adapter. The second runs the Bloods Wasm example twice per request, observes
+workerd API calls, denies each grant separately and injects a wrong URL. Keep
+`fixtures/web_example.blood.in` identical to the root package's
+[Wasm example](../pkg/web_sys/examples/wasm/main.blood.in).
 
 `web_sys` contains the shared Fetch values. `worker` adds Cloudflare `cf` and
 the handler derives. Both packages use the same
@@ -24,7 +20,7 @@ header lists and body readers. A Worker handler can read `req.inner.method`,
 `req.inner.url`, `req.inner.headers.get("content-type")?` and `req.bytes()?`
 from a borrowed request. Use a `try` block or handle failures inside the
 handler. The Fetch derive accepts `(req)` or `(req, env, ctx)`. See the
-[Worker SDK](../../worker/README.md).
+[Worker SDK](pkg/worker/README.md).
 
 ## Coverage
 
@@ -185,7 +181,7 @@ sources return `LiveBody`; use the streaming paths below.
   `worker.Response.json` sends validated `std.Json` bytes directly, preserving
   64-bit integers, `1.0`, object order, whitespace and escapes; clients that
   parse all numbers as binary64 can still lose precision. See
-  [Worker JSON handling](../../worker/README.md#http).
+  [Worker JSON handling](pkg/worker/README.md#http).
 - For [HeadersInit](https://fetch.spec.whatwg.org/#headers-class), use
   `Headers.new([("X-Tag", "one"), ("X-Tag", "two")])` for repeated names or
   `Headers.from_record(fields)` for a `Map<str, str>`. Record keys are appended
@@ -290,7 +286,7 @@ When constructing a browser-style `Request` with a new `.Stream` body, set
 bodies require `.Cors` or `.SameOrigin` mode, including a local text stream
 materialized into bytes and later cloned or transferred. An ordinary byte body
 remains eligible for `.NoCors` after transfer. Workers ignore these browser
-options. See [Worker streaming](../../worker/README.md#streaming) for request
+options. See [Worker streaming](pkg/worker/README.md#streaming) for request
 body decisions, streaming handlers, transforms, pull callbacks, host limits
 and cancellation.
 
@@ -334,21 +330,26 @@ handling as in WPT, even where an installed runtime differs. Portable
 and adapter fixtures/tests (`tests/outbound.mjs`, `tests/fetchers.mjs`) are
 SDK-only verification.
 
-Run the package checks from the repository root with Blood 0.0.30:
+Run the workspace checks from the Bloods root with Blood 0.0.30 (see the
+[root check sequence](../README.md#check-bloods)):
 
 ```sh
 blood pkg fetch
 blood check --frozen
 blood lint
-node tools/bloods.mjs test
+blood test
 ```
 
-After `pnpm install --frozen-lockfile`, the real local Wrangler outbound suite
-builds temporary fixtures and exercises global Fetch, Service and Assets on
-ports 26340-26345 with local origins only:
+The isolated portable package checks are in `bash ci/portable.sh`; they run
+both native profiles, Node comparisons and the Chrome Wasm check.
+
+After `pnpm install --frozen-lockfile` at the Bloods root, the real local
+Wrangler outbound suite builds temporary fixtures and exercises global Fetch,
+Service and Assets on ports 26340-26345 with local origins only. From
+`workers/`, run:
 
 ```sh
-node --unhandled-rejections=strict pkg/web_sys/tests/outbound.mjs
+node --unhandled-rejections=strict tests/outbound.mjs
 ```
 
 The [controlled dispatch test](tests/dispatch.mjs) builds a disposable Worker
@@ -365,21 +366,21 @@ temporary workspace with the generated adapter templates.
 
 Fetch, body and resume turns use the same frame reader. Run the reader and the
 generated invocation scope with the real `Context.props` and `Context.version`
-accessors in a disposable copy. From the repository root:
+accessors in a disposable copy. From the Bloods root:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/invocation.XXXXXX")
-cp -R worker "$scratch/worker"
-cp package.lock "$scratch/"
-sed 's/members: .*/members: ["worker"]/' workspace.blood \
+cp -R pkg/web_sys pkg/router "$scratch/"
+cp -R workers/pkg/worker "$scratch/worker"
+printf 'Workspace { toolchain: "0.0.30", members: ["web_sys", "router", "worker"] }\n' \
   > "$scratch/workspace.blood"
 {
   printf 'namespace worker\n\n'
-  sed -n '/^pub fn with_invocation</,/^}$/p' worker_build/src/bundle.blood
+  sed -n '/^pub fn with_invocation</,/^}$/p' workers/pkg/worker_build/src/bundle.blood
   sed -n '/^priv struct Metadata {$/,/^}$/p; /^priv fn read_metadata(/,/^}$/p' \
-    worker_build/entry.blood.in
+    workers/pkg/worker_build/entry.blood.in
 } > "$scratch/worker/src/invocation.blood"
-cp pkg/web_sys/fixtures/invocation_metadata_tests.blood.in \
+cp workers/fixtures/invocation_metadata_tests.blood.in \
   "$scratch/worker/src/invocation_metadata_tests.blood"
 (
   set -e
@@ -393,13 +394,13 @@ cp pkg/web_sys/fixtures/invocation_metadata_tests.blood.in \
 
 The checked-in `fixtures/idna_tests.blood.in` compares the WPT `IdnaTestV2`
 JSON in a disposable copy without adding filesystem capabilities. From the
-repository root:
+Bloods root:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/web-idna.XXXXXX")
-cp -R "$(node tools/bloods.mjs path)" "$scratch/web_sys"
+cp -R pkg/web_sys "$scratch/web_sys"
 curl -fsSL https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/resources/IdnaTestV2.json -o "$scratch/idna.json"
-base64 < "$scratch/idna.json" | awk 'NR==FNR{data=data $0;next} {sub(/FIXTURE_BASE64/,data);print}' - pkg/web_sys/fixtures/idna_tests.blood.in > "$scratch/web_sys/src/raw_idna_tests.blood"
+base64 < "$scratch/idna.json" | awk 'NR==FNR{data=data $0;next} {sub(/FIXTURE_BASE64/,data);print}' - workers/fixtures/idna_tests.blood.in > "$scratch/web_sys/src/raw_idna_tests.blood"
 cd "$scratch/web_sys"
 blood test src --engine native
 blood test src --engine native --release
@@ -417,21 +418,21 @@ fixture SHA-256 is
 
 The fixture runs the real `native_d1` adapter in a disposable native workspace.
 Like the IDNA differential it is staged only for the test. The regular
-`web_sys` package has no Worker dependency. From the repository root:
+`web_sys` package has no Worker dependency. From the Bloods root:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/d1-first-column.XXXXXX")
-cp -R worker "$scratch/worker"
-cp package.lock "$scratch/"
-sed 's/members: .*/members: ["worker"]/' workspace.blood \
+cp -R pkg/web_sys pkg/router "$scratch/"
+cp -R workers/pkg/worker "$scratch/worker"
+printf 'Workspace { toolchain: "0.0.30", members: ["web_sys", "router", "worker"] }\n' \
   > "$scratch/workspace.blood"
 {
-  head -n 1 worker_build/d1.blood.in
+  head -n 1 workers/pkg/worker_build/d1.blood.in
   printf '\n@derive(std.Json)\n'
-  sed -n '/^priv struct NativeFacts {$/,/^}$/p' worker_build/native.blood.in
-  tail -n +2 worker_build/d1.blood.in
+  sed -n '/^priv struct NativeFacts {$/,/^}$/p' workers/pkg/worker_build/native.blood.in
+  tail -n +2 workers/pkg/worker_build/d1.blood.in
 } > "$scratch/worker/src/d1_adapter.blood"
-cp pkg/web_sys/fixtures/d1_first_column_tests.blood.in \
+cp workers/fixtures/d1_first_column_tests.blood.in \
   "$scratch/worker/src/d1_first_column_tests.blood"
 (
   cd "$scratch"
@@ -444,4 +445,4 @@ The fixture supplies completed and failed host outcomes directly so it can
 exercise malformed JSON and the exact response-size boundary. Run the local
 D1 example for coverage of the actual Wrangler binding.
 
-For Worker logging and span collection, see [Worker observability](../../worker/README.md#observability).
+For Worker logging and span collection, see [Worker observability](pkg/worker/README.md#observability).
