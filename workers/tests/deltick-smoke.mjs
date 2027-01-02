@@ -27,7 +27,8 @@ const env = {
   DELTICK_DIR: "/no-local-deltick",
 };
 const run = (file, args) => execFileSync(file, args, { env, stdio: "inherit" });
-run(process.execPath, ["bench/run.mjs", "pr"]);
+// Exercise the public root script, including its delegation to the Workers package.
+run("pnpm", ["--dir", "..", "run", "bench:pr"]);
 run(process.execPath, ["bench/ci/measure.mjs", "collect"]);
 const artifact = decode(execFileSync("zip", ["-q", "-", "benchmark.json"]));
 assert.equal(artifact.status, "ok");

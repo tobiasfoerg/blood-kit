@@ -25,6 +25,32 @@ The full workspace below requires macOS.
 [greeting example](pkg/router/examples/greeting_tests.blood.in) runs without
 a Worker, server or additional capabilities.
 
+## Build a Cloudflare Worker
+
+The [Workers SDK](workers/README.md) shares `pkg/web_sys` and `pkg/router`
+with the rest of the workspace. Its packages live in `workers/pkg/` and its
+examples in `workers/examples/`. See the [migration guide](workers/MIGRATION.md)
+for the original repository, issue history and package paths.
+
+Use the root pnpm lock and the same Blood 0.0.30 toolchain as the other
+packages. With Node 24 and a Wasm linker available, run from the root:
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm workers:build
+pnpm --dir workers run dev
+```
+
+The last command starts the basic example on local Wrangler. Use `pnpm bench:check`
+for the [Workers benchmark](workers/bench/README.md). Browser benchmarks use
+the separate commands above.
+
+For an external app, pin `workers/pkg/worker` to a reviewed Bloods commit.
+Its `router` and `web_sys` dependencies resolve from that commit. Run the
+builder from a matching source checkout as described in the SDK guide.
+`worker_build` is a workspace CLI; adding it to the app's dependencies would
+require host services that Blood reserves for the project.
+
 ## Maintain WebIDL bindings
 
 Git consumers use checked-in bindings. Only maintainers need the WebRef
@@ -118,8 +144,8 @@ blood --frozen pkg lock
 blood check
 blood lint
 blood test
-blood test pkg/ updater/pkg/ --engine native --release
-blood test apps/ tests/ updater/apps/ updater/tests/ --engine native --release
+blood test pkg/ updater/pkg/ workers/pkg/ --engine native --release
+blood test apps/ tests/ updater/apps/ updater/tests/ workers/examples/ --engine native --release
 mkdir -p target
 blood build update_helper.main -o target/BloodUpdater
 blood build settings_mock.main -o target/SettingsMock

@@ -24,6 +24,10 @@ import { reportOptions } from "./report-options.mjs";
 const mode = process.argv[2];
 const check = mode === "check";
 const pr = mode === "pr";
+if (pr && process.env.GITHUB_ACTIONS === "true") {
+  console.log(`Workers benchmark runtime: ${process.version}`);
+  if (!process.version.startsWith("v24.")) throw new Error("Workers CI requires Node 24");
+}
 const pairs = Number(process.env.BENCH_PAIRS ?? (mode === "report" ? 12 : 8));
 if (!check && (pairs % 2 || pairs > 1000))
   throw new Error("Deltick requires an even BENCH_PAIRS in 2..1000");
