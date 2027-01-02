@@ -38,7 +38,9 @@ the app sources and writes a temporary workspace manifest. Only the build
 outputs return to `build/`. Point Wrangler at `build/entrypoint.mjs`.
 If you switch from `--web-host` to a default build, the previous
 `build/web_sys/` files may remain. The default adapter does not import them.
-Use a fresh output directory when checking which files a build produces.
+Use a fresh output directory for packaging. For a default build, include
+only `entrypoint.mjs` and `worker.wasm`. Avoid globbing previous outputs
+into an upload or configuring Wrangler to include unreferenced modules.
 
 The helper supports a standalone, capability-free package with an explicit
 `src: "src"` in its manifest,
@@ -56,4 +58,6 @@ From the Bloods root, `node workers/tests/external.mjs` exercises the current
 commit through a disposable local Git repository path and cache. Once the
 commit is available on GitHub, `node workers/tests/external.mjs public` uses
 HTTPS with local package access disabled. Both check native tests in two
-profiles, default and WebHost builds, and unchanged app inputs.
+profiles and unchanged app inputs. The smoke test builds default, opts in to
+WebHost and builds default again. It checks that the final Wasm and entrypoint
+match the clean default byte for byte and that unrelated files survive.

@@ -55,12 +55,23 @@ try {
       ...args,
     );
   build();
-  const wasm = new WebAssembly.Module(readFileSync(join(cwd, "build/worker.wasm")));
+  const output = (file) => readFileSync(join(cwd, "build", file));
+  const baseline = [output("worker.wasm"), output("entrypoint.mjs")];
+  const wasm = new WebAssembly.Module(baseline[0]);
   const imports = WebAssembly.Module.imports(wasm);
   assert(!imports.some(({ name }) => name.startsWith("web_")));
+  assert.deepEqual(baseline[1].toString().match(/^import .+$/gm), [
+    'import module from "./worker.wasm";',
+  ]);
+  assert(!baseline[1].includes("./web_sys/"));
   run(process.execPath, "--check", "build/entrypoint.mjs");
   build("--web-host");
-  assert(readFileSync(join(cwd, "build/web_sys/index.mjs")).length > 0);
+  assert(output("entrypoint.mjs").includes("./web_sys/index.mjs"));
+  assert(output("web_sys/index.mjs").length > 0);
+  writeFileSync(join(cwd, "build/web_sys/unowned.txt"), "preserve");
+  build();
+  assert.deepEqual([output("worker.wasm"), output("entrypoint.mjs")], baseline);
+  assert.equal(output("web_sys/unowned.txt").toString(), "preserve");
   assert.deepEqual(snapshot(), before);
   console.log(`External ${mode} worker-only Git consumer and checkout CLI passed at ${rev}`);
 } finally {
