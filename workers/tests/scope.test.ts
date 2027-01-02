@@ -1,6 +1,37 @@
 import { expect, test } from "vite-plus/test";
 import { affected, smoke, smokePairs } from "../bench/ci/scope.mjs";
 import { bloodsDependencies, webNamespace } from "../bench/bloods.mjs";
+import { selectLayout } from "../bench/layout.mjs";
+
+test("select exactly one complete layout for each side of the family moves", () => {
+  const sdk = ["workers/pkg/worker", "workers/pkg/worker_build"];
+  const moved = ["pkg/worker/worker", "pkg/worker/worker_build"];
+  const web = ["pkg/web_sys", "pkg/router"];
+  const shared = ["pkg/web/web_sys", "pkg/web/router"];
+  const legacy = ["worker", "worker_build"];
+  const manifests = (paths: string[]) => paths.map((path) => `${path}/package.blood`);
+  for (const members of [
+    [...sdk, ...web],
+    [...sdk, ...shared],
+    [...moved, ...shared],
+  ]) {
+    expect(selectLayout(manifests(members)).members).toEqual(members);
+    for (const missing of members) {
+      expect(() => selectLayout(manifests(members.filter((p) => p !== missing)))).toThrow();
+    }
+  }
+  for (const invalid of [
+    [...moved, ...web],
+    [...sdk, ...moved, ...shared],
+    [...sdk, ...web, ...shared],
+    [sdk[0], moved[1], ...shared],
+    [...sdk, web[0], shared[1]],
+    [...sdk, ...web, legacy[0]],
+  ])
+    expect(() => selectLayout(manifests(invalid), true)).toThrow();
+  expect(() => selectLayout(manifests(legacy))).toThrow();
+  expect(selectLayout(manifests(legacy), true).standalone).toBe(true);
+});
 
 test("locked Workers must declare exactly one Git web_sys dependency", () => {
   const old = 'Dep { name: "web_api", caps: [] }';

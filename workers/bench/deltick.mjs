@@ -65,7 +65,7 @@ export function compile(root, toolchain) {
   }
   cpSync("bench/pilot", join(cwd, "pilot"), { recursive: true });
   for (const path of ["package.blood", "src"])
-    cpSync(join("../pkg/web_sys", path), join(cwd, "web_sys", path), { recursive: true });
+    cpSync(join(toolchain.pilotWeb, path), join(cwd, "web_sys", path), { recursive: true });
   writeFileSync(
     join(cwd, "workspace.blood"),
     `Workspace { toolchain: "${toolchain.version}", members: ["lib", "pilot", "web_sys"] }\n`,

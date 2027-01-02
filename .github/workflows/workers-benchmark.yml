@@ -28,19 +28,27 @@ jobs:
           ref: ${{ env.BENCH_BASE }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Identify the pre-migration base
+      - name: Locate the trusted driver on the base revision
         id: bootstrap
         run: |
           test "$(git rev-parse HEAD)" = "$BENCH_BASE"
-          if [[ "$BENCH_BASE" == e771ef73be1bd21f41006431857fc04dca7814f5 && ! -e workers/bench/ci/measure.mjs ]]; then
+          if [[ -f workers/bench/ci/measure.mjs ]]; then
+            test ! -e pkg/worker/bench/ci/measure.mjs
+            echo 'family=workers' >> "$GITHUB_OUTPUT"
+            echo 'builder=workers/pkg/worker_build/src/bundle.blood' >> "$GITHUB_OUTPUT"
+          elif [[ -f pkg/worker/bench/ci/measure.mjs ]]; then
+            echo 'family=pkg/worker' >> "$GITHUB_OUTPUT"
+            echo 'builder=pkg/worker/worker_build/src/bundle.blood' >> "$GITHUB_OUTPUT"
+          elif [[ "$BENCH_BASE" == e771ef73be1bd21f41006431857fc04dca7814f5 ]]; then
             echo 'No trusted Workers driver on this bootstrap base. Required self smoke runs separately.'
             echo 'skip=true' >> "$GITHUB_OUTPUT"
           else
-            test -f workers/bench/ci/measure.mjs
+            echo "::error::Missing trusted Workers benchmark driver"
+            exit 1
           fi
       - id: plan
         if: steps.bootstrap.outputs.skip != 'true'
-        working-directory: workers
+        working-directory: ${{ steps.bootstrap.outputs.family }}
         run: node bench/ci/measure.mjs plan
       - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
         if: steps.plan.outputs.cases
@@ -66,12 +74,14 @@ jobs:
           echo "$toolchain" >> "$GITHUB_PATH"
       - name: Select the same compiler for both revisions
         if: steps.plan.outputs.cases
+        env:
+          BUILDER: ${{ steps.bootstrap.outputs.builder }}
         run: |
           # The trusted base driver reads its working copy to choose a compiler.
           # Keep both Git archives intact so versions.json retains original pins.
           node --input-type=module <<'JS'
           import { readFileSync, writeFileSync } from "node:fs"
-          for (const file of ["workspace.blood", "workers/pkg/worker_build/src/bundle.blood"]) {
+          for (const file of ["workspace.blood", process.env.BUILDER]) {
             const source = readFileSync(file, "utf8")
             const pin = /^([ \t]*toolchain:\s*")(\d+\.\d+\.\d+)"/gm
             const matches = [...source.matchAll(pin)]
@@ -85,7 +95,7 @@ jobs:
           test "$(pnpm --version)" = 12.5.1
           pnpm install --frozen-lockfile --ignore-scripts
       - name: Compare SDK revisions with pinned Deltick
-        working-directory: workers
+        working-directory: ${{ steps.bootstrap.outputs.family }}
         if: steps.plan.outputs.cases
         env:
           BENCH_CASES: ${{ steps.plan.outputs.cases }}
@@ -104,6 +114,6 @@ jobs:
         if: steps.plan.outcome == 'success'
         with:
           name: benchmark-${{ github.run_attempt }}
-          path: workers/benchmark.json
+          path: ${{ steps.bootstrap.outputs.family }}/benchmark.json
           if-no-files-found: error
           retention-days: 3

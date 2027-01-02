@@ -26,7 +26,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if git diff --quiet --no-renames "$BASE" HEAD -- \
-            workers pkg/web_sys pkg/router ci .github/workflows tools .vite-hooks \
+            workers pkg/worker pkg/web_sys pkg/router pkg/web ci .github/workflows tools .vite-hooks \
             package.json pnpm-lock.yaml pnpm-workspace.yaml vite.config.ts \
             workspace.blood package.lock; then
             echo 'check=no' >> "$GITHUB_OUTPUT"

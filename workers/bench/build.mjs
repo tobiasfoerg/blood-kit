@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { seed } from "./workload.mjs";
 import { resolveBloods, webNamespace } from "./bloods.mjs";
+import { layout, root } from "./layout.mjs";
 
 export const wrangler = resolve("examples/kv/node_modules/.bin/wrangler");
 export const runtimeEnv = {
@@ -58,8 +59,9 @@ function pin(file, alignTo) {
 }
 
 export function bloodToolchain() {
-  const version = pin("../workspace.blood");
-  if (version !== "0.0.30" || pin("pkg/worker_build/src/bundle.blood") !== version) {
+  const { sdk, web } = layout();
+  const version = pin(join(root, "workspace.blood"));
+  if (version !== "0.0.30" || pin(join(root, sdk, "worker_build/src/bundle.blood")) !== version) {
     throw new Error("Both active SDK pins must select Blood 0.0.30");
   }
   const installed = join(homedir(), ".blood/toolchains", `v${version}`, "blood");
@@ -68,26 +70,17 @@ export function bloodToolchain() {
   delete env.BLOOD_DB;
   const tool = command(compiler, ["--version"], { env });
   if (!tool.startsWith(`blood ${version} `)) throw new Error(`Need Blood ${version}, got ${tool}`);
-  return { version, compiler, env, tool };
+  return { version, compiler, env, tool, pilotWeb: join(root, web, "web_sys") };
 }
 
 function bloodBuild(dir, base, allowLegacy, { version, compiler, env, tool } = bloodToolchain()) {
-  const git = (...args) => command("git", ["-C", "..", ...args]);
-  // Only an explicit local baseline may use the former standalone SDK layout.
-  const standalone =
-    allowLegacy &&
-    base &&
-    process.env.GITHUB_ACTIONS !== "true" &&
-    git("ls-tree", "--name-only", base, "--", "worker/package.blood") !== "" &&
-    git("ls-tree", "--name-only", base, "--", "workers/pkg/worker/package.blood") === "";
-  const members = ["workers/pkg/worker", "workers/pkg/worker_build", "pkg/web_sys", "pkg/router"];
-  const paths = standalone
-    ? ["workspace.blood", "worker", "worker_build", "pkg"]
-    : ["workspace.blood", ...members];
+  const git = (...args) => command("git", ["-C", root, ...args]);
+  const { sdk: source, example, members, standalone } = layout(base, allowLegacy);
+  const paths = ["workspace.blood", ...members];
   if (base) {
     if (standalone && git("ls-tree", "--name-only", base, "--", "package.lock"))
       paths.push("package.lock");
-    const archive = execFileSync("git", ["-C", "..", "archive", base, "--", ...paths], {
+    const archive = execFileSync("git", ["-C", root, "archive", base, "--", ...paths], {
       maxBuffer: 64 << 20,
     });
     execFileSync("tar", ["-xf", "-"], { cwd: dir, input: archive });
@@ -95,14 +88,14 @@ function bloodBuild(dir, base, allowLegacy, { version, compiler, env, tool } = b
     // Include local changes, additions and deletions without staging or touching the index.
     const files = git("ls-files", "-z", "-co", "--exclude-standard", "--", ...paths);
     for (const file of files.split("\0")) {
-      if (!file || !existsSync(join("..", file)) || !/\.(blood|in|mjs)$/.test(file)) continue;
+      if (!file || !existsSync(join(root, file)) || !/\.(blood|in|mjs)$/.test(file)) continue;
       mkdirSync(dirname(join(dir, file)), { recursive: true });
-      copyFileSync(join("..", file), join(dir, file));
+      copyFileSync(join(root, file), join(dir, file));
     }
   }
   // Align before entering either workspace, including for binding generation.
   const workspace = pin(join(dir, "workspace.blood"), version);
-  const sdk = standalone ? dir : join(dir, "workers/pkg");
+  const sdk = join(dir, source);
   const builder = pin(join(sdk, "worker_build/src/bundle.blood"), version);
   const aligned = workspace !== version || builder !== version;
   const pins = { workspace, builder, effective: version, aligned };
@@ -110,14 +103,14 @@ function bloodBuild(dir, base, allowLegacy, { version, compiler, env, tool } = b
     `${base ?? "working tree"}: ${tool}; source pins ${workspace}/${builder}` +
       (aligned ? ` aligned to ${version} in disposable copy` : " unchanged"),
   );
-  const app = join(dir, standalone ? "examples/kv" : "workers/examples/kv");
+  const app = join(dir, example);
   mkdirSync(join(app, "src/ext"), { recursive: true });
   if (!standalone) {
     // Compile only the four local packages and the trusted fixture. The root
     // lock also covers unrelated macOS packages outside this workspace.
     writeFileSync(
       join(dir, "workspace.blood"),
-      `Workspace { toolchain: "${version}", members: ${JSON.stringify([...members, "workers/examples/kv"])} }\n`,
+      `Workspace { toolchain: "${version}", members: ${JSON.stringify([...members, example])} }\n`,
     );
   }
   // Use only fixed names. Older revisions predate the package rename and
