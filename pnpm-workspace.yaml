@@ -1,0 +1,9 @@
+packages:
+  - "workers"
+  - "workers/examples/*"
+
+# Wrangler uses the platform binaries from the frozen dependency graph.
+allowBuilds:
+  esbuild: false
+  sharp: false
+  workerd: false

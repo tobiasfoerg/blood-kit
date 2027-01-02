@@ -109,10 +109,10 @@ examples_only() (
 versions() (
     shopt -s dotglob nullglob
     local dir active
-    for dir in apps pkg tests updater/{apps,pkg,tests}; do
+    for dir in apps pkg tests updater/{apps,pkg,tests} workers/{pkg,examples}; do
         [[ -d $dir && -r $dir && -x $dir ]] || { reject "missing or unreadable $dir"; return 1; }
     done
-    for dir in . apps/*/ pkg/*/ tests/*/ updater/{apps,pkg,tests}/*/; do
+    for dir in . apps/*/ pkg/*/ tests/*/ updater/{apps,pkg,tests}/*/ workers/{pkg,examples}/*/; do
         active=$(cd "$dir" && blood --version) || return
         [[ $active == 'blood 0.0.30 '* ]] || { reject "wrong Blood version in $dir"; return 1; }
     done
@@ -120,7 +120,7 @@ versions() (
 
 verify() {
     local coverage='all apps' revision=$event
-    local targets=(apps/ tests/ updater/apps/ updater/tests/) native=(--engine native --release --slowest 5)
+    local targets=(apps/ tests/ updater/apps/ updater/tests/ workers/examples/) native=(--engine native --release --slowest 5)
     report $'## Bloods verification\n\n| Suite | Seconds | Result |\n|---|---:|---|'
     suite Checkout checkout
     suite 'CI policy' bash ci/test_checks.sh
@@ -130,7 +130,7 @@ verify() {
     fi
     suite 'History and tag checks' bash releases/bloods.sh preview
     if examples_only; then
-        targets=(apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/)
+        targets=(apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/ workers/examples/)
         coverage=examples
     fi
     if [[ $event == release ]]; then revision="$component-v$version"; fi
@@ -142,7 +142,7 @@ verify() {
     suite 'Type check' blood --frozen check
     suite Lint blood --frozen lint
     suite 'Entire workspace' blood --frozen test --slowest 5
-    suite 'Native packages' blood --frozen test pkg/ updater/pkg/ "${native[@]}"
+    suite 'Native packages' blood --frozen test pkg/ updater/pkg/ workers/pkg/ "${native[@]}"
     suite 'Native apps and fixtures' blood --frozen test "${targets[@]}" "${native[@]}"
     if [[ $event != pull_request ]]; then
         suite 'Glass seeds 0–99' blood --frozen test pkg/glass/ --seeds 0:100 "${native[@]}"

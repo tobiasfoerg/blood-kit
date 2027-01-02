@@ -47,6 +47,7 @@ done
 for path in package.lock workspace.blood pkg/glass/macos.blood updater/pkg/updater/client.blood updater/pkg/macarchive/package.blood \
     apps/glass-starter/package.blood apps/settings-mock/main.blood updater/apps/update-helper/main.blood \
     tests/git-consumers.sh tests/glass_subscription/fixture_mac.m releases/components.json \
+    workers/pkg/worker/package.blood workers/examples/basic/package.blood \
     .github/workflows/checks.yml ci/checks.sh $'pkg/glass/README.md\nother'; do
     diff="${guide}M\\0$path\\0"
     rejects examples_only
@@ -146,15 +147,15 @@ for tier in pull_request push schedule release; do
     [[ $(grep -cx clean "$calls") == 3 ]]
     for cmd in 'bash ci/test_checks.sh' 'bash releases/test_bloods.sh' 'bash releases/bloods.sh preview' \
         'blood pkg fetch' 'blood --frozen pkg lock' 'blood --frozen check' 'blood --frozen lint' \
-        'blood --frozen test --slowest 5' 'blood --frozen test pkg/ updater/pkg/ --engine native --release --slowest 5' \
+        'blood --frozen test --slowest 5' 'blood --frozen test pkg/ updater/pkg/ workers/pkg/ --engine native --release --slowest 5' \
         'sh tests/git-consumers.sh' 'git diff --exit-code HEAD -- package.lock'; do
         grep -Fxq "$cmd" "$calls"
     done
     if [[ $tier == schedule ]]; then rejects grep 'bloods.sh check' "$calls"
     else grep -Fxq "bash releases/bloods.sh check $base" "$calls"; fi
-    apps='apps/ tests/ updater/apps/ updater/tests/'
+    apps='apps/ tests/ updater/apps/ updater/tests/ workers/examples/'
     if [[ $tier == pull_request ]]; then
-        apps='apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/'
+        apps='apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/ workers/examples/'
         rejects grep -F -- '--seeds' "$calls"
     else grep -Fq -- '--seeds 0:100' "$calls"; fi
     grep -Fxq "blood --frozen test $apps --engine native --release --slowest 5" "$calls"
