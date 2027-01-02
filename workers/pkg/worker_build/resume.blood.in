@@ -167,6 +167,48 @@ priv fn finish_step(move step: worker.Step<APP.State>, invocation: u64, head_onl
         .Done => delivery_done(mut length, mut init_length, mut flags),
         .Fail => 0,
         .Reply(response) => finish_response(move response, invocation, head_only, mut length, mut init_length, mut flags),
+        .Value(json) => {
+            if json.len > 65536 || !worker.workflow_json_valid(json) {
+                let message = std.bytes.of_str("Invalid workflow step result")
+                length = message.len().to_u32()
+                init_length = 0
+                flags = 27
+                return std.hot.box_new(Reply { body: .Some(move message), init: [] })
+            }
+            let bytes = std.bytes.of_str(json)
+            length = bytes.len().to_u32()
+            init_length = 0
+            flags = 25
+            std.hot.box_new(Reply { body: .Some(move bytes), init: [] })
+        },
+        .Retry(message) => {
+            if message.len > 1024 {
+                let invalid = std.bytes.of_str("Invalid workflow step message")
+                length = invalid.len().to_u32()
+                init_length = 0
+                flags = 27
+                return std.hot.box_new(Reply { body: .Some(move invalid), init: [] })
+            }
+            let bytes = std.bytes.of_str(message)
+            length = bytes.len().to_u32()
+            init_length = 0
+            flags = 26
+            std.hot.box_new(Reply { body: .Some(move bytes), init: [] })
+        },
+        .Fatal(message) => {
+            if message.len > 1024 {
+                let invalid = std.bytes.of_str("Invalid workflow step message")
+                length = invalid.len().to_u32()
+                init_length = 0
+                flags = 27
+                return std.hot.box_new(Reply { body: .Some(move invalid), init: [] })
+            }
+            let bytes = std.bytes.of_str(message)
+            length = bytes.len().to_u32()
+            init_length = 0
+            flags = 27
+            std.hot.box_new(Reply { body: .Some(move bytes), init: [] })
+        },
         .StoreAndReply(write) => {
             let worker.CacheWrite { cache, key, response } = move write
             flags = 96
@@ -191,6 +233,9 @@ priv fn finish_step(move step: worker.Step<APP.State>, invocation: u64, head_onl
                 },
                 .Ai(action) => {
                     AI_STEP
+                },
+                .Workflow(action) => {
+                    WORKFLOW_STEP
                 },
                 .Email(action) => {
                     EMAIL_STEP
@@ -237,6 +282,7 @@ priv fn event(code: u32, info: [u8], bytes: [u8], family: u32, env: worker.Env, 
     SEND_MAIL_EVENT
     QUEUE_METRICS_EVENT
     AI_EVENT
+    WORKFLOW_EVENT
     KV_EVENT
     if family == 32 { return .Cache(cache_result(code, info, bytes, invocation)) }
     match code {

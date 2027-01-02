@@ -1,0 +1,480 @@
+namespace workflows_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str = "",
+    pub id: str = "",
+    pub order: str = "",
+    pub mode: str = "",
+    pub sleep_ms: u64 = 150,
+    pub phase: str = "",
+    pub step_name: str = "",
+    pub attempt: u32 = 0,
+    pub count: u64 = 0,
+    pub from_name: str = "",
+    pub from_count: u32 = 1,
+}
+
+@derive(std.Json)
+priv struct RunParams {
+    pub order: str,
+    pub mode: str = "success",
+    pub sleep_ms: u64 = 150,
+}
+
+@derive(std.Json)
+priv struct StepRequest {
+    pub order: str,
+    pub mode: str = "success",
+}
+
+@derive(std.Json)
+priv struct StepResult {
+    pub order: str,
+    pub count: u64,
+    pub attempt: u32,
+    pub step: str,
+}
+
+@derive(std.Json)
+priv struct WorkflowOutput {
+    pub order: str,
+    pub prepared: u64,
+    pub finished: u64,
+    pub prepare_attempt: u32,
+    pub mode: str,
+}
+
+@derive(std.Json)
+priv struct IdReply {
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct StatusReply {
+    pub id: str,
+    pub state: str,
+    pub error_name: str,
+    pub error_message: str,
+    pub output: Option<WorkflowOutput> = .None,
+}
+
+@derive(std.Json)
+priv struct ActionReply {
+    pub action: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct CounterReply {
+    pub order: str,
+    pub prepare: u64,
+    pub finish: u64,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn json_status<T: std.Json>(status: u16, value: T) -> worker.Step<State> {
+    .Reply(worker.Response.json(value, web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn workflow_error_status(err: worker.WorkflowError) -> (u16, str) {
+    match err {
+        .Invalid => (400, "invalid"),
+        .NotFound => (404, "not_found"),
+        .AlreadyExists => (409, "already_exists"),
+        .Conflict => (409, "conflict"),
+        .LimitExceeded => (413, "limit_exceeded"),
+        .MissingBinding => (404, "missing_binding"),
+        .WrongBinding => (409, "wrong_binding"),
+        .Scope => (409, "scope"),
+        .Unavailable => (503, "unavailable"),
+    }
+}
+
+priv fn workflow_failure(err: worker.WorkflowError) -> worker.Step<State> {
+    let (status, message) = workflow_error_status(err)
+    plain(status, message)
+}
+
+priv fn parse_sleep(raw: Option<str>) -> u64 {
+    let .Some(text) = raw else { return 150 }
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return 150,
+    }
+    if value > 60000 { return 60000 }
+    value
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return plain(400, "invalid_url")
+    }
+    let path = url.pathname()
+    if path == "/health" {
+        if req.inner.method != "GET" { return plain(405, "method_not_allowed") }
+        return plain(200, "ok")
+    }
+    if path == "/workflows/create" {
+        if req.inner.method != "POST" { return plain(405, "method_not_allowed") }
+        let order: str = match url.params.get("order") {
+            .Some(value) => value.clone(),
+            .None => "demo",
+        }
+        let mode: str = match url.params.get("mode") {
+            .Some(value) => value.clone(),
+            .None => "success",
+        }
+        let sleep_ms = parse_sleep(url.params.get("sleep_ms"))
+        let id: Option<str> = match url.params.get("id") {
+            .Some(value) => .Some(value.clone()),
+            .None => .None,
+        }
+        let id_text: str = match id {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        let params = RunParams { order: order.clone(), mode: mode.clone(), sleep_ms }
+        let state = State {
+            action: "create",
+            id: id_text,
+            order: order.clone(),
+            mode: mode.clone(),
+            sleep_ms,
+        }
+        return .Workflow(env.ORDERS().create_json(params, id), state)
+    }
+    if path == "/workflows/get" || path == "/workflows/status" || path == "/workflows/cancel" || path == "/workflows/restart" {
+        if req.inner.method != "GET" && req.inner.method != "POST" {
+            return plain(405, "method_not_allowed")
+        }
+        let .Some(raw_id) = url.params.get("id") else { return plain(400, "missing_id") }
+        let id = raw_id.clone()
+        let action = match path {
+            "/workflows/get" => "get",
+            "/workflows/status" => "status-get",
+            "/workflows/cancel" => "cancel-get",
+            _ => "restart-get",
+        }
+        if action == "restart-get" {
+            let from_name: str = match url.params.get("from") {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            let from_count: u32 = 1
+            if url.params.get("count") is .Some(raw) {
+                let value = std.num.parse_u64(raw) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return plain(400, "invalid_count"),
+                }
+                if value == 0 || value > 10000 { return plain(400, "invalid_count") }
+                from_count = value.to_u32()
+            }
+            let state = State {
+                action,
+                id: id.clone(),
+                from_name,
+                from_count,
+            }
+            return .Workflow(env.ORDERS().get(id), state)
+        }
+        let state = State { action, id: id.clone() }
+        return .Workflow(env.ORDERS().get(id), state)
+    }
+    if path == "/workflows/status-direct" || path == "/workflows/missing" || path == "/workflows/wrong" {
+        if req.inner.method != "GET" { return plain(405, "method_not_allowed") }
+        let .Some(raw_id) = url.params.get("id") else { return plain(400, "missing_id") }
+        let id = raw_id.clone()
+        if path == "/workflows/status-direct" {
+            let op = env.ORDERS().instance(id).status()
+            return .Workflow(op, State { action: "status", id })
+        }
+        if path == "/workflows/missing" {
+            let binding = worker.Env.workflow(env, "NOT_DECLARED")
+            let op = binding.get(id)
+            return .Workflow(op, State { action: "missing-get", id })
+        }
+        let binding = worker.Env.workflow(env, "COUNTER")
+        let op = binding.get(id)
+        return .Workflow(op, State { action: "wrong-get", id })
+    }
+    if path == "/workflows/counters" {
+        if req.inner.method != "GET" { return plain(405, "method_not_allowed") }
+        let .Some(raw_order) = url.params.get("order") else { return plain(400, "missing_order") }
+        let order = raw_order.clone()
+        let key = "workflow:${order}:prepare"
+        return .Kv(env.COUNTER().get(key), State { action: "counter-prepare", order })
+    }
+    plain(404, "not_found")
+}
+
+priv fn counter_value(move result: worker.KvResult) -> (u64, u16) {
+    match move result {
+        .Missing => (0, 0),
+        .Found(value) => {
+            let .Ok(text) = try value.text() else { return (0, 500) }
+            let parsed = std.num.parse_u64(text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return (0, 500),
+            }
+            (parsed, 0)
+        },
+        .Error(_) => (0, 503),
+        _ => (0, 500),
+    }
+}
+
+pub fn fetch_resume(move event: worker.WorkflowEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    if state.action == "counter-prepare" || state.action == "counter-finish" {
+        let .Kv(kv_result) = move event else {
+            return plain(500, "unexpected_event")
+        }
+        let (parsed, error_status) = counter_value(move kv_result)
+        if error_status == 503 { return plain(503, "storage_unavailable") }
+        if error_status != 0 { return plain(500, "invalid_counter") }
+        if state.action == "counter-prepare" {
+            let key = "workflow:${state.order}:finish"
+            return .Kv(ctx.env().COUNTER().get(key), State {
+                action: "counter-finish",
+                order: state.order.clone(),
+                count: parsed,
+            })
+        }
+        return json_status(200, CounterReply {
+            order: state.order.clone(),
+            prepare: state.count,
+            finish: parsed,
+        })
+    }
+    let .Workflow(result) = move event else {
+        return plain(500, "unexpected_event")
+    }
+    match result {
+        .Created(instance) => json_status(202, IdReply { id: instance.id() }),
+        .Instance(instance) => {
+            let id = instance.id()
+            let action = match state.action {
+                "get" => "get",
+                "status-get" => "status",
+                "cancel-get" => "cancel",
+                "restart-get" => "restart",
+                _ => "",
+            }
+            if action == "get" {
+                return json_status(200, IdReply { id })
+            }
+            if action == "status" {
+                return .Workflow(instance.status(), State { action: "status", id })
+            }
+            if action == "cancel" {
+                return .Workflow(instance.cancel(), State { action: "cancel", id })
+            }
+            if action == "restart" {
+                let options = worker.WorkflowRestartOptions {}
+                if !state.from_name.is_empty() {
+                    options.from = .Some(worker.WorkflowRestartFrom {
+                        name: state.from_name.clone(),
+                        count: state.from_count,
+                    })
+                }
+                return .Workflow(instance.restart(options), State { action: "restart", id })
+            }
+            plain(500, "unexpected_action")
+        },
+        .Status(status) => {
+            let output: Option<WorkflowOutput> = match try status.output<WorkflowOutput>() {
+                .Ok(value) => value,
+                .Err(_) => .None,
+            }
+            json_status(200, StatusReply {
+                id: state.id.clone(),
+                state: status.state.to_text(),
+                error_name: status.error_name,
+                error_message: status.error_message,
+                output,
+            })
+        },
+        .Cancelled => json_status(200, ActionReply { action: "cancelled", id: state.id.clone() }),
+        .Restarted => json_status(200, ActionReply { action: "restarted", id: state.id.clone() }),
+        .Error(err) => workflow_failure(err),
+    }
+}
+
+pub fn workflow_run(event: worker.WorkflowRunEvent, _env: worker.Env, _ctx: worker.Context) -> worker.WorkflowAction<State> {
+    let params = match try event.payload<RunParams>() {
+        .Ok(value) => value,
+        .Err(_) => return .Fail("Invalid workflow parameters"),
+    }
+    if params.order.is_empty() || params.order.len > 64 {
+        return .Fail("Invalid order name")
+    }
+    let state = State {
+        action: "workflow",
+        order: params.order.clone(),
+        mode: params.mode.clone(),
+        sleep_ms: params.sleep_ms,
+        phase: "prepare",
+    }
+    let input = std.json.encode(StepRequest { order: params.order.clone(), mode: params.mode.clone() })
+    .Do(worker.WorkflowDo {
+        name: "prepare",
+        input,
+        config: worker.WorkflowStepConfig {
+            retries: .Some(worker.WorkflowRetry { limit: 2, delay_ms: 20, backoff: .Constant }),
+            timeout_ms: .Some(10000),
+            sensitive: false,
+        },
+    }, move state)
+}
+
+pub fn workflow_resume(result: worker.WorkflowStepOutcome, state: State, _env: worker.Env, _ctx: worker.Context) -> worker.WorkflowAction<State> {
+    match result {
+        .Do(raw) => {
+            if state.phase == "prepare" {
+                let parsed = match try std.json.decode<StepResult>(raw) {
+                    .Ok(value) => value,
+                    .Err(_) => return .Fail("Invalid prepare step result"),
+                }
+                let next = State {
+                    action: "workflow",
+                    order: state.order.clone(),
+                    mode: state.mode.clone(),
+                    sleep_ms: state.sleep_ms,
+                    phase: "sleep",
+                    count: parsed.count,
+                    attempt: parsed.attempt,
+                }
+                .Sleep("pause", state.sleep_ms, next)
+            } else if state.phase == "finish" {
+                let parsed = match try std.json.decode<StepResult>(raw) {
+                    .Ok(value) => value,
+                    .Err(_) => return .Fail("Invalid finish step result"),
+                }
+                let output = WorkflowOutput {
+                    order: parsed.order,
+                    prepared: state.count,
+                    finished: parsed.count,
+                    prepare_attempt: state.attempt,
+                    mode: state.mode.clone(),
+                }
+                .Complete(std.json.encode(output))
+            } else {
+                .Fail("Unexpected workflow phase")
+            }
+        },
+        .Sleep => {
+            let next = State {
+                action: "workflow",
+                order: state.order.clone(),
+                mode: state.mode.clone(),
+                sleep_ms: state.sleep_ms,
+                phase: "finish",
+                count: state.count,
+                attempt: state.attempt,
+            }
+            let input = std.json.encode(StepRequest { order: state.order.clone(), mode: state.mode.clone() })
+            .Do(worker.WorkflowDo {
+                name: "finish",
+                input,
+                config: worker.WorkflowStepConfig {
+                    retries: .Some(worker.WorkflowRetry { limit: 1, delay_ms: 20, backoff: .Constant }),
+                    timeout_ms: .Some(10000),
+                    sensitive: false,
+                },
+            }, next)
+        },
+    }
+}
+
+pub fn workflow_step(step: worker.WorkflowStepInput, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    let req = match try std.json.decode<StepRequest>(step.input) {
+        .Ok(value) => value,
+        .Err(_) => return .Fatal("Invalid workflow step input"),
+    }
+    let state = State {
+        action: "step",
+        order: req.order.clone(),
+        mode: req.mode.clone(),
+        phase: "step_get",
+        step_name: step.name.clone(),
+        attempt: step.attempt,
+    }
+    if step.name != "prepare" && step.name != "finish" {
+        return .Fatal("Unknown workflow step")
+    }
+    if step.name == "finish" && req.mode == "fail" {
+        return .Fatal("order rejected")
+    }
+    if step.name == "prepare" && req.mode == "exhaust" {
+        return .Retry("prepare unavailable")
+    }
+    if step.name == "prepare" && req.mode == "retry" && step.attempt <= 1 {
+        return .Retry("transient prepare failure")
+    }
+    let key = "workflow:${req.order}:${step.name}"
+    .Kv(env.COUNTER().get(key), move state)
+}
+
+pub fn workflow_step_resume(move event: worker.WorkflowEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    let .Kv(result) = move event else {
+        return .Fatal("Unexpected workflow step event")
+    }
+    let key = "workflow:${state.order}:${state.step_name}"
+    match result {
+        .Found(value) => {
+            let text = match try value.text() {
+                .Ok(text) => text,
+                .Err(_) => return .Fatal("Invalid counter value"),
+            }
+            let current = std.num.parse_u64(text) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Fatal("Invalid counter value"),
+            }
+            if state.phase == "step_get" {
+                let count = current + 1
+                let next = State {
+                    action: "step",
+                    order: state.order.clone(),
+                    mode: state.mode.clone(),
+                    phase: "step_put",
+                    step_name: state.step_name.clone(),
+                    attempt: state.attempt,
+                    count,
+                }
+                return .Kv(ctx.env().COUNTER().put(key, .Text("${count}")), next)
+            }
+            .Value(std.json.encode(StepResult {
+                order: state.order.clone(),
+                count: state.count,
+                attempt: state.attempt,
+                step: state.step_name.clone(),
+            }))
+        },
+        .Missing => {
+            if state.phase != "step_get" {
+                return .Fatal("Missing counter value")
+            }
+            let next = State {
+                action: "step",
+                order: state.order.clone(),
+                mode: state.mode.clone(),
+                phase: "step_put",
+                step_name: state.step_name.clone(),
+                attempt: state.attempt,
+                count: 1,
+            }
+            .Kv(ctx.env().COUNTER().put(key, .Text("1")), next)
+        },
+        .Stored => .Value(std.json.encode(StepResult {
+            order: state.order.clone(),
+            count: state.count,
+            attempt: state.attempt,
+            step: state.step_name.clone(),
+        })),
+        .Error(_) => .Retry("storage unavailable"),
+        _ => .Fatal("Unexpected storage result"),
+    }
+}

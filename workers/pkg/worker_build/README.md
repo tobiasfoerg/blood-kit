@@ -135,6 +135,14 @@ family 254 through the closed `run`, `upsert`, `query` and `delete`
 subcommands. `worker.AiEvent` includes the `QueueMetricsEvent` cases, so selecting
 it also compiles the Send Email continuation support.
 
+`workflows` generates typed `worker.Workflow` accessors and one generated
+`WorkflowEntrypoint` export for the declared local `class_name`. Named
+environments must declare their own `workflows`; `script_name`, unsupported
+fields and more than one local Workflow entry are rejected. The workflow name
+and limits stay out of generated Blood source; the class name contributes to
+the drift stamp. Use matching `--config` and `--env` for `types` and the build.
+See [declared workflows](#declared-workflows).
+
 `version_metadata`, `ratelimits` and `analytics_engine_datasets` generate
 `worker.VersionMetadata`, `worker.RateLimit` and `worker.AnalyticsEngine`
 accessors, subject to the same aliases, collision checks and named-environment
@@ -179,6 +187,46 @@ a final callback. For [persistent state and alarms](../examples/objects/STORAGE.
 use a SQLite-backed class. The optional `fetch_object_alarm(env, ctx, id, mut state)`
 hook returns `true` to acknowledge or `false` to request retry. Its presence
 enables the alarm service and the generated class's `alarm()` method.
+
+### Declared workflows
+
+A local `workflows` entry with `binding`, `name`, `class_name` and optional
+`limits.steps` (1–25,000) exports a `WorkflowEntrypoint` subclass under
+the declared name in the JavaScript entrypoint and generates a typed
+`env.<BINDING>()` accessor returning `worker.Workflow`. The class's `run` method
+drives Blood through these required callbacks in the same namespace:
+
+```blood
+pub fn workflow_run(event: worker.WorkflowRunEvent, env: worker.Env, ctx: worker.Context)
+    -> worker.WorkflowAction<State>
+
+pub fn workflow_resume(result: worker.WorkflowStepOutcome, state: State, env: worker.Env, ctx: worker.Context)
+    -> worker.WorkflowAction<State>
+
+pub fn workflow_step(input: worker.WorkflowStepInput, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State>
+```
+
+Add `pub fn workflow_step_resume(move event: worker.WorkflowEvent, state: State, ctx: worker.Context) -> worker.Step<State>`
+when a step body needs asynchronous binding operations; it must use
+`worker.WorkflowEvent`. `workflow_step` runs synchronously or returns a pending
+`Step` operation that resumes through `workflow_step_resume`. `WorkflowAction.Do`
+calls the platform's real `step.do(name, config, callback)` with the configured
+`retries` (limit up to 10,000, millisecond delay, backoff), `timeout_ms` and
+`sensitive`, `WorkflowAction.Sleep` calls real `step.sleep`, `.Complete` returns
+validated JSON output and `.Fail` throws `NonRetryableError`. Step bodies return
+`Step.Value(json)` (64 KiB), `Step.Retry(message)` for platform-managed retries,
+or `Step.Fatal(message)` for immediate failure. The generated class keeps only
+owned state between platform calls and releases each Wasm invocation scope even
+when a step or run fails. See the [Workflow example](../examples/workflows/README.md).
+
+The builder rejects missing `workflow_run`, `workflow_resume` or `workflow_step`
+callbacks when a local Workflow is declared. A Worker can declare a Workflow
+without a Fetch handler; `workflow_run` is discovered by `blood map` alongside
+Fetch and event siblings. Regenerate accessors with `blood run worker_build --
+types` after changing `workflows` or aliases. `worker.Operation` has a new
+`.Workflow(action)` arm, and `worker.WorkflowEvent` includes every
+`AiEvent` result plus `.Workflow`.
 
 ### Typed host Web APIs
 

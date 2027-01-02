@@ -26,6 +26,7 @@ pub struct Manifest {
     priv stamp: u64 = 0,
     priv type_error: str = "",
     priv durable_local_class: str = "",
+    priv workflow_local_class: str = "",
     priv rpcs: Vec<RpcEntry> = [],
 }
 
@@ -36,6 +37,7 @@ priv struct ParseState {
     priv error: str,
     priv type_error: str = "",
     priv durable_class: str = "",
+    priv workflow_class: str = "",
 }
 
 priv fn invalid_manifest(message: str) -> Manifest {
@@ -112,7 +114,7 @@ priv fn valid_class_name(name: str) -> bool {
 
 priv fn reserved_env_method(name: str) -> bool {
     name == "send_email" || name == "hyperdrive" || name == "ai" ||
-        name == "vectorize" || name == "dispatch_namespace"
+        name == "vectorize" || name == "dispatch_namespace" || name == "workflow"
 }
 
 priv fn usable_name(name: str) -> bool {
@@ -1185,6 +1187,151 @@ priv fn parse_send_email_addresses(node: std.json.DocNode, field: str,
     }
 }
 
+priv fn valid_workflow_name(name: str) -> bool {
+    if name.len == 0 || name.len > 64 { return false }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        let first = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')
+        let rest = first || c == '-'
+        if i == 0 && !first { return false }
+        if i > 0 && !rest { return false }
+    }
+    true
+}
+
+priv fn parse_workflow_limits(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_object() {
+        state.error = "workflows limits must be an object"
+        return
+    }
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let key = f.key_str()
+        if duplicate_key(node, key) {
+            state.error = "workflows limits has duplicate fields"
+            return
+        }
+        if key != "steps" {
+            state.error = "unsupported workflows limits field ${safe_label(key)}"
+            return
+        }
+        let value = f.value.as_u64()
+        let .Some(steps) = value else {
+            state.error = "workflows limits.steps must be a positive integer"
+            return
+        }
+        if steps == 0 || steps > 25000 {
+            state.error = "workflows limits.steps must be between 1 and 25000"
+            return
+        }
+    }
+}
+
+// Legacy `workflows` bindings declare local Workflow classes in Wrangler.
+// Only one local Workflow entry is supported per Worker build; external
+// scripts and unsupported optional fields are rejected explicitly.
+priv fn parse_workflows(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_array() {
+        if state.error.is_empty() { state.error = "workflows must be an array" }
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        if !elem.is_object() {
+            state.error = "workflows entries must be objects"
+            return
+        }
+        let binding: Option<str> = .None
+        let name: Option<str> = .None
+        let class_name: Option<str> = .None
+        let seen_binding = false
+        let seen_name = false
+        let seen_class = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(f) {
+            if !state.error.is_empty() { return }
+            let key = f.key_str()
+            if key == "binding" {
+                if seen_binding {
+                    state.error = "workflows entry has duplicate binding fields"
+                    return
+                }
+                seen_binding = true
+                let value = f.value.as_str()
+                let .Some(text) = value else {
+                    state.error = "workflows binding must be a string"
+                    return
+                }
+                binding = .Some(move text)
+            } else if key == "name" {
+                if seen_name {
+                    state.error = "workflows entry has duplicate name fields"
+                    return
+                }
+                seen_name = true
+                let value = f.value.as_str()
+                let .Some(text) = value else {
+                    state.error = "workflows name must be a string"
+                    return
+                }
+                if !valid_workflow_name(text) {
+                    state.error = "workflows name must be 1 to 64 letters, digits, underscores or hyphens"
+                    return
+                }
+                name = .Some(move text)
+            } else if key == "class_name" {
+                if seen_class {
+                    state.error = "workflows entry has duplicate class_name fields"
+                    return
+                }
+                seen_class = true
+                let value = f.value.as_str()
+                let .Some(text) = value else {
+                    state.error = "workflows class_name must be a string"
+                    return
+                }
+                if !valid_class_name(text) {
+                    state.error = "workflows class_name ${safe_label(text)} must be a valid identifier"
+                    return
+                }
+                class_name = .Some(move text)
+            } else if key == "limits" {
+                if duplicate_key(elem, key) {
+                    state.error = "workflows entry has duplicate limits fields"
+                    return
+                }
+                parse_workflow_limits(f.value, mut state)
+            } else if key == "script_name" {
+                state.error = "workflows does not support script_name"
+                return
+            } else {
+                state.error = "unsupported workflows field ${safe_label(key)}"
+                return
+            }
+        }
+        if !state.error.is_empty() { return }
+        let .Some(binding_name) = binding else {
+            state.error = "workflows entry requires a string binding"
+            return
+        }
+        if name is .None {
+            state.error = "workflows entry requires a string name"
+            return
+        }
+        let .Some(local_class) = class_name else {
+            state.error = "workflows entry requires a string class_name"
+            return
+        }
+        if !state.workflow_class.is_empty() {
+            state.error = "workflows supports a single local Workflow class"
+            return
+        }
+        state.workflow_class = local_class.clone()
+        add_binding(mut state, binding_name, "workflow")
+    }
+}
+
 priv fn parse_send_email(node: std.json.DocNode, mut state: ParseState) {
     if !node.is_array() {
         if state.error.is_empty() { state.error = "send_email must be an array" }
@@ -1728,7 +1875,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
 
 priv fn is_unsupported_key(key: str) -> bool {
     for name in ["browser",
-        "mtls_certificates", "workflows",
+        "mtls_certificates",
         "pipelines", "unsafe", "unsafe_bindings", "flagship",
         "logfwdr", "worker_loaders", "agent_memory", "images", "ai_search",
         "k2", "artifacts", "vpc_services", "vpc_networks", "realtimekit", "otlp"] {
@@ -1812,7 +1959,7 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             key == "queues" || key == "services" || key == "assets" || key == "durable_objects" ||
             key == "dispatch_namespaces" ||
             key == "version_metadata" || key == "ratelimits" || key == "analytics_engine_datasets" ||
-            key == "send_email" || key == "ai" || key == "vectorize" || key == "hyperdrive" || is_unsupported_key(key)
+            key == "send_email" || key == "ai" || key == "vectorize" || key == "hyperdrive" || key == "workflows" || is_unsupported_key(key)
         if binding_key {
             if seen.contains(key) {
                 state.error = "duplicate configuration key ${safe_label(key)}"
@@ -1856,6 +2003,8 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             parse_vectorize(f.value, mut state)
         } else if key == "hyperdrive" {
             parse_hyperdrive(f.value, mut state)
+        } else if key == "workflows" {
+            parse_workflows(f.value, mut state)
         } else if is_unsupported_key(key) {
             report_unsupported(key, f.value, mut state)
         }
@@ -1874,7 +2023,8 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
     state.bindings.sort_by { a, b => name_order(a, b) }
     state.warnings.sort_by { a, b => text_order(a, b) }
     Manifest { valid: true, error: "", warnings: state.warnings, bindings: state.bindings,
-        type_error: state.type_error, durable_local_class: state.durable_class.clone() }
+        type_error: state.type_error, durable_local_class: state.durable_class.clone(),
+        workflow_local_class: state.workflow_class.clone() }
 }
 
 /// The single validated local Durable Object class for this target, or empty.
@@ -1885,12 +2035,25 @@ priv fn durable_class(m: Manifest) -> str {
     m.durable_local_class.clone()
 }
 
+/// The single validated local WorkflowEntrypoint class for this target, or empty.
+pub fn workflow_class(m: Manifest) -> str {
+    if !m.valid { return "" }
+    if m.workflow_local_class.is_empty() { return "" }
+    if !valid_class_name(m.workflow_local_class) { return "" }
+    m.workflow_local_class.clone()
+}
+
+priv struct StampExtras {
+    priv rpc_marker: str = "",
+    priv workflow_local: str = "",
+}
+
 // Drift marker only. Do not include variables, resource IDs, or file paths.
-// Existing targets keep the original field list; a local Durable Object class
-// is appended only when present so unrelated generated sources do not churn.
+// Existing targets keep the original field list; a local Durable Object or
+// Workflow class is appended only when present so unrelated generated sources do not churn.
 @overflow(wrap)
 priv fn target_stamp(root: std.json.DocNode, selected: std.json.DocNode, target: str, local_class: str,
-    rpc_marker: str = "") -> u64 {
+    extras: StampExtras = StampExtras {}) -> u64 {
     let flags: Vec<str> = []
     let date = ""
     for node in [root, selected] {
@@ -1904,7 +2067,8 @@ priv fn target_stamp(root: std.json.DocNode, selected: std.json.DocNode, target:
     flags.sort_by { a, b => text_order(a, b) }
     let fields: Vec<str> = [target.clone(), date, std.json.encode(flags)]
     if !local_class.is_empty() { fields.push(local_class.clone()) }
-    if !rpc_marker.is_empty() { fields.push("rpc:$rpc_marker") }
+    if !extras.rpc_marker.is_empty() { fields.push("rpc:${extras.rpc_marker}") }
+    if !extras.workflow_local.is_empty() { fields.push("workflow:${extras.workflow_local}") }
     let encoded = std.json.encode(fields)
     let hash: u64 = 5381
     for i in 0..encoded.len { hash = hash * 33 + encoded.byte(i).to_u64() }
@@ -1995,7 +2159,10 @@ pub fn manifest(cwd: str, config: str, target: str) -> Manifest needs { std.sys.
         m.rpcs = move rpcs
     }
     let local_class = durable_class(m)
-    m.stamp = target_stamp(root, selected, target, local_class, rpc_stamp(m.rpcs))
+    m.stamp = target_stamp(root, selected, target, local_class, StampExtras {
+        rpc_marker: rpc_stamp(m.rpcs),
+        workflow_local: workflow_class(m),
+    })
     m
 }
 
@@ -2018,6 +2185,7 @@ pub fn selectors(m: Manifest, family: str) -> str {
     else if family == "ai" { want = "ai" }
     else if family == "vectorize" { want = "vectorize" }
     else if family == "hyperdrive" { want = "hyperdrive" }
+    else if family == "workflow" { want = "workflow" }
     else { return "" }
     let cases = ""
     for binding in m.bindings {
@@ -2066,6 +2234,12 @@ pub fn selectors(m: Manifest, family: str) -> str {
         }
         if want == "hyperdrive" {
             cases.push("case \"hyperdrive:\" + $name: {\n  const binding = env[$name];\n  return binding && typeof binding === \"object\" && !Array.isArray(binding) && typeof binding.connect === \"function\" ? binding : undefined;\n}\n")
+            continue
+        }
+        if want == "workflow" {
+            cases.push("case \"workflow:\" + $name: if (!Object.hasOwn(env, $name)) return { code: 12 };\n")
+            cases.push("if (typeof env[$name]?.create !== \"function\" || typeof env[$name]?.get !== \"function\") return { code: 13 };\n")
+            cases.push("return { target: env[$name] };\n")
             continue
         }
         let member = if want == "kv" { "getWithMetadata" }
@@ -2118,6 +2292,7 @@ priv fn family_type(family: str) -> str {
     if family == "ai" { return "worker.Ai" }
     if family == "vectorize" { return "worker.Vectorize" }
     if family == "hyperdrive" { return "worker.Hyperdrive" }
+    if family == "workflow" { return "worker.Workflow" }
     ""
 }
 
@@ -2138,6 +2313,7 @@ priv fn family_call(family: str) -> str {
     if family == "ai" { return "ai" }
     if family == "vectorize" { return "vectorize" }
     if family == "hyperdrive" { return "hyperdrive" }
+    if family == "workflow" { return "workflow" }
     ""
 }
 

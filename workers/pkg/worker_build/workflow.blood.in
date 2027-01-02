@@ -1,0 +1,80 @@
+priv fn workflow_placeholder_resume(_event: worker.WorkflowEvent, _state: APP.State, _ctx: worker.Context) -> worker.Step<APP.State> {
+    .Fail
+}
+
+@derive(std.Json)
+priv struct WorkflowOutcomeWire {
+    kind: str,
+    result: str = "",
+}
+
+priv fn workflow_json_reply(json: str, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let bytes = std.bytes.of_str(json)
+    length = bytes.len().to_u32()
+    init_length = 0
+    flags = 0
+    std.hot.box_new(Reply { body: .Some(move bytes), init: [] })
+}
+
+@export("worker_workflow_start")
+pub fn workflow_start(input: [u8], metadata: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow metadata"), mut length, mut init_length, mut flags)
+    }
+    let .Ok(event) = try std.json.decode_bytes<worker.WorkflowRunEvent>(input) else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow event"), mut length, mut init_length, mut flags)
+    }
+    if event.payload_json.len > 65536 || event.instance_id.len > 256 || event.workflow_name.len > 256 {
+        return workflow_json_reply(worker.workflow_fail_packet("Workflow event exceeds SDK limits"), mut length, mut init_length, mut flags)
+    }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer } {
+        let action = worker.with_invocation<worker.WorkflowAction<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            WORKFLOW_RUN_CALL
+        }
+        workflow_json_reply(worker.workflow_action_packet(move action), mut length, mut init_length, mut flags)
+    }
+}
+
+@export("worker_workflow_resume")
+pub fn workflow_resume(state: [u8], outcome: [u8], metadata: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow metadata"), mut length, mut init_length, mut flags)
+    }
+    let .Ok(value) = try std.json.decode_bytes<APP.State>(state) else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow state"), mut length, mut init_length, mut flags)
+    }
+    let .Ok(wire) = try std.json.decode_bytes<WorkflowOutcomeWire>(outcome) else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow outcome"), mut length, mut init_length, mut flags)
+    }
+    let result: worker.WorkflowStepOutcome = if wire.kind == "do" {
+        if wire.result.len > 65536 { return workflow_json_reply(worker.workflow_fail_packet("Workflow step result exceeds 64 KiB"), mut length, mut init_length, mut flags) }
+        .Do(wire.result.clone())
+    } else if wire.kind == "sleep" {
+        .Sleep
+    } else {
+        return workflow_json_reply(worker.workflow_fail_packet("Invalid workflow outcome"), mut length, mut init_length, mut flags)
+    }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer } {
+        let action = worker.with_invocation<worker.WorkflowAction<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            WORKFLOW_RESUME_CALL
+        }
+        workflow_json_reply(worker.workflow_action_packet(move action), mut length, mut init_length, mut flags)
+    }
+}
+
+@export("worker_workflow_step")
+pub fn workflow_step(input: [u8], metadata: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    let .Ok(step) = try std.json.decode_bytes<worker.WorkflowStepInput>(input) else { return 0 }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer STORAGE_PROVIDER } {
+        let next = worker.with_invocation<worker.Step<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            WORKFLOW_STEP_CALL
+        }
+        finish_step(move next, invocation, false, mut length, mut init_length, mut flags)
+    }
+}
+
+WORKFLOW_STEP_RESUME_EXPORT

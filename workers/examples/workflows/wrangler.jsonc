@@ -1,0 +1,27 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-workflows",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "kv_namespaces": [
+    {
+      "binding": "COUNTER",
+      "id": "local-only-not-a-cloudflare-namespace-id",
+      "remote": false,
+    },
+  ],
+  "workflows": [
+    {
+      "binding": "ORDERS",
+      "name": "orders",
+      "class_name": "OrderWorkflow",
+      "limits": {
+        "steps": 20,
+      },
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": ["src", "../../worker/src", "../../package.lock", "../../worker_build"],
+  },
+}

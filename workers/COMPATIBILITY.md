@@ -58,9 +58,18 @@ Applications do not need to implement them.
   state and no fallback. Pinned Wrangler 4.177.0 refuses local dispatch
   namespace development, so hosted Workers for Platforms dispatch remains
   unverified here.
+- [Workflows](examples/workflows/README.md) run against local Wrangler's
+  simulated engine and KV persistence. The tests cover typed bindings,
+  generated `WorkflowEntrypoint` execution, `step.do`/`step.sleep`, retries,
+  limits, cancellation, failure and restart-from-step replay. Local Wrangler
+  does not implement hosted placement, quotas, concurrency queues, retention,
+  rollback handlers, event subscriptions, `ctx.exports` calls or automatic
+  resumption of an in-flight sleeping run after a process stop. Hosted Workflow
+  behavior and limits need separate verification.
 - Keep hosted claims separate. For example, local tests cannot confirm D1
-  replica consistency, email delivery or trace sampling. Record the SDK
-  revision, tools, date, flags and environment with any such verification.
+  replica consistency, email delivery, hosted Workflow behavior or trace
+  sampling. Record the SDK revision, tools, date, flags and environment with
+  any such verification.
 
 ## Upgrades and breaking changes
 

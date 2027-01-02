@@ -8,6 +8,10 @@ import { WorkerEntrypoint, RpcTarget } from "cloudflare:workers"
 // @durable
 import { DurableObject } from "cloudflare:workers"
 // @end
+// @workflow_class
+import { WorkflowEntrypoint } from "cloudflare:workers"
+import { NonRetryableError } from "cloudflare:workflows"
+// @end
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -1230,6 +1234,7 @@ function createRuntime() {
     sendEmail: 252,
     queueMetrics: 253,
     ai: 254,
+    workflow: 247,
     cache: 32,
     fetch: 64,
     store: 96,
@@ -2891,6 +2896,142 @@ function createRuntime() {
       return { code: 42 }
     }
   }
+  // @workflow
+  async function workflowOperation(scope, op) {
+    if (op.error) return { code: op.error }
+    const env = scope.env
+    let target
+    try {
+      const selected = (() => {
+        switch ("workflow:" + op.binding) {
+          /* WORKFLOWS */
+          default:
+            return { code: Object.hasOwn(env, op.binding) ? 13 : 12 }
+        }
+      })()
+      if (selected.code) return selected
+      target = selected.target
+    } catch {
+      return { code: 9 }
+    }
+    const failure = (error) => {
+      try {
+        const message = typeof error?.message === "string" ? error.message : ""
+        if (message.includes("instance.invalid_id") || message.includes("(body)")) return 8
+        if (message.includes("instance.already_exists")) return 17
+        if (message.includes("instance.not_found")) return 16
+        if (
+          message.includes("instance.cannot_terminate") ||
+          message.includes("instance.cannot_restart")
+        )
+          return 18
+      } catch {
+        return 9
+      }
+      return 9
+    }
+    try {
+      if (op.kind === "create") {
+        let params
+        try {
+          params = JSON.parse(op.params)
+        } catch {
+          return { code: 8 }
+        }
+        const options = { params }
+        if (op.id) options.id = op.id
+        const handle = await target.create(options)
+        const id = handle?.id
+        if (typeof id !== "string" || !id || id.length > 100) return { code: 9 }
+        const info = encoder.encode(JSON.stringify({ binding: op.binding, id }))
+        if (info.length > 1048576) return { code: 7 }
+        return { code: 0, info }
+      }
+      if (op.kind === "get") {
+        const handle = await target.get(op.id)
+        const id = handle?.id
+        if (typeof id !== "string" || !id || id.length > 100) return { code: 9 }
+        const info = encoder.encode(JSON.stringify({ binding: op.binding, id }))
+        if (info.length > 1048576) return { code: 7 }
+        return { code: 1, info }
+      }
+      if (op.kind === "status") {
+        const handle = await target.get(op.id)
+        const status = await handle.status()
+        if (!status || typeof status !== "object" || typeof status.status !== "string")
+          return { code: 9 }
+        const states = new Set([
+          "queued",
+          "running",
+          "paused",
+          "errored",
+          "terminated",
+          "complete",
+          "waiting",
+          "waitingForPause",
+          "rollingBack",
+          "unknown",
+        ])
+        if (!states.has(status.status)) return { code: 9 }
+        const boundedText = (value, max) => {
+          if (typeof value !== "string") return ""
+          if (encoder.encode(value).length <= max) return value
+          let end = Math.min(value.length, max)
+          while (end > 0 && encoder.encode(value.slice(0, end)).length > max) end--
+          return value.slice(0, end)
+        }
+        let errorName = ""
+        let errorMessage = ""
+        if (status.error && typeof status.error === "object") {
+          errorName = boundedText(status.error.name, 1024)
+          errorMessage = boundedText(status.error.message, 1024)
+        }
+        let output = null
+        if (status.output !== undefined && status.output !== null) {
+          try {
+            output = JSON.stringify(status.output)
+          } catch {
+            return { code: 9 }
+          }
+          if (typeof output !== "string" || encoder.encode(output).length > 65536)
+            return { code: 7 }
+        }
+        const info = encoder.encode(
+          JSON.stringify({
+            state: status.status,
+            error_name: errorName,
+            error_message: errorMessage,
+            output_json: output,
+          }),
+        )
+        if (info.length > 1048576) return { code: 7 }
+        return { code: 2, info }
+      }
+      if (op.kind === "cancel") {
+        const handle = await target.get(op.id)
+        await handle.terminate()
+        return { code: 3 }
+      }
+      if (op.kind === "restart") {
+        const handle = await target.get(op.id)
+        if (op.from_name) {
+          const from = {
+            name: op.from_name,
+            count: Number.isInteger(op.from_count) && op.from_count > 0 ? op.from_count : 1,
+          }
+          if (op.from_kind) from.type = op.from_kind
+          await handle.restart({ from })
+        } else {
+          await handle.restart()
+        }
+        return { code: 4 }
+      }
+      return { code: 8 }
+    } catch (error) {
+      return { code: failure(error) }
+    }
+  }
+  // @end
   // @steps
   async function operation(scope, op, bytes, request, family) {
     switch (family) {
@@ -2906,6 +3047,10 @@ function createRuntime() {
       // @ai
       case stepFlag.ai:
         return aiOperation(scope, op)
+      // @workflow
+      case stepFlag.workflow:
+        return workflowOperation(scope, op)
+      // @end
       // @producers
       case stepFlag.queueMetrics:
         return queueMetrics(scope.env, op)
@@ -2928,7 +3073,7 @@ function createRuntime() {
     }
   }
 
-  async function runSteps(reply, invocation, request, scope, metadata) {
+  async function runSteps(reply, invocation, request, scope, metadata, resumeCall = null) {
     const headOnly = request.method === "HEAD"
     let turn = 0,
       reads = 0
@@ -2990,7 +3135,7 @@ function createRuntime() {
           info,
           bytes,
           (a, b, c, out, d) =>
-            wasm.worker_resume(
+            (resumeCall ?? wasm.worker_resume)(
               a,
               state.length,
               b,
@@ -3634,10 +3779,292 @@ function createRuntime() {
     }
   }
   // @end
+  // @workflow_class
+  function workflowTurn(env, ctx, invoke) {
+    const invocation = nextInvocation++
+    const scope = invocationScope(invocation, env, ctx, null)
+    scope.kind = "workflow"
+    try {
+      return inScope(invocation, scope, () => invoke(invocation))
+    } finally {
+      try {
+        releaseSources(scope)
+      } finally {
+        closeResources(scope)
+      }
+    }
+  }
+
+  function workflowActionReply(reply) {
+    if (!reply || reply.flags !== 0 || !reply.body || reply.body.length > 2097152)
+      throw new NonRetryableError("Invalid workflow action")
+    try {
+      return JSON.parse(exactDecoder.decode(reply.body))
+    } catch {
+      throw new NonRetryableError("Invalid workflow action")
+    }
+  }
+
+  function workflowEventInput(event) {
+    const payload = event && event.payload !== undefined ? event.payload : {}
+    let payloadJson
+    try {
+      payloadJson = JSON.stringify(payload)
+    } catch {
+      throw new NonRetryableError("Workflow payload is not serializable")
+    }
+    if (typeof payloadJson !== "string" || encoder.encode(payloadJson).length > 65536)
+      throw new NonRetryableError("Workflow payload exceeds 64 KiB")
+    return JSON.stringify({
+      payload_json: payloadJson,
+      timestamp_ms:
+        event?.timestamp instanceof Date
+          ? event.timestamp.getTime()
+          : Number.isSafeInteger(event?.timestamp)
+            ? event.timestamp
+            : 0,
+      instance_id: typeof event?.instanceId === "string" ? event.instanceId : "",
+      workflow_name: typeof event?.workflowName === "string" ? event.workflowName : "",
+      cron: typeof event?.schedule?.cron === "string" ? event.schedule.cron : null,
+      scheduled_time_ms: Number.isSafeInteger(event?.schedule?.scheduledTime)
+        ? event.schedule.scheduledTime
+        : null,
+    })
+  }
+
+  function workflowPhaseStart(env, ctx, eventJson) {
+    const metadata = contextPacket(ctx)
+    const input = encoder.encode(eventJson)
+    return workflowTurn(env, ctx, (invocation) =>
+      workflowActionReply(
+        exchange(
+          input,
+          empty,
+          empty,
+          (a, b, c, out, d) =>
+            wasm.worker_workflow_start(
+              a,
+              input.length,
+              d,
+              metadata.length,
+              invocation,
+              out,
+              out + 4,
+              out + 8,
+            ),
+          metadata,
+        ),
+      ),
+    )
+  }
+
+  function workflowPhaseResume(env, ctx, state, outcome) {
+    const metadata = contextPacket(ctx)
+    const stateBytes = encoder.encode(state)
+    const outcomeBytes = encoder.encode(JSON.stringify(outcome))
+    if (stateBytes.length > 65536 || outcomeBytes.length > 2097152)
+      throw new NonRetryableError("Workflow continuation exceeds 64 KiB")
+    return workflowTurn(env, ctx, (invocation) =>
+      workflowActionReply(
+        exchange(
+          stateBytes,
+          outcomeBytes,
+          empty,
+          (a, b, c, out, d) =>
+            wasm.worker_workflow_resume(
+              a,
+              stateBytes.length,
+              b,
+              outcomeBytes.length,
+              d,
+              metadata.length,
+              invocation,
+              out,
+              out + 4,
+              out + 8,
+            ),
+          metadata,
+        ),
+      ),
+    )
+  }
+
+  async function workflowPhaseStep(env, ctx, stepInput) {
+    const metadata = contextPacket(ctx)
+    const input = encoder.encode(JSON.stringify(stepInput))
+    const invocation = nextInvocation++
+    const scope = invocationScope(invocation, env, ctx, null)
+    scope.kind = "workflow_step"
+    try {
+      let reply = inScope(invocation, scope, () =>
+        exchange(
+          input,
+          empty,
+          empty,
+          (a, b, c, out, d) =>
+            wasm.worker_workflow_step(
+              a,
+              input.length,
+              d,
+              metadata.length,
+              invocation,
+              out,
+              out + 4,
+              out + 8,
+            ),
+          metadata,
+        ),
+      )
+      if (isStep(reply?.flags)) {
+        if (typeof wasm.worker_workflow_step_resume !== "function")
+          throw new NonRetryableError(
+            "Workflow step bindings require workflow_step_resume with worker.WorkflowEvent",
+          )
+        reply = await runSteps(
+          reply,
+          invocation,
+          { body: null },
+          scope,
+          metadata,
+          (
+            a,
+            stateLen,
+            b,
+            infoLen,
+            c,
+            bytesLen,
+            d,
+            metadataLen,
+            code,
+            family,
+            inv,
+            headOnly,
+            out,
+            out4,
+            out8,
+          ) =>
+            wasm.worker_workflow_step_resume(
+              a,
+              stateLen,
+              b,
+              infoLen,
+              c,
+              bytesLen,
+              d,
+              metadataLen,
+              code,
+              family,
+              inv,
+              headOnly,
+              out,
+              out4,
+              out8,
+            ),
+        )
+      }
+      if (!reply || !reply.body || reply.body.length > 65536)
+        throw new NonRetryableError("Invalid workflow step output")
+      let text
+      try {
+        text = exactDecoder.decode(reply.body)
+      } catch {
+        throw new NonRetryableError("Invalid workflow step output")
+      }
+      if (reply.flags === 25) return { kind: "value", value: text }
+      if (reply.flags === 26) return { kind: "retry", message: text }
+      if (reply.flags === 27) return { kind: "fatal", message: text }
+      throw new NonRetryableError("Invalid workflow step output")
+    } finally {
+      try {
+        releaseSources(scope)
+      } finally {
+        closeResources(scope)
+      }
+    }
+  }
+
+  async function workflowRun(env, ctx, event, step) {
+    const eventJson = workflowEventInput(event)
+    let action = workflowPhaseStart(env, ctx, eventJson)
+    let state = ""
+    for (;;) {
+      if (!action || typeof action !== "object")
+        throw new NonRetryableError("Invalid workflow action")
+      if (action.kind === "complete") {
+        if (typeof action.output !== "string")
+          throw new NonRetryableError("Invalid workflow output")
+        try {
+          return JSON.parse(action.output)
+        } catch {
+          throw new NonRetryableError("Invalid workflow output")
+        }
+      }
+      if (action.kind === "fail") {
+        throw new NonRetryableError(
+          typeof action.message === "string" && action.message ? action.message : "Workflow failed",
+        )
+      }
+      if (action.kind === "do") {
+        if (
+          typeof action.name !== "string" ||
+          typeof action.input !== "string" ||
+          typeof action.state !== "string" ||
+          !action.config ||
+          typeof action.config !== "object"
+        )
+          throw new NonRetryableError("Invalid workflow step action")
+        state = action.state
+        const name = action.name
+        const input = action.input
+        const config = action.config
+        const result = await step.do(name, config, async (stepCtx) => {
+          const output = await workflowPhaseStep(env, ctx, {
+            name,
+            input,
+            attempt: Number.isInteger(stepCtx?.attempt) ? stepCtx.attempt : 1,
+            step_count: Number.isInteger(stepCtx?.step?.count) ? stepCtx.step.count : 1,
+          })
+          if (output.kind === "value") {
+            try {
+              return JSON.parse(output.value)
+            } catch {
+              throw new NonRetryableError("Invalid workflow step result")
+            }
+          }
+          if (output.kind === "retry") throw new Error(output.message || "Workflow step retry")
+          throw new NonRetryableError(output.message || "Workflow step failed")
+        })
+        const resultText = JSON.stringify(result === undefined ? null : result)
+        action = workflowPhaseResume(env, ctx, state, {
+          kind: "do",
+          result: typeof resultText === "string" ? resultText : "null",
+        })
+        continue
+      }
+      if (action.kind === "sleep") {
+        if (
+          typeof action.name !== "string" ||
+          typeof action.state !== "string" ||
+          !Number.isSafeInteger(action.duration_ms) ||
+          action.duration_ms <= 0
+        )
+          throw new NonRetryableError("Invalid workflow sleep action")
+        state = action.state
+        await step.sleep(action.name, action.duration_ms)
+        action = workflowPhaseResume(env, ctx, state, { kind: "sleep", result: "" })
+        continue
+      }
+      throw new NonRetryableError("Invalid workflow action")
+    }
+  }
+  // @end
   return {
     get retired() {
       return retired
     },
+    // @workflow_class
+    workflowRun,
+    // @end
     // @rpc_server
     rpc(method, value) {
       const name = encoder.encode(method)
@@ -3966,6 +4393,15 @@ class BloodObject extends DurableObject {
   // @durable
 }
 /* OBJECT_EXPORT */
+// @end
+// @workflow_class
+class BloodWorkflow extends WorkflowEntrypoint {
+  async run(event, step) {
+    if (runtime.retired) runtime = createRuntime()
+    return runtime.workflowRun(this.env, this.ctx, event, step)
+  }
+}
+/* WORKFLOW_CLASS */
 // @end
 export default {
   /* EVENTS */

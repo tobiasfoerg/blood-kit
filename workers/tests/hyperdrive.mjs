@@ -20,12 +20,12 @@ async function load(dir, name) {
   const entry = join(root, `${name}.mjs`)
   const wasm = join(dir, "build/worker.wasm")
   const source = readFileSync(join(dir, "build/entrypoint.mjs"), "utf8")
+  const callback = "(resumeCall ?? wasm.worker_resume)"
+  assert.ok(source.includes(callback), "expected generated resume callback")
   const resumed = source.replace(
-    /wasm\.worker_resume\((\s*)a,(\s*)state\.length,/,
-    (_, afterOpen, afterA) =>
-      `(states.push(new TextDecoder().decode(state)), wasm.worker_resume)(${afterOpen}a,${afterA}state.length,`,
+    callback,
+    `(states.push(new TextDecoder().decode(state)), ${callback})`,
   )
-  assert.notEqual(resumed, source, "expected generated resume call")
   const observed = resumed.replace(
     'import module from "./worker.wasm";',
     () => `import { readFileSync } from "node:fs"

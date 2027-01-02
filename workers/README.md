@@ -47,7 +47,8 @@ the [compatibility policy](COMPATIBILITY.md) and the [roadmap](ROADMAP.md).
 | [WebSockets](examples/sockets/README.md)                                | Partial      | Server upgrades, text and binary messages, close, errors and Durable Object hibernation callbacks.                                                                                                                    |
 | [Service Binding RPC](examples/rpc/README.md)                           | Partial      | Declared unary calls, scalar results and invocation-scoped remote targets.                                                                                                                                            |
 | [Dynamic Dispatch](examples/dispatch/README.md)                         | Partial      | Generated namespace accessors, bounded target/props/limits and a closed selector. Local synthetic coverage; hosted dispatch requires verification.                                                                    |
-| [Other entrypoints](worker/EVENTS.md#other-entrypoints)                 | Missing      | Inbound `connect` and Workflows.                                                                                                                                                                                      |
+| [Workflows](examples/workflows/README.md)                               | Partial      | Typed `Workflow` binding operations, generated `WorkflowEntrypoint` class, durable `step.do`/`step.sleep` with retries, cancellation and restart/replay. Local Wrangler simulation only.                              |
+| [Other entrypoints](worker/EVENTS.md#other-entrypoints)                 | Missing      | Inbound `connect` and pipeline transforms.                                                                                                                                                                            |
 
 ## Verify
 

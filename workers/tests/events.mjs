@@ -21,6 +21,8 @@ try {
     "dispatch_tests",
     "bindings_send_email_tests",
     "bindings_dispatch_tests",
+    "workflows_tests",
+    "bindings_workflows_tests",
     "bindings_env_tests",
     "bindings_service_assets_tests",
     "bindings_queue_tests",

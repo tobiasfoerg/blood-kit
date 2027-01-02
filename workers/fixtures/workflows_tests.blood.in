@@ -1,0 +1,348 @@
+namespace worker
+
+// Stage as worker/src/workflows_tests.blood in a disposable workspace.
+
+@derive(std.Json)
+priv struct BigWorkflowState {
+    pub text: str,
+}
+
+priv fn test_workflow() -> Workflow {
+    Workflow { target: BindingRef { invocation: 42, name: "ORDERS" } }
+}
+
+test "workflow packets serialize typed binding operations" {
+    let wf = test_workflow()
+    let created = wf.create(WorkflowCreateOptions { id: .Some("alpha-1"), params: "{\"order\":\"alpha\"}" })
+    let packet = workflow_packet(move created, 42)
+    assert packet.contains("\"binding\":\"ORDERS\"")
+    assert packet.contains("\"kind\":\"create\"")
+    assert packet.contains("\"id\":\"alpha-1\"")
+    assert packet.contains("\"params\":\"{\\\"order\\\":\\\"alpha\\\"}\"")
+    assert packet.contains("\"error\":0")
+
+    let default_create = wf.create()
+    let default_packet = workflow_packet(move default_create, 42)
+    assert default_packet.contains("\"id\":\"\"")
+    assert default_packet.contains("\"params\":\"{}\"")
+
+    let typed = wf.create_json(Order { id: "beta" }, .Some("beta-1"))
+    let typed_packet = workflow_packet(move typed, 42)
+    assert typed_packet.contains("\"id\":\"beta-1\"")
+    assert typed_packet.contains("\\\"id\\\":\\\"beta\\\"")
+
+    let fetched = workflow_packet(wf.get("gamma-1"), 42)
+    assert fetched.contains("\"kind\":\"get\"") && fetched.contains("\"id\":\"gamma-1\"")
+    let instance = wf.instance("delta-1")
+    assert instance.id() == "delta-1"
+    assert workflow_packet(instance.status(), 42).contains("\"kind\":\"status\"")
+    assert workflow_packet(instance.cancel(), 42).contains("\"kind\":\"cancel\"")
+
+    let restart = workflow_packet(instance.restart(), 42)
+    assert restart.contains("\"kind\":\"restart\"")
+    assert !restart.contains("from_name")
+    let from_finish = workflow_packet(instance.restart(WorkflowRestartOptions {
+        from: .Some(WorkflowRestartFrom { name: "finish", count: 2, kind: .Some(.Do) }),
+    }), 42)
+    assert from_finish.contains("\"from_name\":\"finish\"")
+    assert from_finish.contains("\"from_count\":2")
+    assert from_finish.contains("\"from_kind\":\"do\"")
+}
+
+@derive(std.Json)
+priv struct Order {
+    pub id: str,
+}
+
+test "workflow packets reject stale, invalid and oversized operations without leaking fields" {
+    let wf = test_workflow()
+    let stale = wf.create(WorkflowCreateOptions {
+        id: .Some("private-id"),
+        params: "{\"secret\":\"private-param\"}",
+    })
+    let stale_packet = workflow_packet(move stale, 43)
+    assert stale_packet == "{\"binding\":\"\",\"kind\":\"\",\"id\":\"\",\"params\":\"\",\"error\":15}"
+    assert !stale_packet.contains("private")
+
+    assert workflow_packet(wf.get(""), 42).contains("\"error\":8")
+    assert workflow_packet(wf.create(WorkflowCreateOptions { id: .Some(""), params: "{}" }), 42).contains("\"error\":0")
+    for bad_id in ["bad id", "-start", "a.b", "batch", "terminate", "terminateAll", "cf_0000000000000000000000000000000000000000000000000000000000000000"] {
+        let id_value = bad_id.clone()
+        let create = workflow_packet(wf.create(WorkflowCreateOptions { id: .Some(id_value.clone()), params: "{}" }), 42)
+        assert create.contains("\"error\":8") && create.contains("\"binding\":\"\"")
+        let get = workflow_packet(wf.get(id_value.clone()), 42)
+        assert get.contains("\"error\":8") && !get.contains("bad id")
+    }
+    let too_long_id = std.text.join(Vec.filled(101, "a"), "")
+    assert workflow_packet(wf.get(too_long_id), 42).contains("\"error\":8")
+    let valid_id = std.text.join(Vec.filled(100, "a"), "")
+    assert workflow_packet(wf.get(valid_id), 42).contains("\"error\":0")
+
+    for bad_params in ["", "not-json", "{", "null trailing"] {
+        let packet = workflow_packet(wf.create(WorkflowCreateOptions { params: bad_params.clone() }), 42)
+        assert packet.contains("\"error\":8") && packet.contains("\"params\":\"\"") && !packet.contains("trailing")
+    }
+    let big_param = std.text.join(Vec.filled(65536, "a"), "")
+    let oversized_params = "{\"x\":\"${big_param}\"}"
+    let oversize = workflow_packet(wf.create(WorkflowCreateOptions { params: oversized_params }), 42)
+    assert oversize.contains("\"error\":8") && !oversize.contains("aaaa")
+
+    let empty_binding = WorkflowOperation { invocation: 42, kind: "get", binding: "", id: "alpha", params: "" }
+    assert workflow_packet(empty_binding, 42).contains("\"error\":8")
+    let long_binding = std.text.join(Vec.filled(257, "A"), "")
+    let long_name = WorkflowOperation { invocation: 42, kind: "get", binding: long_binding, id: "alpha", params: "" }
+    let long_packet = workflow_packet(long_name, 42)
+    assert long_packet.contains("\"error\":8") && !long_packet.contains("AAAA")
+    let unknown = WorkflowOperation { invocation: 42, kind: "unknown", binding: "ORDERS", id: "alpha", params: "" }
+    assert workflow_packet(unknown, 42).contains("\"error\":8")
+
+    let instance = wf.instance("alpha-1")
+    assert workflow_packet(instance.restart(WorkflowRestartOptions {
+        from: .Some(WorkflowRestartFrom { name: "", count: 2 }),
+    }), 42).contains("\"error\":8")
+    assert workflow_packet(instance.restart(WorkflowRestartOptions {
+        from: .Some(WorkflowRestartFrom { name: "finish", count: 0 }),
+    }), 42).contains("\"error\":8")
+    let bad_step = std.text.join(Vec.filled(257, "s"), "")
+    assert workflow_packet(instance.restart(WorkflowRestartOptions {
+        from: .Some(WorkflowRestartFrom { name: bad_step, count: 1 }),
+    }), 42).contains("\"error\":8")
+    assert workflow_packet(instance.restart(WorkflowRestartOptions {
+        from: .Some(WorkflowRestartFrom { name: "finish", count: 1, kind: .Some(.Sleep) }),
+    }), 42).contains("\"from_kind\":\"sleep\"")
+    let bad_kind = WorkflowOperation {
+        invocation: 0, kind: "restart", binding: "ORDERS", id: "alpha-1", params: "",
+        from_name: "finish", from_count: .Some(1), from_kind: "bogus",
+    }
+    assert workflow_packet(bad_kind, 42).contains("\"error\":8")
+    let orphan_from = WorkflowOperation {
+        invocation: 0, kind: "restart", binding: "ORDERS", id: "alpha-1", params: "",
+        from_name: "", from_count: .Some(1),
+    }
+    assert workflow_packet(orphan_from, 42).contains("\"error\":8")
+}
+
+test "workflow action packets validate steps, retries, sleep and outputs" {
+    let state = Order { id: "alpha" }
+    let step = WorkflowDo {
+        name: "prepare",
+        input: "{\"order\":\"alpha\"}",
+        config: WorkflowStepConfig {
+            retries: .Some(WorkflowRetry { limit: 3, delay_ms: 25, backoff: .Linear }),
+            timeout_ms: .Some(5000),
+            sensitive: true,
+        },
+    }
+    let action: WorkflowAction<Order> = .Do(step, state)
+    let packet = workflow_action_packet(move action)
+    assert packet.contains("\"kind\":\"do\"")
+    assert packet.contains("\"name\":\"prepare\"")
+    assert packet.contains("\"state\":\"{\\\"id\\\":\\\"alpha\\\"}\"")
+    assert packet.contains("\"retries\":{\"limit\":3,\"delay\":25,\"backoff\":\"linear\"}")
+    assert packet.contains("\"timeout\":5000")
+    assert packet.contains("\"sensitive\":\"output\"")
+
+    let no_config: WorkflowAction<Order> = .Do(WorkflowDo { name: "echo", input: "{}" }, Order { id: "b" })
+    let minimal = workflow_action_packet(no_config)
+    assert minimal.contains("\"kind\":\"do\"") && minimal.contains("\"config\":{}")
+    assert !minimal.contains("\"retries\"") && !minimal.contains("\"timeout\"") && !minimal.contains("\"sensitive\"")
+
+    let sleep: WorkflowAction<Order> = .Sleep("pause", 250, Order { id: "c" })
+    let sleep_packet = workflow_action_packet(move sleep)
+    assert sleep_packet.contains("\"kind\":\"sleep\"") && sleep_packet.contains("\"duration_ms\":250")
+    assert sleep_packet.contains("\"name\":\"pause\"")
+
+    let done: WorkflowAction<Order> = .Complete("{\"ok\":true}")
+    assert workflow_action_packet(move done) == "{\"kind\":\"complete\",\"output\":\"{\\\"ok\\\":true}\",\"duration_ms\":0}"
+
+    let failed: WorkflowAction<Order> = .Fail("order rejected")
+    assert workflow_action_packet(move failed) == "{\"kind\":\"fail\",\"duration_ms\":0,\"message\":\"order rejected\"}"
+
+    // Invalid actions become bounded fatal packets with no leaked payload.
+    for bad_name in ["", std.text.join(Vec.filled(257, "n"), ""), "bad\nname"] {
+        let bad: WorkflowAction<Order> = .Do(WorkflowDo { name: bad_name.clone(), input: "{}" }, Order { id: "x" })
+        let reply = workflow_action_packet(move bad)
+        assert reply.contains("\"kind\":\"fail\"") && !reply.contains("bad\nname")
+    }
+    let bad_input: WorkflowAction<Order> = .Do(WorkflowDo { name: "step", input: "not-json" }, Order { id: "x" })
+    assert workflow_action_packet(move bad_input).contains("valid JSON")
+    let big_i = std.text.join(Vec.filled(65536, "i"), "")
+    let huge_input = "{\"x\":\"${big_i}\"}"
+    let bad_input_size: WorkflowAction<Order> = .Do(WorkflowDo { name: "step", input: huge_input }, Order { id: "x" })
+    let reply_size = workflow_action_packet(move bad_input_size)
+    assert reply_size.contains("\"kind\":\"fail\"") && !reply_size.contains("iiii")
+
+    let retry_limit: WorkflowAction<Order> = .Do(WorkflowDo {
+        name: "step", input: "{}",
+        config: WorkflowStepConfig { retries: .Some(WorkflowRetry { limit: 10001 }) },
+    }, Order { id: "x" })
+    assert workflow_action_packet(move retry_limit).contains("retry limit")
+    let timeout_zero: WorkflowAction<Order> = .Do(WorkflowDo {
+        name: "step", input: "{}", config: WorkflowStepConfig { timeout_ms: .Some(0) },
+    }, Order { id: "x" })
+    assert workflow_action_packet(move timeout_zero).contains("timeout")
+    let timeout_large: WorkflowAction<Order> = .Do(WorkflowDo {
+        name: "step", input: "{}", config: WorkflowStepConfig { timeout_ms: .Some(157680000001) },
+    }, Order { id: "x" })
+    assert workflow_action_packet(move timeout_large).contains("timeout")
+
+    for bad_sleep in [0u64, 157680000001u64] {
+        let sleep_bad: WorkflowAction<Order> = .Sleep("pause", bad_sleep, Order { id: "x" })
+        assert workflow_action_packet(move sleep_bad).contains("duration")
+    }
+    let sleep_name: WorkflowAction<Order> = .Sleep("", 10, Order { id: "x" })
+    assert workflow_action_packet(move sleep_name).contains("sleep name")
+
+    let bad_complete: WorkflowAction<Order> = .Complete("not-json")
+    assert workflow_action_packet(move bad_complete).contains("valid JSON")
+    let big_o = std.text.join(Vec.filled(65536, "o"), "")
+    let big_output = "{\"x\":\"${big_o}\"}"
+    let big_complete: WorkflowAction<Order> = .Complete(big_output)
+    assert workflow_action_packet(move big_complete).contains("64 KiB")
+
+    let big_state = BigWorkflowState { text: std.text.join(Vec.filled(65541, "s"), "") }
+    let state_action: WorkflowAction<BigWorkflowState> = .Do(WorkflowDo { name: "step", input: "{}" }, big_state)
+    let state_packet = workflow_action_packet(move state_action)
+    assert state_packet.contains("\"kind\":\"fail\"") && state_packet.contains("state exceeds 64 KiB") && !state_packet.contains("ssss")
+    let long_message: WorkflowAction<Order> = .Fail(std.text.join(Vec.filled(1025, "m"), ""))
+    let message_packet = workflow_action_packet(move long_message)
+    assert message_packet.contains("failure message exceeds 1 KiB") && !message_packet.contains("mmmm")
+}
+
+test "workflow results decode statuses, outputs and errors" {
+    assert workflow_result(3, b"") is .Cancelled
+    assert workflow_result(4, b"") is .Restarted
+    assert workflow_result(7, b"") is .Error(.LimitExceeded)
+    assert workflow_result(8, b"") is .Error(.Invalid)
+    assert workflow_result(9, b"") is .Error(.Unavailable)
+    assert workflow_result(12, b"") is .Error(.MissingBinding)
+    assert workflow_result(13, b"") is .Error(.WrongBinding)
+    assert workflow_result(15, b"") is .Error(.Scope)
+    assert workflow_result(16, b"") is .Error(.NotFound)
+    assert workflow_result(17, b"") is .Error(.AlreadyExists)
+    assert workflow_result(18, b"") is .Error(.Conflict)
+    assert workflow_result(99, b"") is .Error(.Unavailable)
+
+    match workflow_result(0, std.bytes.of_str("{\"binding\":\"ORDERS\",\"id\":\"alpha-1\"}")) {
+        .Created(instance) => assert instance.id() == "alpha-1",
+        _ => assert false,
+    }
+    match workflow_result(1, std.bytes.of_str("{\"binding\":\"ORDERS\",\"id\":\"beta-1\"}")) {
+        .Instance(instance) => assert instance.id() == "beta-1",
+        _ => assert false,
+    }
+    assert workflow_result(0, std.bytes.of_str("{\"binding\":\"\",\"id\":\"alpha\"}")) is .Error(.Invalid)
+    assert workflow_result(1, std.bytes.of_str("not-json")) is .Error(.Invalid)
+
+    for pair in [
+        ("queued", "queued"),
+        ("running", "running"),
+        ("paused", "paused"),
+        ("errored", "errored"),
+        ("terminated", "terminated"),
+        ("complete", "complete"),
+        ("waiting", "waiting"),
+        ("waitingForPause", "waitingForPause"),
+        ("rollingBack", "rollingBack"),
+        ("anything", "unknown"),
+    ] {
+        let info = std.json.encode(WorkflowStatusWire {
+            state: pair.0.clone(),
+            error_name: "E",
+            error_message: "M",
+            output_json: .Some("{\"count\":2}"),
+        })
+        match workflow_result(2, std.bytes.of_str(info)) {
+            .Status(status) => {
+                assert status.state.to_text() == pair.1
+                assert status.error_name == "E" && status.error_message == "M"
+                let .Ok(output) = try status.output<WorkflowOutput>() else { assert false; return }
+                let .Some(output) = output else { assert false; return }
+                assert output.count == 2
+            },
+            _ => assert false,
+        }
+    }
+    let no_output = std.json.encode(WorkflowStatusWire { state: "running" })
+    match workflow_result(2, std.bytes.of_str(no_output)) {
+        .Status(status) => {
+            assert status.output_json is .None
+            let .Ok(value) = try status.output<WorkflowOutput>() else { assert false; return }
+            assert value is .None
+        },
+        _ => assert false,
+    }
+    let bad_output = std.json.encode(WorkflowStatusWire { state: "complete", output_json: .Some("bad") })
+    assert workflow_result(2, std.bytes.of_str(bad_output)) is .Error(.Invalid)
+    let long_error = std.text.join(Vec.filled(1025, "e"), "")
+    let bad_error = std.json.encode(WorkflowStatusWire { state: "errored", error_name: long_error })
+    assert workflow_result(2, std.bytes.of_str(bad_error)) is .Error(.Invalid)
+}
+
+@derive(std.Json)
+priv struct WorkflowOutput {
+    pub count: u64,
+}
+
+@derive(std.Json)
+priv struct RunParams {
+    pub name: str,
+}
+
+test "workflow run events decode typed payloads and events include send email" {
+    let event = WorkflowRunEvent {
+        payload_json: "{\"name\":\"alpha\"}",
+        timestamp_ms: 1234,
+        instance_id: "alpha-1",
+        workflow_name: "orders",
+        cron: .Some("*/5 * * * *"),
+        scheduled_time_ms: .Some(5678),
+    }
+    let .Ok(params) = try event.payload<RunParams>() else { assert false; return }
+    assert params.name == "alpha"
+    let invalid = WorkflowRunEvent {
+        payload_json: "not-json",
+        timestamp_ms: 0,
+        instance_id: "id",
+        workflow_name: "orders",
+    }
+    assert (try invalid.payload<RunParams>()).is_err()
+
+    assert workflow_json_valid("null") && workflow_json_valid("[]") && workflow_json_valid("[1,\"x\"]")
+    assert !workflow_json_valid("") && !workflow_json_valid("{")
+
+    let workflow_event: WorkflowEvent = .Workflow(workflow_result(3, b""))
+    match move workflow_event {
+        .Workflow(result) => assert result is .Cancelled,
+        _ => assert false,
+    }
+    let mail_event: WorkflowEvent = .SendEmail(.Accepted)
+    match move mail_event {
+        .SendEmail(result) => assert result is .Accepted,
+        _ => assert false,
+    }
+    let rate_event: WorkflowEvent = .RateLimit(.Denied)
+    match move rate_event {
+        .RateLimit(result) => assert result is .Denied,
+        _ => assert false,
+    }
+
+    let wf = test_workflow()
+    let step: Step<Order> = .Workflow(wf.get("alpha-1"), Order { id: "alpha" })
+    match move step {
+        .Pending(pending) => match pending.operation {
+            .Workflow(_) => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "workflow status helpers map text and restart kinds" {
+    assert WorkflowState.Queued.to_text() == "queued"
+    assert WorkflowState.WaitingForPause.to_text() == "waitingForPause"
+    assert WorkflowState.Unknown.to_text() == "unknown"
+    assert WorkflowRestartKind.Do.to_text() == "do"
+    assert WorkflowRestartKind.Sleep.to_text() == "sleep"
+    assert WorkflowRestartKind.WaitForEvent.to_text() == "waitForEvent"
+}

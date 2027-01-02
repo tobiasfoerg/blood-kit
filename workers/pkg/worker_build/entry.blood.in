@@ -283,6 +283,8 @@ BODY_SELECTOR
 
 CACHE_HANDLER
 
+WORKFLOW_HANDLER
+
 priv fn delivery_done(mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
     length = 0
     init_length = 0

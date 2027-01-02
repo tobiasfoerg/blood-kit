@@ -77,6 +77,7 @@ resume signature to select host calls.
 | `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../examples/send-email/README.md)         |
 | `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../examples/events/README.md)                 |
 | `worker.AiEvent`           | `.Ai`               | [AI and Vectorize](../examples/ai-vectorize/README.md) |
+| `worker.WorkflowEvent`     | `.Workflow`         | [Workflows](../examples/workflows/README.md)           |
 
 For [non-HTTP callbacks](EVENTS.md) return `.Done` or `.Fail` after the last
 operation. The same module can serve Fetch and receive other events.
@@ -91,14 +92,14 @@ in `fetch_resume` alongside other events. Use typed JSON state within the same
 
 ### SDK limits
 
-| Boundary                          | Limit and consequence                                                                                              |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Fetch, Cache and storage combined | 16 operations per invocation. Reply on the limit error; another attempt fails.                                     |
-| Typed continuation state          | 64 KiB encoded per turn. Oversize state cannot resume (500).                                                       |
-| Buffered bodies                   | 4 MiB each. Oversize incoming uploads return 413; oversize buffered replies on typed resume/body paths return 500. |
-| Incoming buffer reservations      | 16 MiB shared per runtime instance; exhaustion returns 503.                                                        |
-| Typed HTTP metadata               | 128 KiB for the incoming head plus `cf` (431), each command and buffered response metadata.                        |
-| Storage                           | 4 MiB per buffered payload or encoded result. JSON escaping, arrays of BLOB bytes and metadata count.              |
+| Boundary                          | Limit and consequence                                                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Fetch, Cache and storage combined | 16 operations per invocation. Reply on the limit error; another attempt fails.                                                        |
+| Typed continuation state          | 64 KiB encoded per turn. Oversize state cannot resume (500). Also Workflow state, step input/result, workflow output and run payload. |
+| Buffered bodies                   | 4 MiB each. Oversize incoming uploads return 413; oversize buffered replies on typed resume/body paths return 500.                    |
+| Incoming buffer reservations      | 16 MiB shared per runtime instance; exhaustion returns 503.                                                                           |
+| Typed HTTP metadata               | 128 KiB for the incoming head plus `cf` (431), each command and buffered response metadata.                                           |
+| Storage                           | 4 MiB per buffered payload or encoded result. JSON escaping, arrays of BLOB bytes and metadata count.                                 |
 
 Ordinary buffered uploads and `BodyPlan.Buffer` release their staging buffers
 after synchronous handoff, on early exit, or when the host signals abort.
@@ -486,6 +487,61 @@ uses `ai` or `vectorize`, give it a stable alias in `bindings.aliases.jsonc`;
 `Vars` and `Secrets` accessors may still use those names. Regenerate affected
 accessors with `blood run worker_build -- types` and rebuild with the same
 configuration.
+},
+
+### Workflows
+
+Exhaustive matches on `worker.Step` must handle `.Value`, `.Retry` and
+`.Fatal`. Return these variants only from Workflow step callbacks.
+
+A Wrangler `workflows` entry generates a typed `worker.Workflow` accessor such
+as `env.ORDERS()` and a generated `WorkflowEntrypoint` class extending
+`cloudflare:workers` for the declared `class_name`. The builder requires the
+module callbacks described in the [builder guide](../worker_build/README.md#declared-workflows)
+and supports one local Workflow entry per build.
+
+Use `Workflow.create(options)` with
+`WorkflowCreateOptions { id, params }` (`params` is JSON text), or
+`Workflow.create_json<T>(value, id)` for typed parameters. Return
+`Step.Workflow(env.ORDERS().create(options), state)` and resume on
+`worker.WorkflowEvent`; `.Workflow(result)` contains `.Created(instance)`,
+`.Instance(instance)`, `.Status(status)`, `.Cancelled`, `.Restarted` or
+`.Error(workflowError)`. `Workflow.get(id)` checks existence and returns an
+instance handle. `Workflow.instance(id)` builds a pure reference for a later
+status, cancel or restart call without a lookup step. Instances expose
+`status()`, `cancel()` and `restart()`; `restart(WorkflowRestartOptions { from })`
+preserves cached results for steps before the named step (full `restart()`
+re-executes all steps). Reacquire bindings from `ctx.env()` after every wait
+and keep only instance IDs or JSON values in continuation state.
+
+`WorkflowStatus` provides a typed `WorkflowState`, bounded `error_name` and
+`error_message`, and `output_json`; decode typed output with `status.output<T>()`.
+Errors are categorized as `Invalid`, `NotFound`, `AlreadyExists`, `Conflict`,
+`LimitExceeded`, `MissingBinding`, `WrongBinding`, `Scope` or `Unavailable`.
+Rejected SDK packets, host exceptions and malformed results are not echoed.
+
+The SDK bounds workflow JSON text (state, step input, step result, workflow
+output and run payload) at 64 KiB, names and IDs as listed in the
+[example limits](../examples/workflows/README.md#limits-and-serialization), and
+retry/timeout/sleep values conservatively. `.Do` actions use the real platform
+`step.do(name, config, callback)` with retries, backoff and timeout, and
+`.Sleep` uses real `step.sleep`; step bodies run `workflow_step` and can continue asynchronous
+bindings through `workflow_step_resume`. A fatal `Step.Fatal` becomes
+`NonRetryableError`; `Step.Retry` throws an ordinary error so the platform
+enforces the configured retry policy. Completed step results are persisted by
+the Workflow engine and replayed without re-invoking completed step callbacks.
+Local Wrangler implements step, retry, sleep, cancel, restart and history
+persistence for inspection, but the engine is a simulation; see the
+[local simulation limits and restart proofs](../examples/workflows/README.md#verification-and-local-limits).
+
+**Migration:** exhaustive matches on `worker.Operation` must add
+`.Workflow(action)`. Existing resume event types are unchanged; use
+`worker.WorkflowEvent` (which includes every `AiEvent` result and adds
+`.Workflow`) for Workflow binding calls and asynchronous workflow step bodies.
+A binding named `workflow`, or an alias mapped to `workflow`, is rejected; give
+it a stable alias in `bindings.aliases.jsonc`. Regenerate affected accessors
+with `blood run worker_build -- types` and rebuild with the same `--config` and
+`--env`.
 
 ### Durable Object namespaces
 

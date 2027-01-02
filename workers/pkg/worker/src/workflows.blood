@@ -1,0 +1,654 @@
+namespace worker
+
+/// A Cloudflare Workflows binding scoped to the current invocation.
+/// Reacquire it from `ctx.env()` after every wait.
+pub struct Workflow {
+    priv target: BindingRef,
+}
+
+pub fn Env.workflow(env: Env, name: str) -> Workflow {
+    Workflow { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// Creation options for a Workflow instance. `params` is a JSON text value;
+/// prefer `Workflow.create_json` for typed parameters.
+pub struct WorkflowCreateOptions {
+    pub id: Option<str> = .None,
+    pub params: str = "{}",
+}
+
+pub fn WorkflowCreateOptions.with_id(options: WorkflowCreateOptions, id: str) -> WorkflowCreateOptions {
+    WorkflowCreateOptions { id: .Some(id.clone()), params: options.params.clone() }
+}
+
+/// A pure instance reference. Reconstruct it with `Workflow.instance` after a
+/// wait or keep only its ID string in continuation state.
+@derive(std.Json)
+pub struct WorkflowInstance {
+    priv binding: str,
+    priv id: str,
+}
+
+pub fn WorkflowInstance.id(instance: WorkflowInstance) -> str { instance.id.clone() }
+
+pub struct WorkflowOperation {
+    priv invocation: u64,
+    priv kind: str,
+    priv binding: str,
+    priv id: str,
+    priv params: str,
+    priv from_name: str = "",
+    priv from_count: Option<u32> = .None,
+    priv from_kind: str = "",
+}
+
+@derive(Copy)
+pub enum WorkflowRestartKind {
+    Do,
+    Sleep,
+    WaitForEvent,
+}
+
+pub fn WorkflowRestartKind.to_text(kind: WorkflowRestartKind) -> str {
+    match kind {
+        .Do => "do",
+        .Sleep => "sleep",
+        .WaitForEvent => "waitForEvent",
+    }
+}
+
+/// Restart from a named step, preserving cached results for earlier steps.
+pub struct WorkflowRestartFrom {
+    pub name: str,
+    pub count: u32 = 1,
+    pub kind: Option<WorkflowRestartKind> = .None,
+}
+
+pub struct WorkflowRestartOptions {
+    pub from: Option<WorkflowRestartFrom> = .None,
+}
+
+/// Stage a typed Workflow instance creation. Return
+/// `Step.Workflow(env.ORDERS().create(options), state)` and match
+/// `.Workflow(result)` on `worker.WorkflowEvent`.
+pub fn Workflow.create(wf: Workflow, options: WorkflowCreateOptions = WorkflowCreateOptions {}) -> WorkflowOperation {
+    let id = match options.id {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    WorkflowOperation {
+        invocation: wf.target.invocation,
+        kind: "create",
+        binding: wf.target.name.clone(),
+        id,
+        params: options.params.clone(),
+    }
+}
+
+/// Encode `value` as the instance parameters and stage creation.
+pub fn Workflow.create_json<T: std.Json>(wf: Workflow, value: T, id: Option<str> = .None) -> WorkflowOperation {
+    wf.create(WorkflowCreateOptions { id: id.clone(), params: std.json.encode(value) })
+}
+
+/// Look up an existing instance. The host validates that it exists; the
+/// resumed `.Instance` handle can issue `.status`, `.cancel` and `.restart`.
+pub fn Workflow.get(wf: Workflow, id: str) -> WorkflowOperation {
+    WorkflowOperation {
+        invocation: wf.target.invocation,
+        kind: "get",
+        binding: wf.target.name.clone(),
+        id: id.clone(),
+        params: "",
+    }
+}
+
+/// Construct a pure instance reference without checking existence.
+pub fn Workflow.instance(wf: Workflow, id: str) -> WorkflowInstance {
+    WorkflowInstance { binding: wf.target.name.clone(), id: id.clone() }
+}
+
+/// Stage an instance status lookup. Combine with `Workflow.get` or construct
+/// the reference with `Workflow.instance`.
+pub fn WorkflowInstance.status(instance: WorkflowInstance) -> WorkflowOperation {
+    WorkflowOperation {
+        invocation: 0,
+        kind: "status",
+        binding: instance.binding.clone(),
+        id: instance.id.clone(),
+        params: "",
+    }
+}
+
+/// Terminate the instance. Terminal instances fail with `.Conflict`.
+pub fn WorkflowInstance.cancel(instance: WorkflowInstance) -> WorkflowOperation {
+    WorkflowOperation {
+        invocation: 0,
+        kind: "cancel",
+        binding: instance.binding.clone(),
+        id: instance.id.clone(),
+        params: "",
+    }
+}
+
+/// Restart the instance. Without options every step re-executes; with
+/// `options.from`, earlier cached step results are preserved and replayed.
+pub fn WorkflowInstance.restart(instance: WorkflowInstance, options: WorkflowRestartOptions = WorkflowRestartOptions {}) -> WorkflowOperation {
+    let from_name = ""
+    let from_count: Option<u32> = .None
+    let from_kind = ""
+    match options.from {
+        .None => (),
+        .Some(from) => {
+            from_name = from.name.clone()
+            from_count = .Some(from.count)
+            match from.kind {
+                .None => (),
+                .Some(kind) => { from_kind = kind.to_text() }
+            }
+        },
+    }
+    WorkflowOperation {
+        invocation: 0,
+        kind: "restart",
+        binding: instance.binding.clone(),
+        id: instance.id.clone(),
+        params: "",
+        from_name,
+        from_count,
+        from_kind,
+    }
+}
+
+@derive(Copy)
+pub enum WorkflowError {
+    /// A binding name, instance ID, option or host value was invalid.
+    Invalid,
+    /// The named workflow instance does not exist.
+    NotFound,
+    /// An instance with the requested ID already exists.
+    AlreadyExists,
+    /// The instance is in a terminal or otherwise conflicting state.
+    Conflict,
+    /// A workflow command, result or output exceeded SDK limits.
+    LimitExceeded,
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or has no workflow methods.
+    WrongBinding,
+    /// The handle or operation belongs to a stale invocation.
+    Scope,
+    /// The Workflow service failed without a more specific category.
+    Unavailable,
+}
+
+@derive(Copy)
+pub enum WorkflowState {
+    Queued,
+    Running,
+    Paused,
+    Errored,
+    Terminated,
+    Complete,
+    Waiting,
+    WaitingForPause,
+    RollingBack,
+    Unknown,
+}
+
+pub fn WorkflowState.to_text(state: WorkflowState) -> str {
+    match state {
+        .Queued => "queued",
+        .Running => "running",
+        .Paused => "paused",
+        .Errored => "errored",
+        .Terminated => "terminated",
+        .Complete => "complete",
+        .Waiting => "waiting",
+        .WaitingForPause => "waitingForPause",
+        .RollingBack => "rollingBack",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn workflow_state_from_text(value: str) -> WorkflowState {
+    match value {
+        "queued" => .Queued,
+        "running" => .Running,
+        "paused" => .Paused,
+        "errored" => .Errored,
+        "terminated" => .Terminated,
+        "complete" => .Complete,
+        "waiting" => .Waiting,
+        "waitingForPause" => .WaitingForPause,
+        "rollingBack" => .RollingBack,
+        _ => .Unknown,
+    }
+}
+
+/// Typed status returned by `WorkflowInstance.status`. `output_json` contains
+/// the serialized workflow output when present; use `output<T>` to decode it.
+pub struct WorkflowStatus {
+    pub state: WorkflowState,
+    pub error_name: str,
+    pub error_message: str,
+    pub output_json: Option<str>,
+}
+
+pub fn WorkflowStatus.output<T: std.Json>(status: WorkflowStatus) -> Option<T> fails { std.json.Bad } {
+    let .Some(raw) = status.output_json else { return .None }
+    .Some(std.json.decode<T>(raw)?)
+}
+
+pub enum WorkflowResult {
+    Created(WorkflowInstance),
+    Instance(WorkflowInstance),
+    Status(WorkflowStatus),
+    Cancelled,
+    Restarted,
+    Error(WorkflowError),
+}
+
+/// Opt in to Workflow binding results without changing earlier resume events.
+/// It includes every `AiEvent` result and adds `.Workflow`.
+pub enum WorkflowEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+    RateLimit(RateLimitResult),
+    SendEmail(SendEmailResult),
+    QueueMetrics(QueueMetricsResult),
+    Ai(AiResult),
+    Workflow(WorkflowResult),
+}
+
+priv const WORKFLOW_JSON_LIMIT: u64 = 65536
+priv const WORKFLOW_MESSAGE_LIMIT: u64 = 1024
+priv const WORKFLOW_NAME_LIMIT: u64 = 256
+priv const WORKFLOW_ID_LIMIT: u64 = 100
+priv const WORKFLOW_DURATION_LIMIT: u64 = 157680000000
+priv const WORKFLOW_RETRY_LIMIT: u32 = 10000
+
+@derive(std.Json)
+priv struct WorkflowCommand {
+    binding: str,
+    kind: str,
+    id: str,
+    params: str,
+    @std.Json(omit_empty: true) from_name: str = "",
+    @std.Json(omit_empty: true) from_count: Option<u32> = .None,
+    @std.Json(omit_empty: true) from_kind: str = "",
+    error: u32 = 0,
+}
+
+@derive(std.Json)
+priv struct WorkflowInstanceWire {
+    binding: str,
+    id: str,
+}
+
+@derive(std.Json)
+priv struct WorkflowStatusWire {
+    state: str,
+    error_name: str = "",
+    error_message: str = "",
+    output_json: Option<str> = .None,
+}
+
+/// Input delivered to a declared WorkflowEntrypoint's `run` callback.
+@derive(std.Json)
+pub struct WorkflowRunEvent {
+    pub payload_json: str,
+    pub timestamp_ms: i64,
+    pub instance_id: str,
+    pub workflow_name: str,
+    pub cron: Option<str> = .None,
+    pub scheduled_time_ms: Option<i64> = .None,
+}
+
+pub fn WorkflowRunEvent.payload<T: std.Json>(event: WorkflowRunEvent) -> T fails { std.json.Bad } {
+    std.json.decode<T>(event.payload_json)?
+}
+
+@derive(Copy)
+pub enum WorkflowBackoff { Constant, Linear, Exponential }
+
+pub fn WorkflowBackoff.to_text(backoff: WorkflowBackoff) -> str {
+    match backoff {
+        .Constant => "constant",
+        .Linear => "linear",
+        .Exponential => "exponential",
+    }
+}
+
+@derive(Copy)
+pub struct WorkflowRetry {
+    pub limit: u32 = 5,
+    pub delay_ms: u32 = 1000,
+    pub backoff: WorkflowBackoff = .Exponential,
+}
+
+@derive(Copy)
+pub struct WorkflowStepConfig {
+    pub retries: Option<WorkflowRetry> = .None,
+    pub timeout_ms: Option<u64> = .None,
+    pub sensitive: bool = false,
+}
+
+pub struct WorkflowDo {
+    pub name: str,
+    pub input: str,
+    pub config: WorkflowStepConfig = WorkflowStepConfig {},
+}
+
+pub struct WorkflowSleep {
+    pub name: str,
+    pub duration_ms: u64,
+}
+
+pub enum WorkflowActionOperation {
+    Do(WorkflowDo),
+    Sleep(WorkflowSleep),
+}
+
+pub struct WorkflowPending<S> {
+    pub operation: WorkflowActionOperation,
+    pub state: S,
+}
+
+/// One durable Workflow orchestration decision. `Do` runs a step callback
+/// through the platform's `step.do`; `Sleep` uses `step.sleep`; `Complete`
+/// returns the serialized JSON output; `Fail` errors the instance immediately.
+pub enum WorkflowAction<S> {
+    Complete(str),
+    Fail(str),
+    Pending(WorkflowPending<S>),
+}
+
+pub fn WorkflowAction.Do<S>(move step: WorkflowDo, move state: S) -> WorkflowAction<S> {
+    .Pending(WorkflowPending { operation: .Do(move step), state: move state })
+}
+
+pub fn WorkflowAction.Sleep<S>(name: str, duration_ms: u64, move state: S) -> WorkflowAction<S> {
+    .Pending(WorkflowPending { operation: .Sleep(WorkflowSleep { name: name.clone(), duration_ms }), state: move state })
+}
+
+/// Callback context for one Workflow step attempt. `attempt` starts at 1.
+@derive(std.Json)
+pub struct WorkflowStepInput {
+    pub name: str,
+    pub input: str,
+    pub attempt: u32,
+    pub step_count: u32,
+}
+
+pub enum WorkflowStepOutcome {
+    Do(str),
+    Sleep,
+}
+
+@derive(std.Json)
+priv struct WorkflowRetryWire {
+    limit: u32,
+    delay: u32,
+    backoff: str,
+}
+
+@derive(std.Json)
+priv struct WorkflowConfigWire {
+    @std.Json(omit_empty: true) retries: Option<WorkflowRetryWire> = .None,
+    @std.Json(omit_empty: true) timeout: Option<u64> = .None,
+    @std.Json(omit_empty: true) sensitive: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct WorkflowActionWire {
+    kind: str,
+    @std.Json(omit_empty: true) name: str = "",
+    @std.Json(omit_empty: true) input: str = "",
+    @std.Json(omit_empty: true) output: str = "",
+    @std.Json(omit_empty: true) state: str = "",
+    @std.Json(omit_empty: true) config: Option<WorkflowConfigWire> = .None,
+    duration_ms: u64 = 0,
+    @std.Json(omit_empty: true) message: str = "",
+}
+
+priv fn workflow_id_ascii_first(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn workflow_id_ascii_rest(b: u8) -> bool {
+    workflow_id_ascii_first(b) || b == '-'
+}
+
+priv fn workflow_instance_id_valid(value: str) -> bool {
+    if value.is_empty() || value.len > WORKFLOW_ID_LIMIT { return false }
+    if !workflow_id_ascii_first(value.byte(0)) { return false }
+    for i in 1..value.len {
+        if !workflow_id_ascii_rest(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn workflow_instance_id_reserved(value: str) -> bool {
+    if value == "batch" || value == "terminate" || value == "terminateAll" { return true }
+    if !value.starts_with("cf_") || value.len != 67 { return false }
+    for i in 3..value.len {
+        let b = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn workflow_json_valid(value: str) -> bool {
+    if value.len > WORKFLOW_JSON_LIMIT { return false }
+    let .Ok(_) = try std.json.Doc.parse_bytes(std.bytes.of_str(value)) else { return false }
+    true
+}
+
+priv fn workflow_step_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len > WORKFLOW_NAME_LIMIT { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn workflow_fail_wire(message: str) -> str {
+    std.json.encode(WorkflowActionWire { kind: "fail", message: message.clone() })
+}
+
+pub fn workflow_fail_packet(message: str) -> str {
+    workflow_fail_wire(message)
+}
+
+/// Validate and encode a Workflow orchestration action for the generated
+/// WorkflowEntrypoint adapter. Invalid actions become a fatal fail packet.
+pub fn workflow_action_packet<S: std.Json>(move action: WorkflowAction<S>) -> str {
+    match move action {
+        .Fail(message) => {
+            if message.len > WORKFLOW_MESSAGE_LIMIT {
+                return workflow_fail_wire("Workflow failure message exceeds 1 KiB")
+            }
+            workflow_fail_wire(message)
+        },
+        .Complete(output) => {
+            if !workflow_json_valid(output) {
+                return workflow_fail_wire("Workflow output must be valid JSON within 64 KiB")
+            }
+            std.json.encode(WorkflowActionWire { kind: "complete", output: move output })
+        },
+        .Pending(task) => {
+            let WorkflowPending { operation, state: pending_state } = move task
+            let state = std.json.encode(pending_state)
+            if state.len > WORKFLOW_JSON_LIMIT {
+                return workflow_fail_wire("Workflow continuation state exceeds 64 KiB")
+            }
+            match operation {
+                .Do(step) => {
+                    if !workflow_step_name_valid(step.name) {
+                        return workflow_fail_wire("Workflow step name is invalid")
+                    }
+                    if !workflow_json_valid(step.input) {
+                        return workflow_fail_wire("Workflow step input must be valid JSON within 64 KiB")
+                    }
+                    let retries: Option<WorkflowRetryWire> = match step.config.retries {
+                        .None => .None,
+                        .Some(retry) if retry.limit > WORKFLOW_RETRY_LIMIT => {
+                            return workflow_fail_wire("Workflow step retry limit must be at most 10000")
+                        },
+                        .Some(retry) => .Some(WorkflowRetryWire {
+                            limit: retry.limit,
+                            delay: retry.delay_ms,
+                            backoff: retry.backoff.to_text(),
+                        }),
+                    }
+                    let timeout: Option<u64> = match step.config.timeout_ms {
+                        .None => .None,
+                        .Some(ms) if ms == 0 || ms > WORKFLOW_DURATION_LIMIT => {
+                            return workflow_fail_wire("Workflow step timeout is out of range")
+                        },
+                        .Some(ms) => .Some(ms),
+                    }
+                    let sensitive: Option<str> = if step.config.sensitive { .Some("output") } else { .None }
+                    std.json.encode(WorkflowActionWire {
+                        kind: "do",
+                        name: move step.name,
+                        input: move step.input,
+                        state: move state,
+                        config: .Some(WorkflowConfigWire { retries, timeout, sensitive }),
+                    })
+                },
+                .Sleep(sleep) => {
+                    if !workflow_step_name_valid(sleep.name) {
+                        return workflow_fail_wire("Workflow sleep name is invalid")
+                    }
+                    if sleep.duration_ms == 0 || sleep.duration_ms > WORKFLOW_DURATION_LIMIT {
+                        return workflow_fail_wire("Workflow sleep duration is out of range")
+                    }
+                    std.json.encode(WorkflowActionWire {
+                        kind: "sleep",
+                        name: move sleep.name,
+                        state: move state,
+                        duration_ms: sleep.duration_ms,
+                    })
+                },
+            }
+        },
+    }
+}
+
+/// Validate and encode one typed Workflow binding operation. Rejected packets
+/// omit the binding name, instance ID, parameters and any error detail.
+pub fn workflow_packet(move op: WorkflowOperation, invocation: u64) -> str {
+    let code: u32 = if op.binding.is_empty() || op.binding.len > 256 {
+        8
+    } else if (op.kind == "create" || op.kind == "get") && op.invocation != invocation {
+        15
+    } else if op.kind == "create" {
+        if op.id.is_empty() {
+            if op.params.len > WORKFLOW_JSON_LIMIT || !workflow_json_valid(op.params) { 8 }
+            else { 0 }
+        } else if !workflow_instance_id_valid(op.id) || workflow_instance_id_reserved(op.id) {
+            8
+        } else if op.params.len > WORKFLOW_JSON_LIMIT || !workflow_json_valid(op.params) {
+            8
+        } else { 0 }
+    } else if op.kind == "get" || op.kind == "status" || op.kind == "cancel" || op.kind == "restart" {
+        if !workflow_instance_id_valid(op.id) || workflow_instance_id_reserved(op.id) {
+            8
+        } else if op.kind == "restart" && !op.from_name.is_empty() && !workflow_step_name_valid(op.from_name) {
+            8
+        } else if op.kind == "restart" && !op.from_name.is_empty() && (op.from_count ?? 1) == 0 {
+            8
+        } else if op.kind == "restart" && !op.from_name.is_empty() && !op.from_kind.is_empty() &&
+            op.from_kind != "do" && op.from_kind != "sleep" && op.from_kind != "waitForEvent" {
+            8
+        } else if op.kind == "restart" && op.from_name.is_empty() && (op.from_count is .Some(_) || !op.from_kind.is_empty()) {
+            8
+        } else { 0 }
+    } else {
+        8
+    }
+    if code != 0 {
+        return std.json.encode(WorkflowCommand { binding: "", kind: "", id: "", params: "", error: code })
+    }
+    if op.kind == "create" && op.id.is_empty() {
+        return std.json.encode(WorkflowCommand {
+            binding: move op.binding,
+            kind: move op.kind,
+            id: "",
+            params: move op.params,
+        })
+    }
+    if op.kind == "restart" {
+        return std.json.encode(WorkflowCommand {
+            binding: move op.binding,
+            kind: move op.kind,
+            id: move op.id,
+            params: "",
+            from_name: move op.from_name,
+            from_count: op.from_count,
+            from_kind: move op.from_kind,
+        })
+    }
+    std.json.encode(WorkflowCommand {
+        binding: move op.binding,
+        kind: move op.kind,
+        id: move op.id,
+        params: move op.params,
+    })
+}
+
+pub fn workflow_result(code: u32, info: [u8]) -> WorkflowResult {
+    match code {
+        0 => {
+            let .Ok(wire) = try std.json.decode_bytes<WorkflowInstanceWire>(info) else { return .Error(.Invalid) }
+            if wire.binding.is_empty() || wire.binding.len > 256 || !workflow_instance_id_valid(wire.id) {
+                return .Error(.Invalid)
+            }
+            .Created(WorkflowInstance { binding: wire.binding.clone(), id: wire.id.clone() })
+        },
+        1 => {
+            let .Ok(wire) = try std.json.decode_bytes<WorkflowInstanceWire>(info) else { return .Error(.Invalid) }
+            if wire.binding.is_empty() || wire.binding.len > 256 || !workflow_instance_id_valid(wire.id) {
+                return .Error(.Invalid)
+            }
+            .Instance(WorkflowInstance { binding: wire.binding.clone(), id: wire.id.clone() })
+        },
+        2 => {
+            let .Ok(wire) = try std.json.decode_bytes<WorkflowStatusWire>(info) else { return .Error(.Invalid) }
+            if wire.error_name.len > WORKFLOW_MESSAGE_LIMIT || wire.error_message.len > WORKFLOW_MESSAGE_LIMIT {
+                return .Error(.Invalid)
+            }
+            if wire.output_json is .Some(raw) && !workflow_json_valid(raw) {
+                return .Error(.Invalid)
+            }
+            .Status(WorkflowStatus {
+                state: workflow_state_from_text(wire.state),
+                error_name: wire.error_name,
+                error_message: wire.error_message,
+                output_json: wire.output_json,
+            })
+        },
+        3 => .Cancelled,
+        4 => .Restarted,
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        9 => .Error(.Unavailable),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        16 => .Error(.NotFound),
+        17 => .Error(.AlreadyExists),
+        18 => .Error(.Conflict),
+        _ => .Error(.Unavailable),
+    }
+}

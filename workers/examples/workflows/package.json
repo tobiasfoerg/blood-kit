@@ -1,0 +1,11 @@
+{
+  "name": "workflows",
+  "private": true,
+  "scripts": {
+    "build": "blood run worker_build -- workflows_demo.fetch --typed --strict",
+    "dev": "wrangler dev --local --ip 127.0.0.1"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

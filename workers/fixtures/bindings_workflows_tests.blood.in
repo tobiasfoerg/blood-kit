@@ -1,0 +1,215 @@
+namespace worker_build.bundle
+
+// Stage together with bindings_service_assets_tests.blood.in for the shared
+// configuration helpers. Fixtures are synthetic and contain no real services.
+
+test "workflow bindings generate typed accessors and closed selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-workflows")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "flows",
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "COUNTER" }],
+            "workflows": [
+                {
+                    "binding": "ORDERS",
+                    "name": "orders-workflow",
+                    "class_name": "OrderWorkflow",
+                    "limits": { "steps": 20 }
+                },
+                {
+                    "binding": "order-flow",
+                    "name": "orders-flow",
+                    "class_name": "OrderWorkflow"
+                }
+            ]
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "order-flow": "FLOW"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert !m.valid
+        assert m.error == "workflows supports a single local Workflow class"
+    }
+}
+
+test "workflow bindings generate one declared entry class and typed accessors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-workflows-ok")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "flows",
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "COUNTER" }],
+            "workflows": [
+                {
+                    "binding": "ORDERS",
+                    "name": "orders-workflow",
+                    "class_name": "OrderWorkflow",
+                    "limits": { "steps": 20 }
+                }
+            ]
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        assert workflow_class(m) == "OrderWorkflow"
+        let source = typed_source(m, "app")
+        assert source.contains("fn COUNTER(env: Self) -> worker.Kv\n")
+        assert source.contains("fn ORDERS(env: Self) -> worker.Workflow\n")
+        assert source.contains("fn ORDERS(env: Self) -> worker.Workflow { worker.Env.workflow(env, \"ORDERS\") }\n")
+        assert !source.contains("OrderWorkflow")
+        assert !source.contains("orders-workflow")
+        assert !source.contains("limits")
+        let cases = selectors(m, "workflow")
+        assert cases.contains("case \"workflow:\" + \"ORDERS\":")
+        assert cases.contains("Object.hasOwn(env, \"ORDERS\")")
+        assert cases.contains("typeof env[\"ORDERS\"]?.create !== \"function\"")
+        assert cases.contains("typeof env[\"ORDERS\"]?.get !== \"function\"")
+        assert cases.contains("return { target: env[\"ORDERS\"] };")
+        assert !cases.contains("orders-workflow")
+        assert !cases.contains("OrderWorkflow")
+        assert selectors(m, "kv").contains("COUNTER")
+        assert selectors(m, "service").is_empty()
+        assert selectors(m, "durable").is_empty()
+    }
+}
+
+test "workflow aliases require stable names, reject collisions and isolate environments" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-workflows-alias")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "workflows": [
+                { "binding": "workflow", "name": "flows", "class_name": "Flow" }
+            ]
+        }"#)?
+        let missing = manifest(root, "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("workflow")
+        assert missing.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.jsonc", r#"{ "workflow": "FLOW" }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid && aliased.type_error.is_empty()
+        assert typed_source(aliased, "app").contains("fn FLOW(env: Self) -> worker.Workflow { worker.Env.workflow(env, \"workflow\") }")
+
+        write_config(root, "bindings.aliases.jsonc", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "workflows": [
+                { "binding": "orders-flow", "name": "flows", "class_name": "Flow" }
+            ],
+            "blood_bindings": { "orders-flow": "STORE" }
+        }"#)?
+        let collision = manifest(root, "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: STORE"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "workflows": [
+                { "binding": "orders-flow", "name": "flows", "class_name": "Flow" }
+            ],
+            "blood_bindings": { "orders-flow": "workflow" }
+        }"#)?
+        let invalid_alias = manifest(root, "", "")?
+        assert !invalid_alias.valid
+        assert invalid_alias.error == "invalid alias for binding orders-flow"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "workflows": [
+                { "binding": "ROOT_FLOW", "name": "root-flow", "class_name": "RootFlow" }
+            ],
+            "env": {
+                "clean": {},
+                "stage": {
+                    "blood_bindings": { "stage-flow": "STAGE_FLOW" },
+                    "workflows": [
+                        { "binding": "stage-flow", "name": "stage-flow", "class_name": "StageFlow", "limits": { "steps": 5 } }
+                    ]
+                }
+            }
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{}"#)?
+        let root_manifest = manifest(root, "", "")?
+        assert root_manifest.valid && root_manifest.warnings.is_empty() && root_manifest.type_error.is_empty()
+        assert workflow_class(root_manifest) == "RootFlow"
+        assert typed_source(root_manifest, "app").contains("fn ROOT_FLOW(env: Self) -> worker.Workflow")
+        assert !typed_source(root_manifest, "app").contains("STAGE_FLOW")
+        assert selectors(root_manifest, "workflow").contains("ROOT_FLOW")
+        assert !selectors(root_manifest, "workflow").contains("stage-flow")
+
+        let clean = manifest(root, "", "clean")?
+        assert clean.valid && clean.warnings.is_empty() && clean.type_error.is_empty()
+        assert workflow_class(clean).is_empty()
+        assert !typed_source(clean, "app").contains("trait Bindings")
+        assert selectors(clean, "workflow").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty() && stage.type_error.is_empty()
+        assert workflow_class(stage) == "StageFlow"
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("fn STAGE_FLOW(env: Self) -> worker.Workflow { worker.Env.workflow(env, \"stage-flow\") }")
+        assert !stage_source.contains("ROOT_FLOW")
+        let stage_cases = selectors(stage, "workflow")
+        assert stage_cases.contains("case \"workflow:\" + \"stage-flow\":")
+        assert !stage_cases.contains("ROOT_FLOW")
+    }
+}
+
+test "workflow configuration validates declarations and limits" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":{}}"#, "workflows must be an array")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[1]}"#, "workflows entries must be objects")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"name":"a","class_name":"A"}]}"#, "workflows entry requires a string binding")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","class_name":"A"}]}"#, "workflows entry requires a string name")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"a"}]}"#, "workflows entry requires a string class_name")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":1,"class_name":"A"}]}"#, "workflows name must be a string")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"-bad","class_name":"A"}]}"#, "workflows name must be 1 to 64 letters, digits, underscores or hyphens")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"bad/name","class_name":"A"}]}"#, "workflows name must be 1 to 64 letters, digits, underscores or hyphens")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"bad-class"}]}"#, "workflows class_name bad-class must be a valid identifier")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"class"}]}"#, "workflows class_name class must be a valid identifier")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","script_name":"other"}]}"#, "workflows does not support script_name")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","schedules":["* * * * *"]}]}"#, "unsupported workflows field schedules")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","limits":1}]}"#, "workflows limits must be an object")?
+        expect_config_error(r#"{"workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{},"limits":{}}]}"#, "workflows entry has duplicate limits fields")?
+        expect_config_error(r#"{"workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{"steps":1,"steps":2}}]}"#, "workflows limits has duplicate fields")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{"steps":0}}]}"#, "workflows limits.steps must be between 1 and 25000")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{"steps":25001}}]}"#, "workflows limits.steps must be between 1 and 25000")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{"steps":1.5}}]}"#, "workflows limits.steps must be a positive integer")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"ok","class_name":"A","limits":{"steps":1,"extra":1}}]}"#, "unsupported workflows limits field extra")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"a","class_name":"A"},{"binding":"B","name":"b","class_name":"B"}]}"#, "workflows supports a single local Workflow class")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[],"workflows":[]}"#, "duplicate configuration key workflows")?
+        expect_config_error(r#"{"compatibility_date":"2026-01-01","workflows":[{"binding":"A","name":"a","class_name":"A"}],"kv_namespaces":[{"binding":"A"}]}"#, "duplicate binding name A")?
+    }
+}
+
+test "workflow class changes drift marker even when accessors match" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-workflows-stamp")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "workflows": [{ "binding": "FLOW", "name": "same", "class_name": "FirstWorkflow" }]
+        }"#)?
+        let first = typed_source(manifest(root, "", "")?, "app")
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "workflows": [{ "binding": "FLOW", "name": "same", "class_name": "SecondWorkflow" }]
+        }"#)?
+        let second = typed_source(manifest(root, "", "")?, "app")
+        assert first != second
+        assert first.contains("fn FLOW(env: Self) -> worker.Workflow")
+        assert !first.contains("FirstWorkflow") && !second.contains("SecondWorkflow")
+    }
+}

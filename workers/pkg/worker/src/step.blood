@@ -9,6 +9,12 @@ pub enum Step<S> {
     Reply(Response),
     Pending(Pending<S>),
     StoreAndReply(CacheWrite),
+    /// Return a JSON value from a Workflow step without an HTTP reply.
+    Value(str),
+    /// Fail a Workflow step retryably. The platform applies the step's retry config.
+    Retry(str),
+    /// Fail a Workflow step immediately; the platform marks the instance errored.
+    Fatal(str),
 }
 
 pub struct Pending<S> {
@@ -24,12 +30,17 @@ pub enum Operation {
     Email(EmailOperation),
     Queue(QueueOperation),
     QueueMetrics(QueueMetricsOperation),
+    Workflow(WorkflowOperation),
     Cache(CacheOperation),
     Fetch(Request),
     BoundFetch(BoundFetch),
     /// Opaque storage envelope. The resume event identifies the family.
     Kv(KvOperation),
     Stream(StreamOperation),
+}
+
+pub fn Step.Workflow<S>(move op: WorkflowOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Workflow(move op), state: move state })
 }
 
 pub fn Step.SendEmail<S>(move op: SendEmailOperation, move state: S) -> Step<S> {

@@ -334,31 +334,47 @@ priv fn allowed_imports(bytes: [u8], traced: bool, ports: Vec<str>, durable: boo
 
 // Ask the pinned compiler about the consumer, including multi-file
 // consumers. Only exact sibling names become direct, typechecked calls.
-priv fn fetch_hooks(app: str, fetch: str) -> Vec<str>
+priv fn fetch_hooks(app: str, fetch: str, workflow: bool) -> Vec<str>
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let cmd = std.sys.command(std.sys.Env.var("BLOOD_BIN") ?? "blood")
-    cmd.args = ["map", "--sig", "--all", "--kind", "fn", "$app.$fetch*"]
-    cmd.stderr = .Inherit
-    let result = std.sys.Process.run_status(cmd)?
+    let compiler = std.sys.Env.var("BLOOD_BIN") ?? "blood"
+    let fetch_cmd = std.sys.command(compiler)
+    fetch_cmd.args = ["map", "--sig", "--all", "--kind", "fn", "$app.$fetch*"]
+    fetch_cmd.stderr = .Null
+    let fetch_result = std.sys.Process.run_status(fetch_cmd)?
     let names: Vec<str> = []
-    for line in result.stdout.lines() {
-        let .Ok(at) = try line.find("fn $app.$fetch") else { continue }
-        let .Ok(end) = try line.find("(") else { continue }
-        if end <= at + 3 { continue }
-        let name = line[at + 3..end]
-        names.push(name.clone())
-        if name == "$app.${fetch}_resume" {
-            for input in ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent", "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent", "worker.SendEmailEvent", "worker.QueueMetricsEvent", "worker.AiEvent"] {
-                if line.contains(": $input,") { names.push(input.clone()) }
-            }
+    let lines: Vec<str> = []
+    for line in fetch_result.stdout.lines() { lines.push(line.clone()) }
+    if workflow {
+        let workflow_cmd = std.sys.command(compiler)
+        workflow_cmd.args = ["map", "--sig", "--all", "--kind", "fn", "$app.workflow*"]
+        workflow_cmd.stderr = .Null
+        let workflow_result = std.sys.Process.run_status(workflow_cmd)?
+        for line in workflow_result.stdout.lines() { lines.push(line.clone()) }
+    }
+    let inputs = ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent",
+        "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent", "worker.SendEmailEvent",
+        "worker.QueueMetricsEvent", "worker.AiEvent", "worker.WorkflowEvent"]
+    for line in lines {
+        if line.contains("fn $app.$fetch") || line.contains("fn $app.workflow") {
+            let .Ok(at) = try line.find("fn $app.") else { continue }
+            let .Ok(end) = try line.find("(") else { continue }
+            if end <= at + 3 { continue }
+            let name = line[at + 3..end]
+            names.push(name.clone())
+            if name != "$app.${fetch}_resume" && name != "$app.workflow_step_resume" { continue }
+        } else { continue }
+        for input in inputs {
+            if line.contains(": $input,") && !names.contains(input) { names.push(input.clone()) }
         }
     }
     let found = names.contains("$app.$fetch")
     for kind in triggers() {
         if names.contains("$app.${fetch}_$kind") { found = true }
     }
-    if !(result.status is .Code { code: 0 }) || !found {
-        std.sys.Stdio.eprintln("Could not resolve Fetch handler $app.$fetch or event siblings")
+    if workflow && names.contains("$app.workflow_run") { found = true }
+    let fetch_ok = fetch_result.status is .Code { code: 0 }
+    if !found || (!fetch_ok && !names.contains("$app.workflow_run")) {
+        std.sys.Stdio.eprintln("Could not resolve Fetch handler $app.$fetch or workflow siblings")
         fail std.sys.io(.Invalid, "$app.$fetch")
     }
     names
@@ -396,6 +412,8 @@ priv fn select_sections(source: str, resources: bool, kv: bool, buckets: bool, d
         else if line == "// @forward" { emit = steps && enabled.contains("email") }
         else if line == "// @send_email" { emit = enabled.contains("send_email") }
         else if line == "// @ai" { emit = enabled.contains("ai") }
+        else if line == "// @workflow" { emit = enabled.contains("workflow") }
+        else if line == "// @workflow_class" { emit = enabled.contains("workflow_class") }
         else if line == "// @scheduled" { emit = enabled.contains("scheduled") }
         else if line == "// @tail" { emit = enabled.contains("tail") || enabled.contains("trace") }
         else if line == "// @tail_stream" { emit = enabled.contains("tail_stream") }
@@ -427,7 +445,7 @@ Workspace {
     stage_package("$root/worker", "$stage/worker")?
     let web_package_info = web_package()?
     let _ = std.sys.Fs.copy_file("$root/package.lock", "$stage/package.lock")?
-    let hooks = fetch_hooks(app, fetch)?
+    let hooks = fetch_hooks(app, fetch, !workflow_class(m).is_empty())?
     let http = hooks.contains("$app.$fetch")
     let handlers = ""
     let exports = ""
@@ -477,8 +495,8 @@ Workspace {
     let select_body = hooks.contains("$app.${fetch}_stream")
     let auto_pull = hooks.contains("$app.${fetch}_pull")
     let has_wait = hooks.contains("$app.${fetch}_wait_until")
-    let has_resume = hooks.contains("$app.${fetch}_resume")
-    let ai_event = hooks.contains("worker.AiEvent")
+    let fetch_resume = hooks.contains("$app.${fetch}_resume")
+    let ai_event = hooks.contains("worker.WorkflowEvent") || hooks.contains("worker.AiEvent")
     let queue_metrics = ai_event || hooks.contains("worker.QueueMetricsEvent")
     let send_mail = queue_metrics || hooks.contains("worker.SendEmailEvent")
     if send_mail { enabled.push("send_email") }
@@ -495,8 +513,27 @@ Workspace {
         return 1
     }
     let selected = if m.valid { m } else { implicit }
+    let workflow_name = workflow_class(selected)
+    let workflow_enabled = !workflow_name.is_empty()
+    if workflow_enabled {
+        if !hooks.contains("$app.workflow_run") || !hooks.contains("$app.workflow_resume") || !hooks.contains("$app.workflow_step") {
+            std.sys.Stdio.eprintln("A local Workflow requires workflow_run, workflow_resume and workflow_step")
+            return 1
+        }
+    }
+    let workflow_ops = hooks.contains("worker.WorkflowEvent") || (workflow_enabled && !fetch_resume)
+    let has_resume = fetch_resume || workflow_enabled
+    if workflow_ops && !enabled.contains("workflow") { enabled.push("workflow") }
+    if workflow_enabled {
+        if !enabled.contains("workflow") { enabled.push("workflow") }
+        if !enabled.contains("workflow_class") { enabled.push("workflow_class") }
+    }
     let calls = rpc_client(selected)
     let methods_rpc = rpc_server(selected)
+    if workflow_enabled && (workflow_name == durable_class(selected) || (workflow_name == "BloodRpc" && !methods_rpc.is_empty())) {
+        std.sys.Stdio.eprintln("Workflow and other entrypoints must have distinct export names")
+        return 1
+    }
     if !methods_rpc.is_empty() && durable_class(selected) == "BloodRpc" {
         std.sys.Stdio.eprintln("A Durable Object and the RPC entrypoint cannot both export BloodRpc")
         return 1
@@ -518,7 +555,7 @@ Workspace {
     }
     if sockets { enabled.push("sockets") }
     if durable {
-        if !http || !has_resume || !hooks.contains("$app.${fetch}_object") || !hooks.contains("$app.${fetch}_object_init") {
+        if !http || !fetch_resume || !hooks.contains("$app.${fetch}_object") || !hooks.contains("$app.${fetch}_object_init") {
             std.sys.Stdio.eprintln("A local Durable Object requires $fetch, ${fetch}_resume, ${fetch}_object_init and ${fetch}_object")
             return 1
         }
@@ -537,6 +574,7 @@ Workspace {
     if has_resume { fetchers.push(selectors(selected, "assets")) }
     if has_resume { fetchers.push(selectors(selected, "dispatch")) }
     if durable { fetchers.push(selectors(selected, "durable")) }
+    let workflows = selectors(selected, "workflow")
     let ports: Vec<str> = []
     let imports = ""
     let handoff = ""
@@ -586,6 +624,7 @@ Workspace {
     if durable { symbols.push(", \"blood_object_id\", \"blood_object_save\", \"worker_object\", \"blood_object_storage\"") }
     if alarm { symbols.push(", \"blood_object_alarm\", \"worker_alarm\"") }
     if sockets { symbols.push(", \"worker_upgrade\", \"worker_socket\"") }
+    if workflow_enabled { symbols.push(", \"worker_workflow_start\", \"worker_workflow_resume\", \"worker_workflow_step\", \"worker_workflow_step_resume\"") }
     if !methods_rpc.is_empty() { symbols.push(", \"worker_rpc\"") }
     let has_body = hooks.contains("$app.${fetch}_body")
     if !http && (has_body || streaming || select_body || auto_pull) {
@@ -596,7 +635,7 @@ Workspace {
         std.sys.Stdio.eprintln("BodyPlan replaces --stream and ${fetch}_stream; use ${fetch}_resume for async operations")
         return 1
     }
-    let output_type = if has_body { "worker.BodyPlan<$app.State>" } else if has_resume { "worker.Step<$app.State>" }
+    let output_type = if has_body { "worker.BodyPlan<$app.State>" } else if fetch_resume { "worker.Step<$app.State>" }
         else { "worker.Response" }
     // Private fields can only be initialized in their owning package and namespace.
     // Keep this scoped adapter out of the public SDK.
@@ -728,7 +767,7 @@ Package {
             std.Malformed { .. } => fail std.sys.io(.Invalid, "resume.blood.in"),
             _ => ?,
         }
-        let event_type = if ai_event { "worker.AiEvent" } else if queue_metrics { "worker.QueueMetricsEvent" } else if send_mail { "worker.SendEmailEvent" } else if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
+        let event_type = if workflow_ops { "worker.WorkflowEvent" } else if ai_event { "worker.AiEvent" } else if queue_metrics { "worker.QueueMetricsEvent" } else if send_mail { "worker.SendEmailEvent" } else if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
         if resources {
             let layer = std.sys.Fs.read_text("$tools/ports.blood.in") catch {
                 std.Malformed { .. } => fail std.sys.io(.Invalid, "ports.blood.in"),
@@ -834,6 +873,14 @@ Package {
                     finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
 """ }
         let ai_event_case = if ai_event { "if family == 254 { return .Ai(worker.ai_result(code, bytes)) }" } else { "" }
+        let workflow_step = if workflow_ops { """
+                    flags = 247
+                    pack_operation(json, worker.workflow_packet(move action, invocation), .None, mut length, mut init_length)
+""" } else { """
+                    let error = worker.Response.new(.Text("Workflow operation requires worker.WorkflowEvent"), web_sys.ResponseInit { status: 500 }) ?? worker.Response.error()
+                    finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
+""" }
+        let workflow_event = if workflow_ops { "if family == 247 { return .Workflow(worker.workflow_result(code, info)) }" } else { "" }
         let rpc_step = if rpc { """
                     flags = 250
                     pack_operation(json, worker.rpc_packet(move action, invocation), .None, mut length, mut init_length)
@@ -842,7 +889,8 @@ Package {
                     finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
 """ }
         let decode_event = if rpc { "worker.rpc_result(code, info, family)" } else { "event(code, info, bytes, family, env, invocation)" }
-        source.replace("RESUME_CALLBACK", "$app.${fetch}_resume").replace("EVENT_TYPE", event_type).replace("STREAM_STEP", stream_step)
+        let resume_callback = if fetch_resume { "$app.${fetch}_resume" } else { "workflow_placeholder_resume" }
+        source.replace("RESUME_CALLBACK", resume_callback).replace("EVENT_TYPE", event_type).replace("STREAM_STEP", stream_step)
             .replace("RPC_STEP", rpc_step).replace("RATE_LIMIT_STEP", rate_limit_step).replace("DECODE_EVENT", decode_event)
             .replace("EMAIL_STEP", email_step).replace("EMAIL_EVENT", email_event)
             .replace("QUEUE_STEP", queue_step).replace("QUEUE_EVENT", queue_event)
@@ -850,6 +898,7 @@ Package {
             .replace("SEND_MAIL_STEP", send_mail_step).replace("SEND_MAIL_EVENT", send_mail_event)
             .replace("QUEUE_METRICS_STEP", queue_metrics_step).replace("QUEUE_METRICS_EVENT", queue_metrics_event)
             .replace("AI_STEP", ai_step).replace("AI_EVENT", ai_event_case)
+            .replace("WORKFLOW_STEP", workflow_step).replace("WORKFLOW_EVENT", workflow_event)
             .replace("KV_EVENT", kv_event).replace("KV_STEP", kv_step)
     } else { "" }
     let body = if !has_body { "" } else {
@@ -862,7 +911,7 @@ Package {
             else { "body_error(\"Missing ${fetch}_resume\", invocation, head_only, mut length, mut init_length, mut flags)" }
         source.replace("BODY_CALLBACK", "$app.${fetch}_body").replace("ASYNC_STEP", next)
     }
-    let finish = if has_body { "finish_plan" } else if has_resume { "finish_step" }
+    let finish = if has_body { "finish_plan" } else if fetch_resume { "finish_step" }
         else { "finish_response" }
     let background = if !has_wait { "" } else { """
 @export("worker_wait_until")
@@ -908,10 +957,40 @@ pub fn stream(head: [u8], cf: [u8], invocation: u64) -> i32 {
         template.push("\n")
         template.push(socket.replace("HANDLER_", "${fetch}_"))
     }
+    let workflow_layer = ""
+    if workflow_enabled {
+        let source = std.sys.Fs.read_text("$tools/workflow.blood.in") catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "workflow.blood.in"),
+            _ => ?,
+        }
+        let resume_export = if hooks.contains("$app.workflow_step_resume") { """
+@export("worker_workflow_step_resume")
+pub fn workflow_step_resume(state: [u8], info: [u8], bytes: [u8], metadata: [u8], code: u32, family: u32, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    let .Ok(value) = try std.json.decode_bytes<APP.State>(state) else { return 0 }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer STORAGE_PROVIDER } {
+        let step = worker.with_invocation<worker.Step<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            WORKFLOW_STEP_RESUME_CALL
+        }
+        finish_step(move step, invocation, head_only, mut length, mut init_length, mut flags)
+    }
+}
+""" } else { "" }
+        let built = source
+            .replace("WORKFLOW_STEP_RESUME_EXPORT", resume_export)
+            .replace("WORKFLOW_RUN_CALL", "APP.workflow_run(event, env, ctx)")
+            .replace("WORKFLOW_RESUME_CALL", "APP.workflow_resume(result, value, env, ctx)")
+            .replace("WORKFLOW_STEP_CALL", "APP.workflow_step(step, env, ctx)")
+            .replace("WORKFLOW_STEP_RESUME_CALL", "APP.workflow_step_resume(event(code, info, bytes, family, env, invocation), value, ctx)")
+        workflow_layer = move built
+    }
     let entry = select_sections(template, false, false, false, false, false, false, http, events, producers, enabled)
         .replace("EVENT_HANDLERS", handlers.replace("FINISH_DELIVERY", terminal))
         .replace("PULL_BODY", step).replace("BODY_SELECTOR", selector).replace("BACKGROUND_HANDLER", background)
-    entry = entry.replace("CACHE_HANDLER", "$cache\n$continuation\n$body").replace("FINISH_FETCH", finish).replace("OUTPUT_TYPE", output_type)
+    entry = entry.replace("CACHE_HANDLER", "$cache\n$continuation\n$body")
+        .replace("WORKFLOW_HANDLER", "$workflow_layer")
+        .replace("FINISH_FETCH", finish).replace("OUTPUT_TYPE", output_type)
     let layer_path = if traced { "structured.blood.in" } else { "console.blood.in" }
     let subscriber = std.sys.Fs.read_text("$tools/$layer_path") catch {
         std.Malformed { .. } => fail std.sys.io(.Invalid, layer_path),
@@ -972,7 +1051,9 @@ pub fn stream(head: [u8], cf: [u8], invocation: u64) -> i32 {
         .replace("/* OBJECT_EXPORT */", if durable { "export { BloodObject as $class_name };" } else { "" })
         .replace("/* SEND_MAIL */", if send_mail { selectors(selected, "send_email") } else { "" })
         .replace("/* AI */", if ai_event { selectors(selected, "ai") } else { "" })
-        .replace("/* VECTORIZE */", if ai_event { selectors(selected, "vectorize") } else { "" }))?
+        .replace("/* VECTORIZE */", if ai_event { selectors(selected, "vectorize") } else { "" })
+        .replace("/* WORKFLOWS */", workflows)
+        .replace("/* WORKFLOW_CLASS */", if workflow_enabled { "export { BloodWorkflow as $workflow_name };" } else { "" }))?
     if web {
         std.sys.Fs.make_dir_all("$output/web_sys")?
         for name in ["index.mjs", "generated.mjs"] {
