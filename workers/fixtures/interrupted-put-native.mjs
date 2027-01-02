@@ -32,7 +32,9 @@ export default {
       }
       return new Response(null, { status: 204 });
     }
-    const body = env.STORE ? await env.STORE.get(key, { type: "stream" }) : (await env.FILES.get(key))?.body;
+    const body = env.STORE
+      ? await env.STORE.get(key, { type: "stream" })
+      : (await env.FILES.get(key))?.body;
     return new Response(body, { status: body ? 200 : 404 });
   },
 };
