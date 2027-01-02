@@ -1,6 +1,6 @@
 Package {
     name: "events_demo"
-    deps: [Dep { name: "worker", caps: [] }, Dep { name: "web_sys", source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "e771ef73be1bd21f41006431857fc04dca7814f5", path: "pkg/web_sys" }, caps: [] }]
+    deps: [Dep { name: "worker", caps: [] }, Dep { name: "web_sys", caps: [] }]
     caps: []
     src: "src"
 }
