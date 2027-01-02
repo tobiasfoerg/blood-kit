@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { affected, smoke, smokePairs } from "../bench/ci/scope.mjs";
 import { summarize } from "../bench/paired.mjs";
+import { cases, sampleCount } from "../bench/workload.mjs";
 import { decode, report, table } from "../bench/ci/report.mjs";
 import { libraryRevision } from "../bench/deltick-pin.mjs";
 
@@ -368,7 +369,16 @@ async function simulate({
 test("pagination, rename source, create/update, remove duplicate bot comments", async () => {
   const [created] = await simulate({ comments: [] });
   assert.equal(created.method, "POST");
-  assert.match(created.body, /json-c1 .*100\.0 .*101\.0 .*\+1\.00% .*\+1\.00% … \+1\.00% \| 8/);
+  assert(created.body.startsWith(`${bot.body}\n<!-- run: ${run.run_number}.1 -->\n`));
+  const [visible, details] = created.body.split("<details>");
+  assert.match(visible, /JSON \| 1 \| 100\.0 \| 101\.0 \| \+1\.00%/);
+  assert.match(visible, /JSON \| 8 \|/);
+  assert.match(visible, /Advisory only.*PR-supplied.*local Wrangler/);
+  assert.doesNotMatch(visible, /json-c|[a-f0-9]{40}|Engine:|Observed range|Pairs/);
+  assert.match(details, /json-c1 \| \+1\.00% … \+1\.00%/);
+  assert.match(details, /8 pairs of runs/);
+  assert(details.includes(libraryRevision));
+  assert(details.endsWith("</details>"));
   assert.match(created.body, /Observed range/);
   assert.doesNotMatch(created.body, /Higher|Lower|Signal/);
   assert.match(created.body, /runs\/42\/attempts\/1/);
@@ -379,6 +389,62 @@ test("pagination, rename source, create/update, remove duplicate bot comments", 
   assert.equal(updated.method, "PATCH");
   assert.equal(removed.method, "DELETE");
   assert.deepEqual(await simulate({ comments: [{ ...bot, body: created.body }] }), []);
+});
+
+test("describe only cases with observations strictly on both sides of zero", () => {
+  const render = (...rates) => {
+    const rows = rates.map((values, i) => ({
+      ...data.rows[i],
+      pairs: data.rows[i].pairs.map(({ base }, j) => ({
+        base,
+        head: { ...base, rps: values[j % values.length] },
+      })),
+    }));
+    return table({ ...data, rows }, identity, selected.slice(0, rows.length));
+  };
+  assert.match(render([99, 101]), /^In this case,/);
+  assert.match(render([99, 101], [101, 100]), /^In 1 of 2 cases,/);
+  assert.match(render([99, 101], [101, 99]), /^In both cases,/);
+  for (const rates of [[100], [100, 99], [101], [99]]) {
+    assert.doesNotMatch(render(rates), /fewer in others/);
+  }
+  assert.match(render([99]), /100\.0 \| 99\.0 \| -1\.00%/);
+  assert.match(render([100]), /100\.0 \| 100\.0 \| 0\.00%/);
+});
+
+test("label all smoke fixtures from trusted cases and retain every raw ID", () => {
+  const ids = smoke(affected(["workspace.blood"]));
+  const rows = ids.map((id) => {
+    const correct = sampleCount(cases.get(id));
+    return {
+      id,
+      label: "@everyone",
+      pairs: Array.from({ length: smokePairs }, (_, i) => ({
+        base: metrics(100, correct),
+        head: metrics(i % 2 ? 99 : 101, correct),
+      })),
+    };
+  });
+  const body = table({ ...data, rows }, identity, ids);
+  assert.doesNotMatch(body, /@everyone/);
+  const [visible, details] = body.split("<details>");
+  assert.match(visible, /^In all 7 cases,/);
+  assert.deepEqual(
+    visible
+      .split("\n")
+      .filter((line) => line.includes(" | 100.0 | "))
+      .map((line) => line.split(" | ").slice(0, 2)),
+    [
+      ["Plain text", "1"],
+      ["JSON", "1"],
+      ["KV read · 64 B", "1"],
+      ["JSON", "8"],
+      ["Stream · 128 KiB", "8"],
+      ["KV read + edit · 128 KiB", "8"],
+      ["Linked KV reads · 2 MiB", "8"],
+    ],
+  );
+  for (const id of ids) assert(details.includes(`${id} | -1.00% … +1.00%`));
 });
 
 test("new layout paths and cross-layout GitHub rename sources affect report scope", async () => {
@@ -437,7 +503,9 @@ test("replace stale successes; stay silent on unrelated new PRs", async () => {
     const [write] = await simulate(options);
     assert.equal(write.method, "PATCH");
     assert.match(write.body, expected);
-    assert.doesNotMatch(write.body, /json-c1/);
+    assert.doesNotMatch(write.body, /json-c1|Clients \||pairs of runs|fewer in others/);
+    assert.match(write.body, /<summary>Run details<\/summary>/);
+    assert(write.body.includes(identity.base));
   }
 });
 
