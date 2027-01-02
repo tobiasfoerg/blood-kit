@@ -170,6 +170,19 @@ priv layer RuntimeEnv: worker.Environment needs { Lifecycle } {
             .Err(.Unavailable) => fail .Unavailable,
         }
     }
+    fn read_hyperdrive(drive: worker.Hyperdrive) -> std.Redacted<str> fails { worker.HyperdriveError } {
+        let (invocation, name) = worker.hyperdrive_target(drive)
+        if name.is_empty() { fail .MissingBinding }
+        if name.len > 256 { fail .LimitExceeded }
+        match try env_value(invocation, name, 4) {
+            .Ok(value) => std.Redacted.new<str>(value.clone()),
+            .Err(.Missing) => fail .MissingBinding,
+            .Err(.WrongType) => fail .WrongBinding,
+            .Err(.InvalidJson) => fail .Invalid,
+            .Err(.LimitExceeded) => fail .LimitExceeded,
+            .Err(.Unavailable) => fail .Unavailable,
+        }
+    }
     fn write_analytics(engine: worker.AnalyticsEngine, point: worker.AnalyticsDataPoint) fails { worker.AnalyticsError } {
         let (invocation, name, payload) = worker.analytics_packet(engine, point)?
         match Lifecycle.analytics_write(invocation, name, payload) {
@@ -188,7 +201,7 @@ priv fn env_value(invocation: u64, name: str, kind: u32) -> str needs { Lifecycl
     if name.is_empty() { fail .Missing }
     if name.len > 256 { fail .LimitExceeded }
     let buf = Vec.zeroed_u8(512)
-    defer { if kind == 2 { for i in 0..buf.len() { buf[i] = 0 } } }
+    defer { if kind == 2 || kind == 4 { for i in 0..buf.len() { buf[i] = 0 } } }
     let n = Lifecycle.env_read(invocation, name, kind, mut buf)
     if n == -1 { fail .Missing }
     if n == -2 { fail .WrongType }

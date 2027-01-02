@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-hyperdrive",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "traces": {
+      "enabled": true,
+    },
+  },
+  "vars": {
+    "NOT_HYPERDRIVE": "plain local text",
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "00000000-0000-0000-0000-000000000000",
+      "localConnectionString": "postgres://workers_blood:workers_blood@127.0.0.1:20190/workers_blood_hyperdrive",
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": ["src", "../../worker/src", "../../package.lock", "../../worker_build"],
+  },
+}

@@ -694,7 +694,7 @@ function createRuntime() {
           const name = exactDecoder.decode(new Uint8Array(wasm.memory.buffer, ptr >>> 0, length))
           if (!Object.hasOwn(env, name)) return -1
           /* SECRET_GUARDS */
-          const value = kind === 3 ? undefined : env[name]
+          const value = kind === 3 || kind === 4 ? undefined : env[name]
           let text
           if (kind === 3) {
             const target = (() => {
@@ -704,6 +704,15 @@ function createRuntime() {
             })()
             if (!target) return -2
             text = JSON.stringify({ id: target.id, tag: target.tag, timestamp: target.timestamp })
+          } else if (kind === 4) {
+            const target = (() => {
+              switch ("hyperdrive:" + name) {
+                /* HYPERDRIVE */
+              }
+            })()
+            if (!target) return -2
+            text = target.connectionString
+            if (typeof text !== "string") return -2
           } else if (kind === 1) {
             if (!value || typeof value !== "object") return -2
             const proto = Object.getPrototypeOf(value)
@@ -724,7 +733,7 @@ function createRuntime() {
           if (size <= capacity >>> 0) {
             new Uint8Array(wasm.memory.buffer, out >>> 0, size).set(bytes)
           }
-          if (kind === 2) bytes.fill(0)
+          if (kind === 2 || kind === 4) bytes.fill(0)
           return size
         } catch {
           return -4

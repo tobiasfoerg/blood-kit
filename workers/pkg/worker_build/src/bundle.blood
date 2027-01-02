@@ -613,6 +613,10 @@ pub fn object_target(ns: DurableObjectNamespace) -> (u64, str) {
     (ns.target.invocation, ns.target.name.clone())
 }
 
+pub fn hyperdrive_target(drive: Hyperdrive) -> (u64, str) {
+    (drive.target.invocation, drive.target.name.clone())
+}
+
 pub fn socket_target(stub: DurableObjectStub, current: u64) -> (str, str) {
     let target = stub.id.target
     if target.invocation != current || target.name.is_empty() || target.name.len > 256 { return ("", "") }
@@ -936,6 +940,7 @@ pub fn stream(head: [u8], cf: [u8], invocation: u64) -> i32 {
         .replace("/* VERSION_METADATA */", selectors(selected, "version_metadata"))
         .replace("/* ANALYTICS */", selectors(selected, "analytics"))
         .replace("/* RATE_LIMIT */", selectors(selected, "ratelimit"))
+        .replace("/* HYPERDRIVE */", selectors(selected, "hyperdrive"))
         .replace("/* FETCHERS */", fetchers)
         .replace("/* QUEUES */", queues).replace("/* EVENTS */", exports)
         .replace("/* BINDINGS */", "$kv$buckets$databases$stores")

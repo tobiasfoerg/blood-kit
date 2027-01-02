@@ -1,0 +1,141 @@
+namespace hyperdrive_probe
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct ProbeJson {
+    connectionString: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn failure(err: worker.HyperdriveError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => plain(404, "missing_binding"),
+        .WrongBinding => plain(409, "wrong_binding"),
+        .Invalid => plain(422, "invalid"),
+        .LimitExceeded => plain(413, "limit_exceeded"),
+        .Unavailable => plain(503, "unavailable"),
+    }
+}
+
+priv fn env_failure(err: worker.EnvError) -> worker.Step<State> {
+    match err {
+        .Missing => plain(404, "missing"),
+        .WrongType => plain(409, "wrong_type"),
+        .InvalidJson => plain(422, "invalid_json"),
+        .LimitExceeded => plain(413, "limit_exceeded"),
+        .Unavailable => plain(503, "unavailable"),
+    }
+}
+
+priv fn rate_failure(err: worker.RateLimitError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => plain(404, "missing_binding"),
+        .WrongBinding => plain(409, "wrong_binding"),
+        .Invalid => plain(400, "invalid"),
+        .LimitExceeded => plain(413, "limit_exceeded"),
+        .Scope => plain(409, "scope"),
+        .Unavailable => plain(503, "unavailable"),
+    }
+}
+
+priv fn is_redacted(value: std.Redacted<str>) -> bool {
+    "${value}" == "<REDACTED>" && std.json.encode(value) == "\"<REDACTED>\""
+}
+
+priv fn inspect(drive: worker.Hyperdrive) -> worker.Step<State> needs { worker.Environment } {
+    let result = try drive.with_connection_string<bool>() { connection =>
+        let nonempty = !connection.expose().is_empty()
+        is_redacted(connection) && nonempty
+    }
+    match result {
+        .Ok(ok) => if ok { plain(200, "ok") } else { plain(500, "redaction_failed") },
+        .Err(err) => failure(err),
+    }
+}
+
+priv fn log_redacted(drive: worker.Hyperdrive) -> worker.Step<State> needs { worker.Environment, std.Log } {
+    let result = try drive.with_connection_string<bool>() { connection =>
+        std.Log.info("hyperdrive ${connection}")
+        is_redacted(connection)
+    }
+    match result {
+        .Ok(ok) => if ok { plain(200, "logged") } else { plain(500, "redaction_failed") },
+        .Err(err) => failure(err),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Environment, std.Log } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "invalid_url") }
+    if req.inner.method != "GET" { return plain(405, "method_not_allowed") }
+    match url.pathname() {
+        "/connection" => inspect(env.HYPERDRIVE()),
+        "/redacted" => inspect(env.HYPERDRIVE()),
+        "/log" => log_redacted(env.HYPERDRIVE()),
+        "/wrong" => inspect(worker.Env.hyperdrive(env, "KV")),
+        "/missing" => inspect(worker.Env.hyperdrive(env, "NOT_DECLARED")),
+        "/empty-name" => inspect(worker.Env.hyperdrive(env, "")),
+        "/long-name" => inspect(worker.Env.hyperdrive(env, std.text.repeat("a", 257))),
+        "/named" => {
+            let name = url.params.get("name") ?? ""
+            inspect(worker.Env.hyperdrive(env, name))
+        },
+        "/plain-json" => {
+            match try worker.Env.json<ProbeJson>(env, "HYPERDRIVE") {
+                .Ok(_) => plain(200, "read"),
+                .Err(err) => env_failure(err),
+            }
+        },
+        "/plain-text" => {
+            match try worker.Env.text(env, "HYPERDRIVE") {
+                .Ok(_) => plain(200, "read"),
+                .Err(err) => env_failure(err),
+            }
+        },
+        "/plain-secret" => {
+            let result = try worker.Env.with_secret<bool>(env, "HYPERDRIVE") { _value => true }
+            match result {
+                .Ok(_) => plain(200, "read"),
+                .Err(err) => env_failure(err),
+            }
+        },
+        "/resume" => {
+            let result = try env.HYPERDRIVE().with_connection_string<bool>() { connection =>
+                is_redacted(connection) && !connection.expose().is_empty()
+            }
+            match result {
+                .Ok(ok) => if ok {
+                    let options = worker.RateLimitOptions { key: "probe", delta: 1 }
+                    .RateLimit(env.LIMITER().limit(options), State { action: "resume" })
+                } else {
+                    plain(500, "redaction_failed")
+                },
+                .Err(err) => failure(err),
+            }
+        },
+        _ => plain(404, "not_found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.RateLimitEvent, state: State, _ctx: worker.Context)
+    -> worker.Step<State> {
+    match move event {
+        .RateLimit(result) => match result {
+            .Allowed => if state.action == "resume" { plain(200, "resumed") } else { plain(500, "state") },
+            .Denied => plain(429, "denied"),
+            .Error(err) => rate_failure(err),
+        },
+        _ => plain(500, "unexpected_event"),
+    }
+}

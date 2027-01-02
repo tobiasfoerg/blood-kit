@@ -27,6 +27,7 @@ try {
     "bindings_telemetry_tests",
     "bindings_ai_vectorize_tests",
     "ai_vectorize_tests",
+    "bindings_hyperdrive_tests",
   ]) {
     const pkg = file.startsWith("bindings") ? "worker_build" : "worker"
     cpSync(`pkg/web_sys/fixtures/${file}.blood.in`, join(root, pkg, "src", `${file}.blood`))

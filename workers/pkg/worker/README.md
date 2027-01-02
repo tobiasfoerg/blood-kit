@@ -334,9 +334,10 @@ points through a simulator without local storage or query; hosted ingestion,
 querying and retention need separate verification.
 
 **Migration.** Custom `worker.Environment` layers that previously implemented
-only `read` and `read_secret` must also implement `read_version_metadata` and
-`write_analytics` (see [the service signatures](src/events.blood)). Layers
-without these bindings can fail both operations with `.MissingBinding`.
+only `read` and `read_secret` must also implement `read_version_metadata`,
+`read_hyperdrive` and `write_analytics` (see
+[the service signatures](src/events.blood)). Layers without these bindings
+can fail the corresponding operations with `.MissingBinding`.
 Exhaustive matches on `worker.Operation` must handle `.RateLimit`; existing
 resume event types are unchanged. Regenerate typed accessors with
 `blood run worker_build -- types` in each affected app and rebuild the Worker.
@@ -373,6 +374,46 @@ text/JSON fixtures and existing JSON bodies stay compatible. Regenerate
 accessors with `blood run worker_build -- types` after adding queues. The
 [events example](../examples/events/README.md) shows typed binary and metrics
 routes and the local/synthetic test split.
+
+### Hyperdrive
+
+Generated accessors cover Wrangler's `hyperdrive` entries.
+`env.HYPERDRIVE()` returns a lazy, invocation-scoped `worker.Hyperdrive`
+handle. `handle.with_connection_string<T>() { connection => ... }` needs
+`worker.Environment`, reads the runtime binding's connection URL for this
+turn, and passes it to the callback as `std.Redacted<str>`. It is synchronous:
+there is no `Step`, continuation state or resume event. Keep the handle and
+URL in the current turn only. The callback is responsible for constructing
+its own database client and disposing it; the SDK does not open, authenticate,
+pool, cache, query or close database connections, and it never calls the host
+`connect()` method.
+
+Interpolation, `std.Show`, `dbg` and `std.json.encode` render the wrapped URL
+as `<REDACTED>`. Use `connection.expose()` only at the point where a client
+library is constructed. Do not log, return, persist or store the exposed URL
+in continuation state; redaction cannot prevent deliberate extraction.
+Declared Hyperdrive names are blocked from generic `Env.text`, `Env.json` and
+`Env.with_secret` reads, so a binding object cannot be serialized through the
+public JSON helper. Each host call reads the binding target and
+`connectionString` once. Errors are `HyperdriveError` (`MissingBinding`,
+`WrongBinding`, `Invalid`, `LimitExceeded`, `Unavailable`). Native exception
+text, connection values, credentials and URLs are omitted from diagnostics,
+logs, errors and results.
+
+The builder validates binding name, id, optional `localConnectionString`
+(PostgreSQL or MySQL URL shape, including bracketed hosts, percent escapes
+and no fragments) and optional boolean `remote`, and keeps IDs and connection
+values out of generated source and compiled artifacts. Unknown field errors do
+not echo field keys. Named environments must declare their own `hyperdrive`
+entries. Names colliding with `worker.Env` methods, including `hyperdrive`,
+need a stable alias in `bindings.aliases.jsonc`; `Vars` and `Secrets` may use
+the name. The [Hyperdrive example](../examples/hyperdrive/README.md) documents
+ownership, local database access and hosted-only behavior.
+
+**Migration:** custom `worker.Environment` layers need `read_hyperdrive`.
+Layers without Hyperdrive bindings can fail it with `.MissingBinding`.
+`worker.Operation` and resume event types are unchanged. Regenerate affected
+accessors with `blood run worker_build -- types` and rebuild the Worker.
 
 ### Outbound Send Email
 

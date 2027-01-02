@@ -1,0 +1,11 @@
+{
+  "name": "hyperdrive",
+  "private": true,
+  "scripts": {
+    "build": "blood run worker_build -- hyperdrive_demo.fetch --tracing --typed",
+    "dev": "wrangler dev --local --ip 127.0.0.1"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

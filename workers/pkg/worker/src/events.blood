@@ -19,6 +19,7 @@ pub service Environment {
     fn read(env: Env, name: str, kind: u32) -> str fails { EnvError }
     fn read_secret(env: Env, name: str) -> std.Redacted<str> fails { EnvError }
     fn read_version_metadata(meta: VersionMetadata) -> str fails { VersionMetadataError }
+    fn read_hyperdrive(drive: Hyperdrive) -> std.Redacted<str> fails { HyperdriveError }
     fn write_analytics(engine: AnalyticsEngine, point: AnalyticsDataPoint) fails { AnalyticsError }
 }
 

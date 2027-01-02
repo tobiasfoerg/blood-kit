@@ -299,13 +299,13 @@ priv fn add_binding(mut state: ParseState, name: str, family: str,
     let scope = family_scope(family)
     let alias = alias_lookup(state.aliases, name)
     if alias is .Some(value) {
-        if scope == "env" && (value == "send_email" || value == "ai" || value == "vectorize") {
+        if scope == "env" && (value == "send_email" || value == "hyperdrive" || value == "ai" || value == "vectorize") {
             state.error = "invalid alias for binding ${safe_label(name)}"
             return
         }
         method = value
     } else {
-        if !usable_name(name) || (scope == "env" && (name == "send_email" || name == "ai" || name == "vectorize")) {
+        if !usable_name(name) || (scope == "env" && (name == "send_email" || name == "hyperdrive" || name == "ai" || name == "vectorize")) {
             state.type_error = "binding ${safe_label(name)} requires an explicit stable alias"
         }
         method = name.clone()
@@ -1132,6 +1132,256 @@ priv fn parse_send_email(node: std.json.DocNode, mut state: ParseState) {
     }
 }
 
+priv fn hyperdrive_port_valid(port: str) -> bool {
+    if port.len == 0 || port.len > 5 { return false }
+    let n: u64 = 0
+    for i in 0..port.len {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return false }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n >= 1 && n <= 65535
+}
+
+priv fn hyperdrive_percent_valid(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len {
+        if value.byte(i) == '%' {
+            if i + 2 >= value.len { return false }
+            if !std.text.is_ascii_hexdigit(value.byte(i + 1)) ||
+                !std.text.is_ascii_hexdigit(value.byte(i + 2)) { return false }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn hyperdrive_host_valid(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.byte(0) == '[' {
+        let close: u64 = 0
+        let seen_close = false
+        let i: u64 = 1
+        while i < host.len {
+            let b = host.byte(i)
+            if b == ']' {
+                close = i
+                seen_close = true
+                break
+            }
+            if b == '[' || !(std.text.is_ascii_hexdigit(b) || b == ':' || b == '.') {
+                return false
+            }
+            i += 1
+        }
+        if !seen_close || close <= 1 { return false }
+        let has_colon = false
+        for j in 1..close {
+            if host.byte(j) == ':' { has_colon = true }
+        }
+        if !has_colon { return false }
+        if close + 1 == host.len { return true }
+        if host.byte(close + 1) != ':' { return false }
+        hyperdrive_port_valid(host[close + 2..host.len])
+    } else {
+        let port_sep: u64 = 0
+        let seen_sep = false
+        for i in 0..host.len {
+            let b = host.byte(i)
+            if b == '[' || b == ']' { return false }
+            if b == ':' {
+                if seen_sep { return false }
+                port_sep = i
+                seen_sep = true
+            }
+        }
+        if seen_sep {
+            if port_sep == 0 { return false }
+            hyperdrive_port_valid(host[port_sep + 1..host.len])
+        } else {
+            true
+        }
+    }
+}
+
+// Validate the documented local connection URL shape without retaining or
+// echoing any part of the value in diagnostics or generated source.
+priv fn hyperdrive_connection_url(value: str) -> bool {
+    if value.is_empty() || value.len > 65536 { return false }
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if b <= 32 || b == 127 || b == '#' { return false }
+    }
+    if !hyperdrive_percent_valid(value) { return false }
+    let scheme_end: u64 = 0
+    let has_scheme = false
+    let i: u64 = 0
+    while i + 2 < value.len {
+        if value.byte(i) == ':' && value.byte(i + 1) == '/' && value.byte(i + 2) == '/' {
+            scheme_end = i
+            has_scheme = true
+            break
+        }
+        i += 1
+    }
+    if !has_scheme || scheme_end == 0 { return false }
+    let scheme = value[0..scheme_end]
+    if !(std.text.eq_ignore_ascii_case(scheme, "postgres") ||
+        std.text.eq_ignore_ascii_case(scheme, "postgresql") ||
+        std.text.eq_ignore_ascii_case(scheme, "mysql")) { return false }
+    let authority_start = scheme_end + 3
+    let authority_end = value.len
+    let j = authority_start
+    while j < value.len {
+        let b = value.byte(j)
+        if b == '/' || b == '?' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= authority_start { return false }
+    if authority_end >= value.len || value.byte(authority_end) != '/' { return false }
+    let at: u64 = 0
+    let at_count: u64 = 0
+    for k in authority_start..authority_end {
+        if value.byte(k) == '@' {
+            at = k
+            at_count += 1
+        }
+    }
+    if at_count != 1 || at == authority_start || at + 1 >= authority_end { return false }
+    let colon: u64 = 0
+    let has_colon = false
+    let m = authority_start
+    while m < at {
+        if value.byte(m) == ':' {
+            colon = m
+            has_colon = true
+            break
+        }
+        m += 1
+    }
+    if !has_colon || colon == authority_start || colon + 1 >= at { return false }
+    let host_start = at + 1
+    let host = value[host_start..authority_end]
+    if !hyperdrive_host_valid(host) { return false }
+    let path_start = authority_end + 1
+    let path_end = value.len
+    let q = path_start
+    while q < value.len {
+        let b = value.byte(q)
+        if b == '?' {
+            path_end = q
+            break
+        }
+        q += 1
+    }
+    path_end > path_start
+}
+
+priv fn parse_hyperdrive(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_array() {
+        if state.error.is_empty() { state.error = "hyperdrive must be an array" }
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        if !elem.is_object() {
+            state.error = "hyperdrive entries must be objects"
+            return
+        }
+        let binding: Option<str> = .None
+        let id_value: Option<str> = .None
+        let seen_binding = false
+        let seen_id = false
+        let seen_local = false
+        let seen_remote = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(f) {
+            if !state.error.is_empty() { return }
+            let key = f.key_str()
+            if key == "binding" {
+                if seen_binding {
+                    state.error = "hyperdrive entry has duplicate binding fields"
+                    return
+                }
+                seen_binding = true
+                let value = f.value.as_str()
+                let .Some(name) = value else {
+                    state.error = "hyperdrive binding must be a string"
+                    return
+                }
+                binding = .Some(move name)
+            } else if key == "id" {
+                if seen_id {
+                    state.error = "hyperdrive entry has duplicate id fields"
+                    return
+                }
+                seen_id = true
+                let value = f.value.as_str()
+                let .Some(id) = value else {
+                    state.error = "hyperdrive id must be a string"
+                    return
+                }
+                if id.is_empty() || id.len > 256 {
+                    state.error = "hyperdrive id must be 1 to 256 UTF-8 bytes"
+                    return
+                }
+                for i in 0..id.len {
+                    let b = id.byte(i)
+                    if b < 0x20 || b == 0x7f {
+                        state.error = "hyperdrive id must not contain control characters"
+                        return
+                    }
+                }
+                id_value = .Some(move id)
+            } else if key == "localConnectionString" {
+                if seen_local {
+                    state.error = "hyperdrive entry has duplicate localConnectionString fields"
+                    return
+                }
+                seen_local = true
+                let value = f.value.as_str()
+                let .Some(local) = value else {
+                    state.error = "hyperdrive localConnectionString must be a string"
+                    return
+                }
+                if !hyperdrive_connection_url(local) {
+                    state.error = "hyperdrive localConnectionString must be a PostgreSQL or MySQL connection URL"
+                    return
+                }
+            } else if key == "remote" {
+                if seen_remote {
+                    state.error = "hyperdrive entry has duplicate remote fields"
+                    return
+                }
+                seen_remote = true
+                if !f.value.is_bool() {
+                    state.error = "hyperdrive remote must be a boolean"
+                    return
+                }
+            } else {
+                state.error = "unsupported hyperdrive field"
+                return
+            }
+        }
+        if !state.error.is_empty() { return }
+        let .Some(binding_name) = binding else {
+            state.error = "hyperdrive entry requires a string binding"
+            return
+        }
+        let .Some(_) = id_value else {
+            state.error = "hyperdrive entry requires a string id"
+            return
+        }
+        add_binding(mut state, binding_name, "hyperdrive")
+    }
+}
+
 priv fn parse_ai(node: std.json.DocNode, mut state: ParseState) {
     if !node.is_object() {
         if state.error.is_empty() { state.error = "ai must be an object" }
@@ -1328,7 +1578,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
 }
 
 priv fn is_unsupported_key(key: str) -> bool {
-    for name in ["hyperdrive", "browser",
+    for name in ["browser",
         "mtls_certificates", "dispatch_namespaces", "workflows",
         "pipelines", "unsafe", "unsafe_bindings", "flagship",
         "logfwdr", "worker_loaders", "agent_memory", "images", "ai_search",
@@ -1412,7 +1662,7 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             key == "kv_namespaces" || key == "r2_buckets" || key == "d1_databases" ||
             key == "queues" || key == "services" || key == "assets" || key == "durable_objects" ||
             key == "version_metadata" || key == "ratelimits" || key == "analytics_engine_datasets" ||
-            key == "send_email" || key == "ai" || key == "vectorize" || is_unsupported_key(key)
+            key == "send_email" || key == "ai" || key == "vectorize" || key == "hyperdrive" || is_unsupported_key(key)
         if binding_key {
             if seen.contains(key) {
                 state.error = "duplicate configuration key ${safe_label(key)}"
@@ -1452,6 +1702,8 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             parse_ai(f.value, mut state)
         } else if key == "vectorize" {
             parse_vectorize(f.value, mut state)
+        } else if key == "hyperdrive" {
+            parse_hyperdrive(f.value, mut state)
         } else if is_unsupported_key(key) {
             report_unsupported(key, f.value, mut state)
         }
@@ -1612,6 +1864,7 @@ pub fn selectors(m: Manifest, family: str) -> str {
     else if family == "send_email" { want = "send_email" }
     else if family == "ai" { want = "ai" }
     else if family == "vectorize" { want = "vectorize" }
+    else if family == "hyperdrive" { want = "hyperdrive" }
     else { return "" }
     let cases = ""
     for binding in m.bindings {
@@ -1658,6 +1911,10 @@ pub fn selectors(m: Manifest, family: str) -> str {
             cases.push("case \"vectorize:\" + $name: return env[$name] && typeof env[$name].query === \"function\" && typeof env[$name].upsert === \"function\" && typeof env[$name].deleteByIds === \"function\" ? env[$name] : undefined;\n")
             continue
         }
+        if want == "hyperdrive" {
+            cases.push("case \"hyperdrive:\" + $name: {\n  const binding = env[$name];\n  return binding && typeof binding === \"object\" && !Array.isArray(binding) && typeof binding.connect === \"function\" ? binding : undefined;\n}\n")
+            continue
+        }
         let member = if want == "kv" { "getWithMetadata" }
             else if want == "r2" { "head" }
             else if want == "d1" { "prepare" }
@@ -1683,6 +1940,8 @@ priv fn secret_guards(m: Manifest) -> str {
             guards.push("if (name === $name && kind !== 2) return -2;\n")
         } else if binding.family == "secret" {
             guards.push("if (name === $name) return -2;\n")
+        } else if binding.family == "hyperdrive" {
+            guards.push("if (name === $name && kind !== 4) return -2;\n")
         }
     }
     guards
@@ -1703,6 +1962,7 @@ priv fn family_type(family: str) -> str {
     if family == "send_email" { return "worker.SendEmail" }
     if family == "ai" { return "worker.Ai" }
     if family == "vectorize" { return "worker.Vectorize" }
+    if family == "hyperdrive" { return "worker.Hyperdrive" }
     ""
 }
 
@@ -1721,6 +1981,7 @@ priv fn family_call(family: str) -> str {
     if family == "send_email" { return "send_email" }
     if family == "ai" { return "ai" }
     if family == "vectorize" { return "vectorize" }
+    if family == "hyperdrive" { return "hyperdrive" }
     ""
 }
 

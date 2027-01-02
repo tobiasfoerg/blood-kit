@@ -1,0 +1,194 @@
+namespace worker
+
+/// A declared Hyperdrive binding scoped to the current invocation.
+/// The runtime owns the binding and its connection parameters. The
+/// application owns the database client, including sockets, authentication,
+/// queries, transactions and closing connections.
+pub struct Hyperdrive {
+    priv target: BindingRef,
+}
+
+pub fn Env.hyperdrive(env: Env, name: str) -> Hyperdrive {
+    Hyperdrive { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+@derive(Copy)
+pub enum HyperdriveError {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or not a Hyperdrive binding.
+    WrongBinding,
+    /// The runtime returned a malformed connection URL.
+    Invalid,
+    /// A binding name or connection URL exceeded SDK limits.
+    LimitExceeded,
+    /// The runtime could not read the binding.
+    Unavailable,
+}
+
+priv fn hyperdrive_port_valid(port: str) -> bool {
+    if port.len == 0 || port.len > 5 { return false }
+    let n: u64 = 0
+    for i in 0..port.len {
+        let b = port.byte(i)
+        if b < '0' || b > '9' { return false }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n >= 1 && n <= 65535
+}
+
+priv fn hyperdrive_percent_valid(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len {
+        if value.byte(i) == '%' {
+            if i + 2 >= value.len { return false }
+            if !std.text.is_ascii_hexdigit(value.byte(i + 1)) ||
+                !std.text.is_ascii_hexdigit(value.byte(i + 2)) { return false }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn hyperdrive_host_valid(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.byte(0) == '[' {
+        let close: u64 = 0
+        let seen_close = false
+        let i: u64 = 1
+        while i < host.len {
+            let b = host.byte(i)
+            if b == ']' {
+                close = i
+                seen_close = true
+                break
+            }
+            if b == '[' || !(std.text.is_ascii_hexdigit(b) || b == ':' || b == '.') {
+                return false
+            }
+            i += 1
+        }
+        if !seen_close || close <= 1 { return false }
+        let has_colon = false
+        for j in 1..close {
+            if host.byte(j) == ':' { has_colon = true }
+        }
+        if !has_colon { return false }
+        if close + 1 == host.len { return true }
+        if host.byte(close + 1) != ':' { return false }
+        hyperdrive_port_valid(host[close + 2..host.len])
+    } else {
+        let port_sep: u64 = 0
+        let seen_sep = false
+        for i in 0..host.len {
+            let b = host.byte(i)
+            if b == '[' || b == ']' { return false }
+            if b == ':' {
+                if seen_sep { return false }
+                port_sep = i
+                seen_sep = true
+            }
+        }
+        if seen_sep {
+            if port_sep == 0 { return false }
+            hyperdrive_port_valid(host[port_sep + 1..host.len])
+        } else {
+            true
+        }
+    }
+}
+
+// Accept the connection URL shapes that Hyperdrive documents and Wrangler's
+// local schema accepts: PostgreSQL or MySQL scheme, explicit user and password,
+// a host (optionally with port) and a database path. Never echo the value.
+priv fn hyperdrive_url_valid(value: str) -> bool {
+    if value.is_empty() || value.len > 65536 { return false }
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if b <= 32 || b == 127 || b == '#' { return false }
+    }
+    if !hyperdrive_percent_valid(value) { return false }
+    let scheme_end: u64 = 0
+    let has_scheme = false
+    let i: u64 = 0
+    while i + 2 < value.len {
+        if value.byte(i) == ':' && value.byte(i + 1) == '/' && value.byte(i + 2) == '/' {
+            scheme_end = i
+            has_scheme = true
+            break
+        }
+        i += 1
+    }
+    if !has_scheme || scheme_end == 0 { return false }
+    let scheme = value[0..scheme_end]
+    if !(std.text.eq_ignore_ascii_case(scheme, "postgres") ||
+        std.text.eq_ignore_ascii_case(scheme, "postgresql") ||
+        std.text.eq_ignore_ascii_case(scheme, "mysql")) { return false }
+    let authority_start = scheme_end + 3
+    let authority_end = value.len
+    let j = authority_start
+    while j < value.len {
+        let b = value.byte(j)
+        if b == '/' || b == '?' {
+            authority_end = j
+            break
+        }
+        j += 1
+    }
+    if authority_end <= authority_start { return false }
+    if authority_end >= value.len || value.byte(authority_end) != '/' { return false }
+    let at: u64 = 0
+    let at_count: u64 = 0
+    for k in authority_start..authority_end {
+        if value.byte(k) == '@' {
+            at = k
+            at_count += 1
+        }
+    }
+    if at_count != 1 || at == authority_start || at + 1 >= authority_end { return false }
+    let colon: u64 = 0
+    let has_colon = false
+    let m = authority_start
+    while m < at {
+        if value.byte(m) == ':' {
+            colon = m
+            has_colon = true
+            break
+        }
+        m += 1
+    }
+    if !has_colon || colon == authority_start || colon + 1 >= at { return false }
+    let host_start = at + 1
+    let host = value[host_start..authority_end]
+    if !hyperdrive_host_valid(host) { return false }
+    let path_start = authority_end + 1
+    let path_end = value.len
+    let q = path_start
+    while q < value.len {
+        let b = value.byte(q)
+        if b == '?' {
+            path_end = q
+            break
+        }
+        q += 1
+    }
+    path_end > path_start
+}
+
+/// Run `body` with the binding's connection URL wrapped in `std.Redacted<str>`.
+/// Interpolation, `std.Show`, `dbg` and JSON encoding render `<REDACTED>`.
+/// Expose the URL only while constructing the caller-owned database client,
+/// and only during this turn. Do not log, return, store in continuation state
+/// or persist the connection URL. The SDK does not open, authenticate, query
+/// or pool database connections.
+pub fn Hyperdrive.with_connection_string<T>(drive: Hyperdrive,
+    body: |std.Redacted<str>| -> T from { body } fails E)
+    -> T needs { Environment } fails { HyperdriveError, E } {
+    if drive.target.name.is_empty() { fail .MissingBinding }
+    if drive.target.name.len > 256 { fail .LimitExceeded }
+    let connection = Environment.read_hyperdrive(drive)?
+    if !hyperdrive_url_valid(connection.expose()) { fail .Invalid }
+    body(connection)?
+}

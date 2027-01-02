@@ -119,6 +119,22 @@ configuration values such as limits, periods, scopes, namespace IDs and
 dataset names are omitted from generated source. See the
 [local telemetry example](../examples/telemetry/README.md).
 
+`hyperdrive` generates `worker.Hyperdrive` accessors with the same aliases,
+collision checks and named-environment isolation. Entries require a binding
+name and id, optionally a validated PostgreSQL/MySQL `localConnectionString`
+and boolean `remote`; IDs and connection values are omitted from generated
+source, selectors and compiled artifacts, and diagnostics never echo them or
+unknown field keys. URL validation uses
+`std.text.eq_ignore_ascii_case` for schemes and rejects multiple `@`
+separators, malformed bracketed hosts, bad percent escapes and fragments.
+The selector reads each declared name once and accepts only objects with a
+callable `connect`; the synchronous environment read reads `connectionString`
+once, uses a zeroed host buffer and adds no native binding method, port or
+resume family. Declared Hyperdrive names are guarded from generic environment
+reads (kind other than 4). The name `hyperdrive` is reserved only for `Env`
+methods, not for `Vars` or `Secrets`. See the
+[Hyperdrive example](../examples/hyperdrive/README.md).
+
 `durable_objects.bindings` generates `worker.DurableObjectNamespace`
 accessors. Declare the local class and its migration in Wrangler as in the
 [counter example](../examples/objects/README.md). Select one class per build.
