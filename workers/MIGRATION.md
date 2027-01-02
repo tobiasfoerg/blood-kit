@@ -1,8 +1,9 @@
 # Moving Workers to Bloods
 
-The cutover is pending. Keep existing pins until a reviewed Bloods revision
-containing the SDK is available. The [original repository](https://github.com/tobiasfoerg/workers-blood)
-retains its source history, issues and pull requests.
+The Workers SDK moved to Bloods in [#21](https://github.com/tobiasfoerg/bloods/pull/21).
+Open new issues and pull requests in [Bloods](https://github.com/tobiasfoerg/bloods).
+Existing `workers-blood` pins still refer to the [original repository](https://github.com/tobiasfoerg/workers-blood),
+which preserves the source history and discussions.
 
 | Former Workers path | Bloods path |
 | --- | --- |
@@ -15,8 +16,10 @@ retains its source history, issues and pull requests.
 
 ## Move an app
 
-Follow the [external app example](EXTERNAL.md). Pin `workers/pkg/worker`
-to a full Bloods commit with `caps: []` and explicitly set `src: "src"`.
+In the [external app example](EXTERNAL.md), replace `REV` with the verified
+Bloods commit [`b5abed539ae6020ee12254e1a4366257f7fef324`](https://github.com/tobiasfoerg/bloods/commit/b5abed539ae6020ee12254e1a4366257f7fef324).
+Check out that same commit for the CLI. Keep `caps: []` on the
+`workers/pkg/worker` dependency and explicitly set `src: "src"` in the app.
 Blood resolves `web_sys` and `router` from the same commit. If the app imports
 either directly, pin its path to that revision too. Regenerate and review
 the app's lock, then run `blood pkg fetch` on fresh machines.
@@ -51,13 +54,3 @@ All issue and PR numbers in this table belong to `workers-blood`.
 Preserve the original discussions about [hosted verification](https://github.com/tobiasfoerg/workers-blood/issues/112),
 [performance budgets](https://github.com/tobiasfoerg/workers-blood/issues/113)
 and [releases](https://github.com/tobiasfoerg/workers-blood/issues/114).
-
-## Historical pointer for maintainers
-
-After cutover approval and verification on Bloods main, the following text
-can go in the original repository's README:
-
-> The Workers SDK moved to [Bloods](https://github.com/tobiasfoerg/bloods/tree/main/workers).
-> Follow the [migration guide](https://github.com/tobiasfoerg/bloods/blob/main/workers/MIGRATION.md)
-> and open new issues and pull requests in [Bloods](https://github.com/tobiasfoerg/bloods).
-> This repository preserves the original implementation and discussions.
