@@ -122,7 +122,7 @@ and all its macOS packages together at one Updater revision. Use the
 [component release records](releases/README.md) to choose pins. Run
 `blood pkg lock` from the consumer root and
 review `package.lock` before `blood pkg fetch`. Each package includes the MIT
-license. The [external consumer check](tests/git-consumers.sh) builds the
+license. The [external consumer check](ci/git-consumers.sh) builds the
 Glass package manifest and Updater workspace grants from those guides.
 
 **Migrating from Rust or Rune?** Pin Cargo consumers to the
@@ -153,7 +153,7 @@ blood run glass_starter.main -- --smoke
 blood run glass_showcase.main -- --smoke
 state="$(mktemp -d)"
 blood run consumer.main -- "$(cd "$state" && pwd -P)"
-sh tests/git-consumers.sh
+sh ci/git-consumers.sh
 ```
 
 The [offline client](updater/tests/updater_consumer/main.blood) uses an unsigned,
@@ -161,7 +161,7 @@ synthetic app in a disposable directory. The last check takes examples,
 Git dependencies and guide manifests from committed `HEAD` and builds
 three independent workspaces. It runs the
 Glass smoke and offline client, builds the helper without launching it and
-checks symbol separation. Use `sh tests/git-consumers.sh public` to verify
+checks symbol separation. Use `sh ci/git-consumers.sh public` to verify
 the same commit from GitHub after publication.
 
 ### What CI runs

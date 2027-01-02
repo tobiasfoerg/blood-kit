@@ -56,11 +56,13 @@ release_base() {
     git ls-tree --name-only "$base" -- releases/components.json > "$out/registry" || return
     [[ -s $out/registry ]] || { reject 'the initial split cannot be released'; return 1; }
     record="releases/$component/version.txt"
-    if [[ $component == updater ]]; then
-        record=updater/releases/version.txt
+    if [[ $component == updater || $component == glass ]]; then
+        if [[ -f pkg/$component/$component/package.blood ]]; then
+            record="pkg/$component/releases/version.txt"
+        elif [[ $component == updater ]]; then record=updater/releases/version.txt; fi
         # Moving the inherited record adds a path without recording a version.
         git ls-tree --name-only "$base" -- "$record" > "$out/previous" || return
-        [[ -s $out/previous ]] || { reject 'the Updater layout change cannot be released'; return 1; }
+        [[ -s $out/previous ]] || { reject 'a layout change cannot be released'; return 1; }
     fi
     git diff --no-renames --name-only -z "$base" "$sha" > "$out/changes" || return
     while IFS= read -r -d '' path; do
@@ -153,7 +155,7 @@ verify() {
     suite 'Showcase smoke' blood --frozen run glass_showcase.main -- --smoke
     mkdir -m 700 "$out/state"
     suite 'Unsigned updater' blood --frozen run consumer.main -- "$out/state"
-    suite 'Git consumers, grants and helper isolation' sh tests/git-consumers.sh
+    suite 'Git consumers, grants and helper isolation' sh ci/git-consumers.sh
     suite 'Lock integrity' git diff --exit-code HEAD -- package.lock
     suite 'Final source and SHA' clean
 }

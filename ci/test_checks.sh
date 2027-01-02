@@ -46,7 +46,7 @@ for diff in '' 'M\0' "${guide%\\0}" 'D\0pkg/glass/README.md\0' 'A\0pkg/glass/REA
 done
 for path in package.lock workspace.blood pkg/glass/macos.blood updater/pkg/updater/client.blood updater/pkg/macarchive/package.blood \
     apps/glass-starter/package.blood apps/settings-mock/main.blood updater/apps/update-helper/main.blood \
-    tests/git-consumers.sh tests/glass_subscription/fixture_mac.m releases/components.json \
+    ci/git-consumers.sh tests/glass_subscription/fixture_mac.m releases/components.json \
     workers/pkg/worker/package.blood workers/examples/basic/package.blood \
     .github/workflows/checks.yml ci/checks.sh $'pkg/glass/README.md\nother'; do
     diff="${guide}M\\0$path\\0"
@@ -148,7 +148,7 @@ for tier in pull_request push schedule release; do
     for cmd in 'bash ci/test_checks.sh' 'bash releases/test_bloods.sh' 'bash releases/bloods.sh preview' \
         'blood pkg fetch' 'blood --frozen pkg lock' 'blood --frozen check' 'blood --frozen lint' \
         'blood --frozen test --slowest 5' 'blood --frozen test pkg/ updater/pkg/ workers/pkg/ --engine native --release --slowest 5' \
-        'sh tests/git-consumers.sh' 'git diff --exit-code HEAD -- package.lock'; do
+        'sh ci/git-consumers.sh' 'git diff --exit-code HEAD -- package.lock'; do
         grep -Fxq "$cmd" "$calls"
     done
     if [[ $tier == schedule ]]; then rejects grep 'bloods.sh check' "$calls"
@@ -161,7 +161,7 @@ for tier in pull_request push schedule release; do
     grep -Fxq "blood --frozen test $apps --engine native --release --slowest 5" "$calls"
     [[ $(grep -c '^blood --frozen build ' "$calls") == 2 && $(grep -c '^blood --frozen run ' "$calls") == 3 ]]
 done
-for token in releases/bloods.sh lock lint pkg/ --seeds tests/git-consumers.sh package.lock; do
+for token in releases/bloods.sh lock lint pkg/ --seeds ci/git-consumers.sh package.lock; do
     set +e
     simulate push "$token" > "$work/log"
     code=$?

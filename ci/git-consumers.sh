@@ -21,8 +21,20 @@ trap 'rm -rf "$tmp"' EXIT
 echo "Testing $url at $rev"
 
 # Keep example code and package API at the same revision even on a dirty tree.
-git archive "$rev" apps/glass-starter updater/tests/updater_consumer updater/apps/update-helper \
-  pkg/glass/README.md updater/pkg/updater/README.md >"$tmp/examples.tar"
+glass=pkg/glass
+examples=apps
+if git cat-file -e "$rev:pkg/glass/glass/package.blood" 2>/dev/null; then
+  glass=pkg/glass/glass
+  examples=pkg/glass/examples
+fi
+updater=updater
+libs=updater/pkg
+if git cat-file -e "$rev:pkg/updater/updater/package.blood" 2>/dev/null; then
+  updater=pkg/updater
+  libs=pkg/updater
+fi
+git archive "$rev" "$examples/glass-starter" "$updater/tests/updater_consumer" "$updater/apps/update-helper" \
+  "$glass/README.md" "$libs/updater/README.md" >"$tmp/examples.tar"
 tar -xf "$tmp/examples.tar" -C "$tmp"
 
 # Both guides supply a Workspace. Only Glass also supplies the Package;
@@ -68,9 +80,9 @@ check_helper_symbols() {
 # native symbols to the client, and Glass must work without the updater.
 for app in glass-starter updater_consumer update-helper; do
   case "$app" in
-    glass-starter) src=apps/glass-starter; entry=glass_starter.main ;;
-    updater_consumer) src=updater/tests/updater_consumer; entry=consumer.main ;;
-    update-helper) src=updater/apps/update-helper; entry=update_helper.main ;;
+    glass-starter) src=$examples/glass-starter; entry=glass_starter.main ;;
+    updater_consumer) src=$updater/tests/updater_consumer; entry=consumer.main ;;
+    update-helper) src=$updater/apps/update-helper; entry=update_helper.main ;;
   esac
   mkdir -p "$tmp/$app/app"
   (
@@ -79,30 +91,32 @@ for app in glass-starter updater_consumer update-helper; do
     export BLOOD_DB="$tmp/$app-store"
     cp "$tmp/$src/"*.blood app/
     if [ "$app" = glass-starter ]; then
-      manifest pkg/glass Workspace >workspace.blood
-      manifest pkg/glass Package >app/package.blood
+      manifest "$glass" Workspace >workspace.blood
+      manifest "$glass" Package >app/package.blood
     else
-      manifest updater/pkg/updater Workspace >workspace.blood
+      manifest "$libs/updater" Workspace >workspace.blood
       # Retain the example's direct permissions; change only the source.
-      awk -v url="$url" -v rev="$rev" '
+      awk -v url="$url" -v rev="$rev" -v libs="$libs" '
         /Dep { name: "update(helper|r)"/ {
           name = $4
           gsub(/[",]/, "", name)
-          sub(/allow_ffi:/, "source: .Git { url: \"" url "\", rev: \"" rev "\", path: \"updater/pkg/" name "\" }, allow_ffi:")
+          sub(/allow_ffi:/, "source: .Git { url: \"" url "\", rev: \"" rev "\", path: \"" libs "/" name "\" }, allow_ffi:")
         }
         { print }
       ' "$tmp/$src/package.blood" >app/package.blood
     fi
     blood pkg lock
-    if [ "$app" != glass-starter ]; then
+    if [ "$app" = glass-starter ]; then
+      grep -Fq "path: \"$glass\"" package.lock
+    else
       for package in updater macarchive macidentity macprocess; do
-        grep -Fq "path: \"updater/pkg/$package\"" package.lock
+        grep -Fq "path: \"$libs/$package\"" package.lock
       done
-      if [ "$app" = update-helper ]; then grep -Fq 'path: "updater/pkg/updatehelper"' package.lock; fi
+      if [ "$app" = update-helper ]; then grep -Fq "path: \"$libs/updatehelper\"" package.lock; fi
     fi
     blood pkg fetch --offline
-    blood check
-    blood build "$entry" -o "$PWD/program"
+    blood --frozen check
+    blood --frozen build "$entry" -o "$PWD/program"
     nm -gU program >symbols
     check_helper_symbols "$app"
     case "$app" in
