@@ -101,12 +101,17 @@ test("new package roots match existing elements, exclusions and package.lock", (
   const movedKv = "pkg/worker/worker/src/kv.blood";
   assert.deepEqual(affected([movedJson]), selected);
   assert.equal(affected(["pkg/worker/worker_build/kv.blood.in"]).length, 18);
+  assert.deepEqual(
+    affected(["pkg/worker/worker_build/templates/kv.blood.in"]),
+    affected([movedKv]),
+  );
   assert.equal(affected([movedKv]).length, 18);
   assert.equal(affected([movedKv, movedJson]).length, 20);
   assert.equal(affected(["package.lock"]).length, 24);
   for (const path of [
     "pkg/worker/worker/src/worker.blood",
     "pkg/worker/worker_build/entrypoint.mjs",
+    "pkg/worker/worker_build/host/adapter.mjs",
     "pkg/web/web_sys/src/body.blood",
     "pkg/web/web_sys/host/index.mjs",
     "pkg/web/router/src/pattern.blood",

@@ -37,9 +37,9 @@ export function affected(paths) {
     )
       continue;
     if (
-      /^(workers\/pkg\/worker\/src\/kv\.blood|workers\/pkg\/worker_build\/kv\.blood\.in)$/.test(
-        path,
-      )
+      path === "workers/pkg/worker/src/kv.blood" ||
+      path === "workers/pkg/worker_build/kv.blood.in" ||
+      path === "workers/pkg/worker_build/templates/kv.blood.in"
     ) {
       for (const route of ["get", "use", "chain"]) routes.add(route);
     } else if (path === "pkg/web_sys/src/json_response.blood") {
