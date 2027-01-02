@@ -51,7 +51,12 @@ export function createBridge({ memory, capabilities = [], extensions = [] }, ext
       if (entry?.type !== "bytes") return invalid;
       if (Number(length) !== entry.value.length) return badData;
       try {
-        view(address, length).set(entry.value);
+        const out = view(address, length);
+        if (typeof entry.value === "string") {
+          for (let i = 0; i < out.length; i++) out[i] = entry.value.charCodeAt(i);
+        } else {
+          out.set(entry.value);
+        }
         handles.delete(id);
         return entry.value.length;
       } catch {
@@ -99,10 +104,13 @@ export function createBridge({ memory, capabilities = [], extensions = [] }, ext
           return value > 0x7fffffff ? full : value;
         }
         if (value.length > limit) return full;
-        const bytes =
-          result === "Uint8Array"
-            ? value
-            : encoder.encode(result.startsWith("sequence<") ? JSON.stringify(value) : value);
+        if (result === "Uint8Array") return store("bytes", value);
+        const text = result.startsWith("sequence<") ? JSON.stringify(value) : value;
+        // Short ASCII results already have one UTF-8 byte per code unit. Keep
+        // the immutable snapshot until web_read supplies the destination.
+        if (typeof text === "string" && text.length <= 128 && !/[\x80-\uffff]/.test(text))
+          return store("bytes", text);
+        const bytes = encoder.encode(text);
         return bytes.length > limit ? full : store("bytes", bytes);
       } catch (error) {
         return error instanceof TypeError ? typeError : exception;
