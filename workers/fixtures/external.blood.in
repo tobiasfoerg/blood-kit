@@ -1,0 +1,14 @@
+namespace smoke
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(worker.Fetch)
+pub fn fetch(_request: worker.Request) -> worker.Response {
+    worker.Response.new(.Text("external")) ?? worker.Response.error()
+}
+
+test "external Worker" {
+    let response = worker.Response.new(.Text("external"))?
+    assert response.inner.status == 200
+}

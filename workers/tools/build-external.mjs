@@ -38,7 +38,7 @@ blood(["check", "--frozen"], ".", "inherit");
 const consumer = info(app);
 assert.equal(consumer.source.kind, "workspace");
 assert.equal(consumer.source.path, ".", "Run in the standalone package directory");
-assert.equal(consumer.src, "src");
+assert.equal(consumer.src, "src", 'Declare src: "src" explicitly in package.blood');
 const packages = new Map([
   ["worker", "workers/pkg/worker"],
   ["router", "pkg/router"],
