@@ -29,11 +29,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          source releases/bloods.sh
           shopt -s nullglob
           for dir in "$RUNNER_TEMP"/proposals/*; do
             name=${dir##*/}
-            dest="releases/$name"
-            if [[ "$name" == updater ]]; then dest=updater/releases; fi
+            dest=$(release_dir "$name")
             version=$(cat "$dir/$dest/version.txt")
             [[ "$name" =~ ^[a-z][a-z0-9_-]*$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
             prefix="release/$name/"
@@ -47,11 +47,12 @@ jobs:
             mkdir -p "$dest"
             cp "$dir/$dest/version.txt" "$dir/$dest/CHANGELOG.md" "$dest/"
             git add -- "$dest/version.txt" "$dest/CHANGELOG.md"
-            for file in "$dir"/{apps,pkg,tests,updater/apps,updater/pkg,updater/tests,workers/pkg,workers/examples}/*/package.blood; do
-              path=${file#"$dir/"}
-              cp "$file" "$path"
+            jq -er --arg name "$name" '.components[$name].paths[]' releases/components.json > "$RUNNER_TEMP/members"
+            while read -r member; do
+              path="$member/package.blood"
+              cp "$dir/$path" "$path"
               git add -- "$path"
-            done
+            done < "$RUNNER_TEMP/members"
             title="chore(release): $name-v$version"
             git -c user.name='github-actions[bot]' \
                 -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "$title"

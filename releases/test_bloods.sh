@@ -71,6 +71,11 @@ for units in '{}' '[]' null '{"one":null}' '{"one":{}}' \
     '{"workers":{"paths":["workers/README.md"],"depends":[]}}' \
     '{"workers":{"paths":["workers/pkg/.."],"depends":[]}}' \
     '{"workers":{"paths":["workers/bench/pilot"],"depends":[]}}' \
+    '{"workers":{"paths":["pkg/worker/bench/pilot"],"depends":[]}}' \
+    '{"workers":{"paths":["pkg/worker/worker","workers/pkg/worker_build"],"depends":[]}}' \
+    '{"glass":{"paths":["pkg/updater/updater"],"depends":[]}}' \
+    '{"router":{"paths":["pkg/web/web_sys"],"depends":[]}}' \
+    '{"updater":{"paths":["pkg/updater"],"depends":[]}}' \
     '{"workers":{"paths":["workers/pkg/worker"],"depends":["workers"]}}' \
     '{"one":{"paths":["workers/pkg/worker"],"depends":[]}}' \
     '{"workers":{"paths":["pkg/a"],"depends":[]}}'; do
@@ -95,6 +100,37 @@ for file in workspace.blood package.lock .github/workflows/checks.yml ci/checks.
     jq -e --slurpfile u "$tmp/units" '.direct==[] and .review==($u[0]|keys)' "$tmp/owners" >/dev/null
 done
 echo 'ok duplicate keys, invalid entries, cycles, ownership and transitive review'
+
+# The live checkout must use the active paths. Historical diffs (including
+# deletes in the move itself) must continue to resolve to the original owner.
+cat > "$tmp/families" <<'JSON'
+{"baseline":"v0.1.0","components":{
+ "glass":{"inherits":true,"paths":["pkg/glass/glass","pkg/glass/examples/glass-starter","pkg/glass/tests/glass_subscription"],"depends":[]},
+ "updater":{"inherits":true,"paths":["pkg/updater/updater","pkg/updater/apps/update-helper","pkg/updater/tests/updater_consumer"],"depends":[]},
+ "web_sys":{"paths":["pkg/web/web_sys"],"depends":[]},
+ "router":{"paths":["pkg/web/router"],"depends":["web_sys"]},
+ "workers":{"paths":["pkg/worker/worker","pkg/worker/worker_build","pkg/worker/examples/basic"],"depends":["router","web_sys"]}}}
+JSON
+parse_registry "$tmp/families" > "$tmp/future"
+for change in '.router.depends=[]' '.workers.depends=["router"]' '.workers.depends=["web_sys"]' \
+    '.glass.depends=["updater"]' '.updater.depends=["glass"]'; do
+    jq ".components |= ($change)" "$tmp/families" > "$tmp/input"
+    denied 'error' parse_registry "$tmp/input"
+done
+policy 'classify(["pkg/updater/client.blood","updater/pkg/updater/a","pkg/updater/updater/b"]).direct==["updater"] and
+    classify(["pkg/glass/glass/a","apps/glass-starter/a","tests/glass_subscription/b"]).direct==["glass"] and
+    classify(["pkg/worker/bench/pilot/package.blood","workers/pkg/worker/a","pkg/worker/examples/basic/a"]).direct==["workers"] and
+    classify(["pkg/web/router/a","pkg/router/b"])=={direct:["router"],review:["router","workers"]} and
+    classify(["pkg/web/web_sys/a","pkg/web_sys/b"])=={direct:["web_sys"],review:["router","web_sys","workers"]} and
+    classify(["pkg/web/wpt/run.mjs"])=={direct:[],review:["router","web_sys","workers"]} and
+    classify(["pkg/glass/releases/version.txt","pkg/updater/releases/CHANGELOG.md"])=={direct:[],review:["glass","updater"]}' \
+    -e < "$tmp/future" >/dev/null
+for file in pkg/updater/package.blood pkg/glass/package.blood pkg/worker/examples/unowned/a \
+    pkg/web/other/package.blood pkg/glass/releases/extra updater/pkg/updater/a workers/pkg/worker/a; do
+    denied 'error' policy 'classify_paths([$p]; true)' \
+        --arg p "$file" < "$tmp/future"
+done
+echo 'ok family paths, historical aliases and review-only records'
 
 policy '(["fix: x","perf(scope): x","feat: x","feat!: x","chore: x\n\nBREAKING CHANGE: x",
     "fix: x\nBREAKING-CHANGE: y","chore(release): example-v0.1.1","bad\nBREAKING CHANGE: x"] |
@@ -197,8 +233,13 @@ paths='releases/updater/version.txt\0updater/releases/version.txt\0releases/upda
 (
     # The current checkout contains only the destinations; the diff includes deletions.
     move_records=yes
-    relocated_records "$baseline"
-    if record_hash=changed relocated_records "$baseline"; then fail 'modified release record accepted'; fi
+    for family in glass updater; do
+        mkdir -p "pkg/$family/$family"
+        touch "pkg/$family/$family/package.blood"
+        relocated_records "$baseline" "$family"
+        if record_hash=changed relocated_records "$baseline" "$family"; then fail 'modified release record accepted'; fi
+        rm "pkg/$family/$family/package.blood"
+    done
 )
 paths='updater/releases/version.txt\0updater/releases/CHANGELOG.md\0updater/pkg/updater/package.blood\0updater/apps/update-helper/package.blood\0'
 proposed=$stage/updater

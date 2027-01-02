@@ -1,5 +1,12 @@
 # Component releases
 
+The registry lists current package paths. The planner also recognizes earlier
+paths when reading Git history, including both sides of a rename. A family
+move must keep every member with its original component and move inherited
+version and changelog files together without changing their bytes. Moving
+those files does not record a release. The release workflow stages only
+the manifests listed for the component in the registry.
+
 Updater owns five packages in `updater/pkg/`, the helper in `updater/apps/`
 and the consumer in `updater/tests/`. Their former paths count for historical
 diffs only. Stage all seven manifests together with `updater/releases/`.

@@ -17,7 +17,11 @@ export function smoke(affectedCases) {
 
 export function affected(paths) {
   const routes = new Set();
-  for (const path of paths) {
+  for (const file of paths) {
+    // Both the Git planner and the reporter classify both sides of a rename.
+    const path = file
+      .replace(/^pkg\/worker\/(?=worker(?:_build)?\/)/, "workers/pkg/")
+      .replace(/^pkg\/web\/(?=(?:web_sys|router)\/)/, "pkg/");
     // Match bloodBuild's archive roots. CI always takes its harness, fixture
     // binding seed and JS dependency graph from main.
     if (
@@ -33,9 +37,9 @@ export function affected(paths) {
     )
       continue;
     if (
-      /^(workers\/pkg\/worker\/src\/kv\.blood|workers\/pkg\/worker_build\/kv\.blood\.in)$/.test(
-        path,
-      )
+      path === "workers/pkg/worker/src/kv.blood" ||
+      path === "workers/pkg/worker_build/kv.blood.in" ||
+      path === "workers/pkg/worker_build/templates/kv.blood.in"
     ) {
       for (const route of ["get", "use", "chain"]) routes.add(route);
     } else if (path === "pkg/web_sys/src/json_response.blood") {

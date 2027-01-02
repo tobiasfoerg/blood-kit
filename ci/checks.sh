@@ -56,11 +56,13 @@ release_base() {
     git ls-tree --name-only "$base" -- releases/components.json > "$out/registry" || return
     [[ -s $out/registry ]] || { reject 'the initial split cannot be released'; return 1; }
     record="releases/$component/version.txt"
-    if [[ $component == updater ]]; then
-        record=updater/releases/version.txt
+    if [[ $component == updater || $component == glass ]]; then
+        if [[ -f pkg/$component/$component/package.blood ]]; then
+            record="pkg/$component/releases/version.txt"
+        elif [[ $component == updater ]]; then record=updater/releases/version.txt; fi
         # Moving the inherited record adds a path without recording a version.
         git ls-tree --name-only "$base" -- "$record" > "$out/previous" || return
-        [[ -s $out/previous ]] || { reject 'the Updater layout change cannot be released'; return 1; }
+        [[ -s $out/previous ]] || { reject 'a layout change cannot be released'; return 1; }
     fi
     git diff --no-renames --name-only -z "$base" "$sha" > "$out/changes" || return
     while IFS= read -r -d '' path; do
@@ -86,41 +88,63 @@ checkout() {
 # Only narrow the second native pass. Anything unknown means full coverage.
 examples_only() (
     [[ $event == pull_request ]] || return 1
+    local examples=apps helper=updater/apps
+    if [[ -d pkg/glass/examples ]]; then examples=pkg/glass/examples; fi
+    if [[ -d pkg/updater/apps ]]; then helper=pkg/updater/apps; fi
     git diff --no-renames --name-status -z "$base" HEAD > "$out/diff" || return 1
     [[ -s $out/diff ]] || return 1
     while IFS= read -r -d '' kind; do
         [[ $kind == M ]] || return 1
         IFS= read -r -d '' path || return 1
         case $path in
-            apps/glass-showcase/main.blood|apps/glass-showcase/interaction_tests.blood|\
-            apps/glass-starter/desktop.blood|apps/glass-starter/main.blood|\
-            apps/glass-starter/smoke.blood|pkg/glass/README.md) ;;
+            "$examples"/glass-showcase/main.blood|"$examples"/glass-showcase/interaction_tests.blood|\
+            "$examples"/glass-starter/desktop.blood|"$examples"/glass-starter/main.blood|\
+            "$examples"/glass-starter/smoke.blood|pkg/glass/README.md|pkg/glass/glass/README.md) ;;
             *) return 1 ;;
         esac
     done < "$out/diff"
     [[ -z $kind ]] || return 1
     shopt -s dotglob nullglob
-    local dirs=(apps/*/ updater/apps/*/)
-    [[ ${#dirs[@]} == 4 && ${dirs[0]} == apps/glass-showcase/ &&
-       ${dirs[1]} == apps/glass-starter/ && ${dirs[2]} == apps/settings-mock/ &&
-       ${dirs[3]} == updater/apps/update-helper/ ]]
+    local dirs=(apps/*/ pkg/glass/examples/*/ updater/apps/*/ pkg/updater/apps/*/)
+    [[ ${#dirs[@]} == 4 && ${dirs[0]} == "$examples/glass-showcase/" &&
+       ${dirs[1]} == "$examples/glass-starter/" && ${dirs[2]} == "$examples/settings-mock/" &&
+       ${dirs[3]} == "$helper/update-helper/" ]]
 )
 
+# Each registered path goes to exactly one native suite. Using pkg/ as
+# a target would also select every nested example, helper and fixture.
+partition() {
+    local dir
+    jq -er -L releases 'include "policy"; registry | members | keys[]' \
+        releases/components.json > "$out/dirs" || return
+    libraries=()
+    fixtures=()
+    glass=''
+    while IFS= read -r dir; do
+        case "/$dir/" in
+            */apps/*|*/examples/*|*/tests/*)
+                if [[ $coverage == examples && $dir == */settings-mock ]]; then continue; fi
+                fixtures+=("$dir/") ;;
+            *)
+                libraries+=("$dir/")
+                if [[ $dir == pkg/glass || $dir == pkg/glass/glass ]]; then glass=$dir/; fi ;;
+        esac
+    done < "$out/dirs"
+    [[ -n $glass && ${#libraries[@]} == 10 && ${#fixtures[@]} == "$expected_fixtures" ]] ||
+        reject 'unexpected native package or fixture partition'
+}
+
 versions() (
-    shopt -s dotglob nullglob
     local dir active
-    for dir in apps pkg tests updater/{apps,pkg,tests} workers/{pkg,examples}; do
-        [[ -d $dir && -r $dir && -x $dir ]] || { reject "missing or unreadable $dir"; return 1; }
-    done
-    for dir in . apps/*/ pkg/*/ tests/*/ updater/{apps,pkg,tests}/*/ workers/{pkg,examples}/*/; do
+    while IFS= read -r dir; do
         active=$(cd "$dir" && blood --version) || return
         [[ $active == 'blood 0.0.30 '* ]] || { reject "wrong Blood version in $dir"; return 1; }
-    done
+    done < <(printf '.\n'; cat "$out/dirs")
 )
 
 verify() {
     local coverage='all apps' revision=$event
-    local targets=(apps/ tests/ updater/apps/ updater/tests/ workers/examples/) native=(--engine native --release --slowest 5)
+    local libraries=() fixtures=() glass expected_fixtures=24 native=(--engine native --release --slowest 5)
     report $'## Bloods verification\n\n| Suite | Seconds | Result |\n|---|---:|---|'
     suite Checkout checkout
     suite 'CI policy' bash ci/test_checks.sh
@@ -130,22 +154,25 @@ verify() {
     fi
     suite 'History and tag checks' bash releases/bloods.sh preview
     if examples_only; then
-        targets=(apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/ workers/examples/)
+        expected_fixtures=23
         coverage=examples
     fi
     if [[ $event == release ]]; then revision="$component-v$version"; fi
     report "| $revision · $coverage | — | \`$sha\` |"
+    suite 'Native suite membership' partition
     suite 'Blood 0.0.30 in root and members' versions
     suite Dependencies blood pkg fetch
     suite 'Unchanged checkout after fetch' clean
     suite 'Frozen lock' blood --frozen pkg lock
+    suite 'Workspace membership' bash ci/members.sh
+    suite 'Membership controls' bash ci/test_members.sh
     suite 'Type check' blood --frozen check
     suite Lint blood --frozen lint
     suite 'Entire workspace' blood --frozen test --slowest 5
-    suite 'Native packages' blood --frozen test pkg/ updater/pkg/ workers/pkg/ "${native[@]}"
-    suite 'Native apps and fixtures' blood --frozen test "${targets[@]}" "${native[@]}"
+    suite 'Native packages' blood --frozen test "${libraries[@]}" "${native[@]}"
+    suite 'Native apps and fixtures' blood --frozen test "${fixtures[@]}" "${native[@]}"
     if [[ $event != pull_request ]]; then
-        suite 'Glass seeds 0–99' blood --frozen test pkg/glass/ --seeds 0:100 "${native[@]}"
+        suite 'Glass seeds 0–99' blood --frozen test "$glass" --seeds 0:100 "${native[@]}"
     fi
     suite 'Helper build' blood --frozen build update_helper.main -o "$out/BloodUpdater"
     suite 'Mock build' blood --frozen build settings_mock.main -o "$out/SettingsMock"
@@ -153,7 +180,7 @@ verify() {
     suite 'Showcase smoke' blood --frozen run glass_showcase.main -- --smoke
     mkdir -m 700 "$out/state"
     suite 'Unsigned updater' blood --frozen run consumer.main -- "$out/state"
-    suite 'Git consumers, grants and helper isolation' sh tests/git-consumers.sh
+    suite 'Git consumers, grants and helper isolation' sh ci/git-consumers.sh
     suite 'Lock integrity' git diff --exit-code HEAD -- package.lock
     suite 'Final source and SHA' clean
 }
