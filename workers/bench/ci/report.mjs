@@ -7,43 +7,103 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { affected, smoke, smokePairs } from "./scope.mjs";
 import { summarize } from "../paired.mjs";
+import { cases } from "../workload.mjs";
 import { libraryRevision, tool } from "../deltick-pin.mjs";
 
 const marker = "<!-- workers-blood:pr-benchmarks -->";
 const limit = 64 * 1024;
 const percent = (n) => `${n > 0 ? "+" : ""}${(n * 100).toFixed(2)}%`;
 
-export function table(data, identity, selected) {
+const labels = {
+  http: "Plain text",
+  json: "JSON",
+  stream: "Stream · 128 KiB",
+  get: "KV read",
+  use: "KV read + edit",
+  chain: "Linked KV reads",
+};
+
+function summary(rows) {
+  const mixed = rows.filter(({ lo, hi }) => lo < 0 && hi > 0).length;
+  const count = rows.length;
+  if (!mixed) return `Compared main and this PR across ${count} ${count === 1 ? "case" : "cases"}.`;
+  let scope = `${mixed} of ${count} cases`;
+  if (mixed === count) scope = count === 2 ? "both cases" : `all ${count} cases`;
+  if (count === 1) scope = "this case";
+  return `In ${scope}, the PR served more responses per second than main in some runs and fewer in others.`;
+}
+
+function caseLabel({ route, size }) {
+  const label = labels[route];
+  if (!size) return label;
+  if (size >= 1048576) return `${label} · ${size / 1048576} MiB`;
+  if (size >= 1024) return `${label} · ${size / 1024} KiB`;
+  return `${label} · ${size} B`;
+}
+
+function details(provenance, text) {
+  return [
+    "<details>",
+    text ? "<summary>Ranges, method and run details</summary>" : "<summary>Run details</summary>",
+    ...(text ? ["", text] : []),
+    "",
+    provenance,
+    "",
+    "</details>",
+  ].join("\n");
+}
+
+export function table(data, identity, selected, provenance = "") {
   for (const [key, value] of Object.entries(identity)) assert.equal(data[key], value);
-  if (data.status === "unsupported") return "Unsupported source tree (symlink or submodule).";
+  if (data.status === "unsupported")
+    return `Unsupported source tree (symlink or submodule).\n\n${details(provenance)}`;
   assert.equal(data.status, "ok");
   assert.equal(data.engine, "deltick");
   assert.equal(data.libraryRevision, libraryRevision);
   assert.equal(typeof data.aligned, "boolean");
   assert(Array.isArray(data.rows) && data.rows.length === selected.length);
+  const rows = selected.map((id, i) => summarize(data.rows[i], id, smokePairs));
   const lines = [
-    `Engine: \`${tool}\` at \`${libraryRevision}\`.`,
-    "Median correct responses/s. The range is the smallest to largest observed paired change. This small sample gives no confidence interval or verdict.",
-    ...(data.aligned
-      ? ["Blood pins were aligned so both disposable builds used the same compiler."]
-      : []),
+    summary(rows),
     "",
-    "Case | Main | Head | Median paired Δ | Observed range | Pairs",
-    "---|---:|---:|---:|---|---:",
+    "Median correct responses/s · Change compares paired runs.",
+    "",
+    "Case | Clients | Main | PR | Change",
+    "---|---:|---:|---:|---:",
   ];
+  const ranges = ["Case ID | Observed range", "---|---:"];
   for (const [i, id] of selected.entries()) {
-    const r = summarize(data.rows[i], id, smokePairs);
+    const fixture = cases.get(id);
+    const r = rows[i];
     lines.push(
       [
-        id,
+        caseLabel(fixture),
+        fixture.clients,
         r.base.toFixed(1),
         r.head.toFixed(1),
         percent(r.estimate),
-        `${percent(r.lo)} … ${percent(r.hi)}`,
-        r.n,
       ].join(" | "),
     );
+    ranges.push(`${id} | ${percent(r.lo)} … ${percent(r.hi)}`);
   }
+  const method = [
+    ...ranges,
+    "",
+    `Each case uses ${smokePairs} pairs of runs, alternating which revision goes first. Clients run concurrently.`,
+    "Change is the median of the per-pair changes (PR ÷ main − 1). It can differ from comparing the two medians above.",
+    "The range shows the smallest and largest observed changes. This small sample gives no confidence interval or verdict.",
+    "",
+    `Engine: \`${tool}\` at \`${libraryRevision}\`.`,
+    ...(data.aligned
+      ? ["Blood pins were aligned so both disposable builds used the same compiler."]
+      : []),
+  ].join("\n");
+  lines.push(
+    "",
+    "Advisory only. PR-supplied results from local Wrangler on shared CI.",
+    "",
+    details(provenance, method),
+  );
   return lines.join("\n");
 }
 
@@ -116,7 +176,12 @@ export async function report({ repository, workflow_run: event }, api, download)
   const complete = files.length === pull.changed_files;
   const scope = affected(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)));
   const selected = smoke(scope);
-  let result;
+  const provenance = [
+    `Smoke scope: ${complete ? `${selected.length} of ${scope.length} affected cases` : "unknown"}.`,
+    ...(pull.base.sha !== base ? [`Current main: \`${pull.base.sha}\`.`] : []),
+    `Main \`${base}\` → PR \`${head}\` · [Run](https://github.com/${repository.full_name}/actions/runs/${run.id}/attempts/${run.run_attempt})`,
+  ].join("\n");
+  let result, comparison;
   if (pull.base.sha !== base) result = "Main advanced since this run. No current comparison.";
   else if (!complete) result = "Unsupported: incomplete GitHub file list.";
   else if (!selected.length) {
@@ -126,7 +191,7 @@ export async function report({ repository, workflow_run: event }, api, download)
     result = "Benchmark failed or cancelled. No measurements.";
   else {
     try {
-      result = table(await download(identity), identity, selected);
+      comparison = table(await download(identity), identity, selected, provenance);
     } catch {
       result = "Unavailable: missing, invalid or mismatched benchmark data.";
     }
@@ -135,10 +200,8 @@ export async function report({ repository, workflow_run: event }, api, download)
     marker,
     `<!-- run: ${run.run_number}.${run.run_attempt} -->`,
     "### Worker benchmarks",
-    `Main \`${pull.base.sha}\` → PR \`${head}\` · [Run](https://github.com/${repository.full_name}/actions/runs/${run.id}/attempts/${run.run_attempt})`,
-    `Smoke scope: ${complete ? `${selected.length} of ${scope.length} affected cases` : "unknown"}. Advisory only: PR-supplied results on noisy hosted CI, local Wrangler.`,
     "",
-    result,
+    comparison ?? `${result}\n\n${details(provenance)}`,
   ].join("\n");
   const live = await api(`pulls/${pr}`);
   if (!current(live) || live.base.sha !== pull.base.sha) return;
