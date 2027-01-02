@@ -164,6 +164,9 @@ priv fn finish_step(move step: worker.Step<APP.State>, invocation: u64, head_onl
                 .SendEmail(action) => {
                     SEND_MAIL_STEP
                 },
+                .Ai(action) => {
+                    AI_STEP
+                },
                 .Email(action) => {
                     EMAIL_STEP
                 },
@@ -203,6 +206,7 @@ priv fn event(code: u32, info: [u8], bytes: [u8], family: u32, env: worker.Env, 
     RATE_LIMIT_EVENT
     SEND_MAIL_EVENT
     QUEUE_METRICS_EVENT
+    AI_EVENT
     KV_EVENT
     if family == 32 { return .Cache(cache_result(code, info, bytes, invocation)) }
     match code {

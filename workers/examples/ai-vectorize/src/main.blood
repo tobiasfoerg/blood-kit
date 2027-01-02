@@ -1,0 +1,107 @@
+namespace ai_vectorize_demo
+
+@derive(std.Json)
+pub struct State {
+    pub stage: str = "",
+    pub ticket: u32 = 0,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Response {
+    worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    .Reply(plain(status, text))
+}
+
+priv fn failure(err: worker.AiError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => reply(404, "missing_binding"),
+        .WrongBinding => reply(409, "wrong_binding"),
+        .Invalid => reply(400, "invalid"),
+        .LimitExceeded => reply(413, "limit_exceeded"),
+        .Scope => reply(409, "scope"),
+        .Timeout => reply(504, "timeout"),
+        .Unavailable => reply(503, "unavailable"),
+    }
+}
+
+priv fn vector() -> Vec<f64> {
+    Vec.filled(768, 0.125)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "POST" { return reply(405, "POST required") }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "invalid_url") }
+    match url.pathname() {
+        "/infer" => {
+            let messages: Vec<worker.AiMessage> = [
+                worker.AiMessage { role: "user", content: "Reply with a short confirmation." },
+            ]
+            .Ai(env.AI().chat(move messages, worker.AiChatOptions { timeout_ms: 10000 }), State { ticket: 1 })
+        },
+        "/embed" => {
+            let texts: Vec<str> = ["first example text", "second example text"]
+            .Ai(env.AI().embed(move texts, worker.AiEmbeddingOptions { timeout_ms: 10000 }), State { ticket: 2 })
+        },
+        "/vectors/upsert" => {
+            let vectors: Vec<worker.VectorizeVector> = [
+                worker.VectorizeVector {
+                    id: "example-a",
+                    values: vector(),
+                    metadata: "{\"kind\":\"example\"}",
+                },
+            ]
+            .Ai(env.VECTORS().upsert(move vectors, worker.VectorizeUpsertOptions { timeout_ms: 10000 }), State { ticket: 3 })
+        },
+        "/vectors/query" => {
+            let options = worker.VectorizeQueryOptions {
+                top_k: 3,
+                return_values: true,
+                return_metadata: .All,
+                timeout_ms: 10000,
+            }
+            .Ai(env.VECTORS().query(vector(), options), State { ticket: 4 })
+        },
+        "/vectors/delete" => {
+            let ids: Vec<str> = ["example-a"]
+            .Ai(env.VECTORS().delete_by_ids(move ids, worker.VectorizeDeleteOptions { timeout_ms: 10000 }), State { ticket: 5 })
+        },
+        "/search" => {
+            let texts: Vec<str> = ["first example text"]
+            .Ai(env.AI().embed(move texts, worker.AiEmbeddingOptions { timeout_ms: 10000 }), State { stage: "search", ticket: 6 })
+        },
+        _ => reply(404, "not_found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.AiEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    if state.ticket == 0 { return reply(500, "state") }
+    match move event {
+        .Ai(result) => match result {
+            .Text(_) => reply(200, "inferred"),
+            .Embeddings(vectors) => {
+                if state.stage == "search" {
+                    if vectors.is_empty() { return reply(502, "invalid") }
+                    let vector = vectors[0].clone()
+                    let options = worker.VectorizeQueryOptions {
+                        top_k: 3,
+                        return_metadata: .All,
+                        timeout_ms: 10000,
+                    }
+                    return .Ai(ctx.env().VECTORS().query(move vector, options),
+                        State { stage: "search-reply", ticket: state.ticket })
+                }
+                reply(200, "embedded:${vectors.len()}")
+            },
+            .Mutation(_) => reply(200, "mutated"),
+            .Query(query) => reply(200, "matches:${query.count}"),
+            .Error(err) => failure(err),
+        },
+        _ => reply(500, "unexpected_event"),
+    }
+}

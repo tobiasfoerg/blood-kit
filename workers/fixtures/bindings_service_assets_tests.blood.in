@@ -239,11 +239,11 @@ test "unsupported families still warn and strict mode can reject them" {
             "compatibility_date": "2026-01-01",
             "services": [{ "binding": "API", "service": "api" }],
             "assets": { "binding": "WEB", "directory": "./public" },
-            "ai": { "binding": "MODEL" }
+            "browser": { "binding": "MODEL" }
         }"#)?
         let m = manifest(dir.path(), "", "")?
         assert m.valid
-        assert m.warnings == ["unsupported binding family ai (MODEL)"]
+        assert m.warnings == ["unsupported binding family browser (MODEL)"]
         assert typed_source(m, "app").contains("worker.Env.service(env, \"API\")")
 
         write_config(dir.path(), "wrangler.jsonc", r#"{

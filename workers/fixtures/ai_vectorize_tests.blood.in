@@ -1,0 +1,325 @@
+namespace worker
+
+// Stage as worker/src/ai_vectorize_tests.blood in a disposable workspace.
+
+priv fn test_ai_binding() -> Ai {
+    Ai { target: BindingRef { invocation: 42, name: "AI" } }
+}
+
+priv fn test_vectorize_binding() -> Vectorize {
+    Vectorize { target: BindingRef { invocation: 42, name: "VECTORS" } }
+}
+
+priv fn test_chat(content: str) -> Vec<AiMessage> {
+    [AiMessage { role: "user", content: content.clone() }]
+}
+
+priv fn test_vector(dimensions: u64) -> Vec<f64> {
+    Vec.filled(dimensions, 0.5)
+}
+
+priv fn test_vector_entry(id: str) -> VectorizeVector {
+    VectorizeVector {
+        id: id.clone(),
+        values: test_vector(4),
+        r#namespace: "demo",
+        metadata: "{\"tag\":\"example\"}",
+    }
+}
+
+test "ai chat and embedding packets encode bounded supported models" {
+    let chat = test_ai_binding().chat(test_chat("private prompt"), AiChatOptions { timeout_ms: 250 })
+    let chat_packet = ai_packet(move chat, 42)
+    assert chat_packet.contains("\"op\":\"run\"")
+    assert chat_packet.contains("\"family\":\"ai\"")
+    assert chat_packet.contains("\"binding\":\"AI\"")
+    assert chat_packet.contains("\"model\":\"@cf/meta/llama-3.1-8b-instruct\"")
+    assert chat_packet.contains("\"messages\":[{\"role\":\"user\",\"content\":\"private prompt\"}]")
+    assert chat_packet.contains("\"timeout_ms\":250")
+    assert chat_packet.contains("\"error\":0")
+
+    let default_chat = test_ai_binding().chat(test_chat("default timeout"))
+    assert ai_packet(move default_chat, 42).contains("\"timeout_ms\":10000")
+
+    let texts: Vec<str> = ["first private text", "second private text"]
+    let embed = test_ai_binding().embed(move texts, AiEmbeddingOptions { timeout_ms: 1000 })
+    let embed_packet = ai_packet(move embed, 42)
+    assert embed_packet.contains("\"model\":\"@cf/baai/bge-base-en-v1.5\"")
+    assert embed_packet.contains("\"texts\":[\"first private text\",\"second private text\"]")
+    assert !embed_packet.contains("\"messages\":[{\"role\"")
+}
+
+test "ai packets reject stale and malformed requests without leaking inputs" {
+    let stale = test_ai_binding().chat(test_chat("stale private prompt"))
+    let stale_packet = ai_packet(move stale, 43)
+    assert stale_packet.contains("\"error\":15")
+    assert !stale_packet.contains("stale") && !stale_packet.contains("prompt") && !stale_packet.contains("AI")
+
+    let empty_binding = Ai { target: BindingRef { invocation: 42, name: "" } }
+    let empty = ai_packet(empty_binding.chat(test_chat("private")), 42)
+    assert empty.contains("\"error\":8") && !empty.contains("private") && !empty.contains("AI")
+
+    let long_binding = Ai { target: BindingRef { invocation: 42, name: std.text.join(Vec.filled(257, "A"), "") } }
+    assert ai_packet(long_binding.chat(test_chat("private")), 42).contains("\"error\":8")
+
+    let zero_timeout = test_ai_binding().chat(test_chat("private"), AiChatOptions { timeout_ms: 0 })
+    assert ai_packet(move zero_timeout, 42).contains("\"error\":8")
+    let long_timeout = test_ai_binding().chat(test_chat("private"), AiChatOptions { timeout_ms: 30001 })
+    assert ai_packet(move long_timeout, 42).contains("\"error\":7")
+
+    let no_messages: Vec<AiMessage> = []
+    assert ai_packet(test_ai_binding().chat(move no_messages), 42).contains("\"error\":8")
+    let bad_role: Vec<AiMessage> = [AiMessage { role: "tool", content: "private" }]
+    assert ai_packet(test_ai_binding().chat(move bad_role), 42).contains("\"error\":8")
+    let empty_content: Vec<AiMessage> = [AiMessage { role: "user", content: "" }]
+    assert ai_packet(test_ai_binding().chat(move empty_content), 42).contains("\"error\":8")
+    let long_content: Vec<AiMessage> = [AiMessage { role: "user", content: std.text.join(Vec.filled(4097, "x"), "") }]
+    let packet = ai_packet(test_ai_binding().chat(move long_content), 42)
+    assert packet.contains("\"error\":7") && !packet.contains("xxxx")
+    let too_many: Vec<AiMessage> = []
+    for _ in 0..17 { too_many.push(AiMessage { role: "user", content: "x" }) }
+    assert ai_packet(test_ai_binding().chat(move too_many), 42).contains("\"error\":7")
+    let total_large: Vec<AiMessage> = []
+    let chunk = std.text.join(Vec.filled(3000, "y"), "")
+    total_large.push(AiMessage { role: "user", content: chunk.clone() })
+    total_large.push(AiMessage { role: "assistant", content: chunk.clone() })
+    total_large.push(AiMessage { role: "user", content: chunk.clone() })
+    assert ai_packet(test_ai_binding().chat(move total_large), 42).contains("\"error\":7")
+
+    let no_texts: Vec<str> = []
+    assert ai_packet(test_ai_binding().embed(move no_texts), 42).contains("\"error\":8")
+    let empty_text: Vec<str> = [""]
+    assert ai_packet(test_ai_binding().embed(move empty_text), 42).contains("\"error\":8")
+    let nine: Vec<str> = []
+    for _ in 0..9 { nine.push("private") }
+    assert ai_packet(test_ai_binding().embed(move nine), 42).contains("\"error\":7")
+    let long_text: Vec<str> = [std.text.join(Vec.filled(2049, "z"), "")]
+    assert ai_packet(test_ai_binding().embed(move long_text), 42).contains("\"error\":7")
+    let text_total: Vec<str> = [std.text.join(Vec.filled(2000, "a"), ""), std.text.join(Vec.filled(2000, "b"), ""), std.text.join(Vec.filled(97, "c"), "")]
+    assert ai_packet(test_ai_binding().embed(move text_total), 42).contains("\"error\":7")
+}
+
+test "vectorize upsert query delete packets enforce dimensions and metadata limits" {
+    let vectors: Vec<VectorizeVector> = [test_vector_entry("vector-a"), test_vector_entry("vector-b")]
+    let upsert = test_vectorize_binding().upsert(move vectors, VectorizeUpsertOptions { timeout_ms: 750 })
+    let packet = ai_packet(move upsert, 42)
+    assert packet.contains("\"op\":\"upsert\"")
+    assert packet.contains("\"family\":\"vectorize\"")
+    assert packet.contains("\"binding\":\"VECTORS\"")
+    assert packet.contains("\"r#namespace\"") == false
+    assert packet.contains("\"namespace\":\"demo\"")
+    assert packet.contains("\"metadata\":\"{\\\"tag\\\":\\\"example\\\"}\"")
+    assert packet.contains("\"error\":0") && packet.contains("\"timeout_ms\":750")
+
+    let empty_vectors: Vec<VectorizeVector> = []
+    assert ai_packet(test_vectorize_binding().upsert(move empty_vectors), 42).contains("\"error\":8")
+    let duplicate: Vec<VectorizeVector> = [test_vector_entry("same"), test_vector_entry("same")]
+    assert ai_packet(test_vectorize_binding().upsert(move duplicate), 42).contains("\"error\":8")
+    let empty_id: Vec<VectorizeVector> = [test_vector_entry("")]
+    assert ai_packet(test_vectorize_binding().upsert(move empty_id), 42).contains("\"error\":8")
+    let long_id: Vec<VectorizeVector> = [test_vector_entry(std.text.join(Vec.filled(65, "i"), ""))]
+    assert ai_packet(test_vectorize_binding().upsert(move long_id), 42).contains("\"error\":8")
+    let long_namespace: Vec<VectorizeVector> = [VectorizeVector {
+        id: "a", values: test_vector(4), r#namespace: std.text.join(Vec.filled(65, "n"), ""),
+    }]
+    assert ai_packet(test_vectorize_binding().upsert(move long_namespace), 42).contains("\"error\":7")
+
+    let empty_dimension: Vec<VectorizeVector> = [VectorizeVector { id: "a", values: [] }]
+    assert ai_packet(test_vectorize_binding().upsert(move empty_dimension), 42).contains("\"error\":8")
+    let wide: Vec<VectorizeVector> = [VectorizeVector { id: "a", values: test_vector(1537) }]
+    assert ai_packet(test_vectorize_binding().upsert(move wide), 42).contains("\"error\":7")
+    let mismatched: Vec<VectorizeVector> = [test_vector_entry("a"), VectorizeVector { id: "b", values: test_vector(5) }]
+    assert ai_packet(test_vectorize_binding().upsert(move mismatched), 42).contains("\"error\":8")
+    let nonfinite: Vec<VectorizeVector> = [VectorizeVector { id: "a", values: [std.f64.NAN] }]
+    assert ai_packet(test_vectorize_binding().upsert(move nonfinite), 42).contains("\"error\":8")
+    let many: Vec<VectorizeVector> = []
+    for i in 0..101 { many.push(test_vector_entry("v${i}")) }
+    assert ai_packet(test_vectorize_binding().upsert(move many), 42).contains("\"error\":7")
+
+    let big_metadata: Vec<VectorizeVector> = [VectorizeVector {
+        id: "a", values: test_vector(4),
+        metadata: "{\"tag\":\"${std.text.join(Vec.filled(10241, "m"), "")}\"}",
+    }]
+    assert ai_packet(test_vectorize_binding().upsert(move big_metadata), 42).contains("\"error\":7")
+    for bad in [
+        "{", "[]", "\"text\"", "{\"tag\":[1]}", "{\"tag\":{\"nested\":true}}", "{\"tag\":null}",
+        "{}", "{\"tag\":1,\"tag\":2}",
+    ] {
+        let entry: Vec<VectorizeVector> = [VectorizeVector { id: "a", values: test_vector(4), metadata: bad.clone() }]
+        let bad_packet = ai_packet(test_vectorize_binding().upsert(move entry), 42)
+        assert bad_packet.contains("\"error\":8") && bad_packet.contains("\"vectors\":[]") && bad_packet.contains("\"binding\":\"\"")
+    }
+    let metadata_fields: Vec<str> = []
+    for i in 0..33 { metadata_fields.push("\"k${i}\":\"v\"") }
+    let fields = std.text.join(metadata_fields, ",")
+    let metadata = "{\"${fields}\"}"
+    let too_many_fields: Vec<VectorizeVector> = [VectorizeVector { id: "a", values: test_vector(4), metadata: move metadata }]
+    assert ai_packet(test_vectorize_binding().upsert(move too_many_fields), 42).contains("\"error\":8")
+
+    let query_options = VectorizeQueryOptions {
+        top_k: 5, r#namespace: "demo", return_values: true, return_metadata: .All,
+        filter: "{\"tag\":\"example\"}", timeout_ms: 900,
+    }
+    let query = test_vectorize_binding().query(test_vector(4), query_options)
+    let query_packet = ai_packet(move query, 42)
+    assert query_packet.contains("\"op\":\"query\"")
+    assert query_packet.contains("\"vector\":[0.5,0.5,0.5,0.5]")
+    assert query_packet.contains("\"top_k\":5")
+    assert query_packet.contains("\"return_metadata\":\"all\"")
+    assert query_packet.contains("\"return_values\":true")
+    assert query_packet.contains("\"namespace\":\"demo\"")
+    assert query_packet.contains("\"filter\":\"{\\\"tag\\\":\\\"example\\\"}\"")
+    assert query_packet.contains("\"timeout_ms\":900")
+
+    let default_query = test_vectorize_binding().query(test_vector(4))
+    let default_packet = ai_packet(move default_query, 42)
+    assert default_packet.contains("\"top_k\":5")
+    assert default_packet.contains("\"return_metadata\":\"none\"")
+    assert default_packet.contains("\"return_values\":false")
+    assert default_packet.contains("\"timeout_ms\":10000")
+
+    let zero_top: Vec<f64> = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move zero_top, VectorizeQueryOptions { top_k: 0 }), 42).contains("\"error\":8")
+    let hundred = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move hundred, VectorizeQueryOptions { top_k: 101 }), 42).contains("\"error\":7")
+    let fifty_one_values = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move fifty_one_values, VectorizeQueryOptions { top_k: 51, return_values: true }), 42).contains("\"error\":7")
+    let fifty_one_metadata = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move fifty_one_metadata, VectorizeQueryOptions { top_k: 51, return_metadata: .All }), 42).contains("\"error\":7")
+    let fifty_one_indexed = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move fifty_one_indexed, VectorizeQueryOptions { top_k: 51, return_metadata: .Indexed }), 42).contains("\"error\":7")
+    let fifty_indexed = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move fifty_indexed, VectorizeQueryOptions { top_k: 50, return_metadata: .Indexed }), 42).contains("\"error\":0")
+    let hundred_ok = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move hundred_ok, VectorizeQueryOptions { top_k: 100 }), 42).contains("\"error\":0")
+
+    let no_dimensions: Vec<f64> = []
+    assert ai_packet(test_vectorize_binding().query(move no_dimensions), 42).contains("\"error\":8")
+    let wide_query = test_vector(1537)
+    assert ai_packet(test_vectorize_binding().query(move wide_query), 42).contains("\"error\":7")
+    let nan_query: Vec<f64> = [std.f64.NAN]
+    assert ai_packet(test_vectorize_binding().query(move nan_query), 42).contains("\"error\":8")
+    let long_query_namespace = test_vector(4)
+    assert ai_packet(test_vectorize_binding().query(move long_query_namespace,
+        VectorizeQueryOptions { r#namespace: std.text.join(Vec.filled(65, "q"), "") }), 42).contains("\"error\":7")
+    for bad in [
+        "{", "[]", "{\"tag\":[1,2]}", "{\"tag\":{\"$$bad\":1}}", "{\"tag\":{\"$$in\":[]}}", "{}",
+        "{\"tag\":\"a\",\"tag\":\"b\"}", "{\"tag\":{\"$$gt\":1,\"$$gt\":2}}",
+        "{\"tag\":{\"$$in\":[\"a\"],\"$$in\":[\"b\"]}}",
+    ] {
+        let vector = test_vector(4)
+        let packet = ai_packet(test_vectorize_binding().query(move vector,
+            VectorizeQueryOptions { filter: bad.clone() }), 42)
+        assert packet.contains("\"error\":8") && packet.contains("\"filter\":\"\"") && packet.contains("\"binding\":\"\"")
+    }
+    let big_filter = test_vector(4)
+    let filter_text = "{\"tag\":\"${std.text.join(Vec.filled(4097, "f"), "")}\"}"
+    assert ai_packet(test_vectorize_binding().query(move big_filter,
+        VectorizeQueryOptions { filter: move filter_text }), 42).contains("\"error\":7")
+
+    let ids: Vec<str> = ["a", "b"]
+    let delete = test_vectorize_binding().delete_by_ids(move ids, VectorizeDeleteOptions { timeout_ms: 300 })
+    let delete_packet = ai_packet(move delete, 42)
+    assert delete_packet.contains("\"op\":\"delete\"") && delete_packet.contains("\"ids\":[\"a\",\"b\"]")
+    assert delete_packet.contains("\"timeout_ms\":300")
+    let empty_ids: Vec<str> = []
+    assert ai_packet(test_vectorize_binding().delete_by_ids(move empty_ids), 42).contains("\"error\":8")
+    let duplicates: Vec<str> = ["a", "a"]
+    assert ai_packet(test_vectorize_binding().delete_by_ids(move duplicates), 42).contains("\"error\":8")
+    let long_delete: Vec<str> = [std.text.join(Vec.filled(65, "d"), "")]
+    assert ai_packet(test_vectorize_binding().delete_by_ids(move long_delete), 42).contains("\"error\":8")
+    let many_ids: Vec<str> = []
+    for i in 0..101 { many_ids.push("id${i}") }
+    assert ai_packet(test_vectorize_binding().delete_by_ids(move many_ids), 42).contains("\"error\":7")
+
+    let stale_upsert = test_vectorize_binding().upsert([test_vector_entry("private")])
+    let stale_packet = ai_packet(move stale_upsert, 43)
+    assert stale_packet.contains("\"error\":15") && !stale_packet.contains("private") && !stale_packet.contains("VECTORS")
+}
+
+test "ai result decodes typed outputs and rejects malformed payloads" {
+    let .Text(text) = ai_result(0, std.bytes.of_str("{\"kind\":\"text\",\"text\":\"hello\"}")) else { assert false }
+    assert text == "hello"
+    let long_text = std.text.join(Vec.filled(32769, "t"), "")
+    let long_text_payload = "{\"kind\":\"text\",\"text\":\"${long_text}\"}"
+    assert ai_result(0, std.bytes.of_str(long_text_payload)) is .Error(.LimitExceeded)
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"text\",\"text\":1}")) is .Error(.Invalid)
+    assert ai_result(0, std.bytes.of_str("{")) is .Error(.Invalid)
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"unknown\"}")) is .Error(.Invalid)
+
+    let one: Vec<f64> = Vec.filled(768, 0.25)
+    let embedding_list: Vec<Vec<f64>> = [one.clone()]
+    let host = AiHostResult { kind: "embeddings", embeddings: move embedding_list }
+    let .Embeddings(vectors) = ai_result(0, std.bytes.of_str(std.json.encode(host))) else { assert false }
+    assert vectors.len() == 1 && vectors[0].len() == 768 && vectors[0][0] == 0.25
+
+    let bad_dimension = AiHostResult { kind: "embeddings", embeddings: [Vec.filled(767, 0.25)] }
+    assert ai_result(0, std.bytes.of_str(std.json.encode(bad_dimension))) is .Error(.Invalid)
+    let nine_embeddings: Vec<Vec<f64>> = []
+    for _ in 0..9 { nine_embeddings.push(one.clone()) }
+    let too_many = AiHostResult { kind: "embeddings", embeddings: move nine_embeddings }
+    assert ai_result(0, std.bytes.of_str(std.json.encode(too_many))) is .Error(.LimitExceeded)
+    let bad_embedding_json = "{\"kind\":\"embeddings\",\"embeddings\":[[1e999]]}"
+    assert ai_result(0, std.bytes.of_str(bad_embedding_json)) is .Error(.Invalid)
+
+    let .Mutation(mutation) = ai_result(0, std.bytes.of_str("{\"kind\":\"mutation\",\"mutation_id\":\"m-1\"}")) else { assert false }
+    assert mutation.mutation_id == "m-1"
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"mutation\",\"mutation_id\":\"\"}")) is .Error(.Invalid)
+    let long_mutation = "{\"kind\":\"mutation\",\"mutation_id\":\"${std.text.join(Vec.filled(257, "m"), "")}\"}"
+    assert ai_result(0, std.bytes.of_str(long_mutation)) is .Error(.Invalid)
+
+    let match_json = "{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"a\",\"score\":0.5,\"namespace\":\"demo\",\"metadata\":\"{\\\"tag\\\":\\\"x\\\"}\",\"values\":[0.25,0.5]}]}"
+    let .Query(result) = ai_result(0, std.bytes.of_str(match_json)) else { assert false }
+    assert result.count == 1 && result.matches.len() == 1
+    assert result.matches[0].id == "a" && result.matches[0].score == 0.5
+    assert result.matches[0].r#namespace == "demo"
+    assert result.matches[0].metadata == "{\"tag\":\"x\"}"
+    match result.matches[0].values {
+        .Some(values) => assert values.len() == 2 && values[0] == 0.25 && values[1] == 0.5,
+        .None => assert false,
+    }
+
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"query\",\"count\":2,\"matches\":[{\"id\":\"a\",\"score\":1.0}]}")) is .Error(.Invalid)
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"\",\"score\":1.0}]}")) is .Error(.Invalid)
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"a\",\"score\":\"high\"}]}")) is .Error(.Invalid)
+    assert ai_result(0, std.bytes.of_str("{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"a\",\"score\":1.0,\"metadata\":\"not json\"}]}")) is .Error(.Invalid)
+    for metadata in [
+        "{}", "{\"tag\":null}", "{\"tag\":{\"nested\":true}}", "{\"tag\":[1]}",
+        "{\"tag\":\"a\",\"tag\":\"b\"}", "{\"tag\":1e999}",
+    ] {
+        let item = AiHostMatch { id: "a", score: 1.0, metadata: metadata.clone() }
+        let matched: Vec<AiHostMatch> = [item]
+        let host = AiHostResult { kind: "query", count: 1, matches: move matched }
+        assert ai_result(0, std.bytes.of_str(std.json.encode(host))) is .Error(.Invalid)
+    }
+    let long_match_id = "{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"${std.text.join(Vec.filled(65, "i"), "")}\",\"score\":1.0}]}"
+    assert ai_result(0, std.bytes.of_str(long_match_id)) is .Error(.Invalid)
+    let long_match_metadata = "{\"kind\":\"query\",\"count\":1,\"matches\":[{\"id\":\"a\",\"score\":1.0,\"metadata\":\"{\\\"k\\\":\\\"${std.text.join(Vec.filled(10241, "m"), "")}\\\"}\"}]}"
+    assert ai_result(0, std.bytes.of_str(long_match_metadata)) is .Error(.LimitExceeded)
+    let wide: Vec<f64> = []
+    for _ in 0..1537 { wide.push(1.0) }
+    let host_match = AiHostMatch { id: "a", score: 1.0, values: .Some(move wide) }
+    let matched: Vec<AiHostMatch> = [host_match]
+    let wide_host = AiHostResult { kind: "query", count: 1, matches: move matched }
+    assert ai_result(0, std.bytes.of_str(std.json.encode(wide_host))) is .Error(.LimitExceeded)
+
+    assert ai_result(7, []) is .Error(.LimitExceeded)
+    assert ai_result(8, []) is .Error(.Invalid)
+    assert ai_result(9, []) is .Error(.Unavailable)
+    assert ai_result(11, []) is .Error(.Timeout)
+    assert ai_result(12, []) is .Error(.MissingBinding)
+    assert ai_result(13, []) is .Error(.WrongBinding)
+    assert ai_result(15, []) is .Error(.Scope)
+    assert ai_result(99, []) is .Error(.Unavailable)
+
+    let event: AiEvent = .Ai(.Error(.Timeout))
+    match move event {
+        .Ai(result) => assert result is .Error(.Timeout),
+        _ => assert false,
+    }
+    let mail_event: AiEvent = .SendEmail(.Accepted)
+    match move mail_event {
+        .SendEmail(result) => assert result is .Accepted,
+        _ => assert false,
+    }
+}

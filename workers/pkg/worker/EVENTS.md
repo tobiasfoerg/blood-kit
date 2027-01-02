@@ -24,8 +24,9 @@ takes `move message: worker.EmailEvent` to own its `web_sys.ReadableStream`.
 or an unhandled operation rejects the event. An async operation needs a
 `fetch_resume` callback. Use `worker.QueueEvent` as its first parameter for
 producer and Email forwarding results; it includes the earlier storage, stream, Fetch and Cache
-results. A failed operation resumes with an error: return `.Fail` if the
-event should fail. Avoid returning `.Done` on an error path.
+results. Workers AI and Vectorize use `worker.AiEvent`, which includes every
+`worker.QueueMetricsEvent` case. A failed operation resumes with an error: return
+`.Fail` if the event should fail. Avoid returning `.Done` on an error path.
 
 Only the owned JSON state (64 KiB maximum) crosses a wait in Blood. Store
 the action and any needed message indices there. Reacquire bindings through

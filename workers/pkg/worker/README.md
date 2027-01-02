@@ -65,17 +65,18 @@ Choose the narrowest event type that covers the handler. Each row includes
 the operations above it. The [builder](../worker_build/README.md) uses the
 resume signature to select host calls.
 
-| Resume parameter           | Additional steps    | Example                                          |
-| -------------------------- | ------------------- | ------------------------------------------------ |
-| `worker.Event`             | `.Fetch`, `.Cache`  | [Proxy](../examples/proxy/README.md)             |
-| `worker.ResourceEvent`     | `.Kv`, `.Stream`    | [KV](../examples/kv/README.md)                   |
-| `worker.R2Event`           | `.R2`               | [R2](../examples/r2/README.md)                   |
-| `worker.D1Event`           | `.D1`               | [D1](../examples/d1/README.md)                   |
-| `worker.SecretEvent`       | Secrets Store `get` | [Environment](../examples/environment/README.md) |
-| `worker.QueueEvent`        | `.Queue`, `.Email`  | [Events](../examples/events/README.md)           |
-| `worker.RateLimitEvent`    | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)     |
-| `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../examples/send-email/README.md)   |
-| `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../examples/events/README.md)           |
+| Resume parameter           | Additional steps    | Example                                                |
+| -------------------------- | ------------------- | ------------------------------------------------------ |
+| `worker.Event`             | `.Fetch`, `.Cache`  | [Proxy](../examples/proxy/README.md)                   |
+| `worker.ResourceEvent`     | `.Kv`, `.Stream`    | [KV](../examples/kv/README.md)                         |
+| `worker.R2Event`           | `.R2`               | [R2](../examples/r2/README.md)                         |
+| `worker.D1Event`           | `.D1`               | [D1](../examples/d1/README.md)                         |
+| `worker.SecretEvent`       | Secrets Store `get` | [Environment](../examples/environment/README.md)       |
+| `worker.QueueEvent`        | `.Queue`, `.Email`  | [Events](../examples/events/README.md)                 |
+| `worker.RateLimitEvent`    | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)           |
+| `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../examples/send-email/README.md)         |
+| `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../examples/events/README.md)                 |
+| `worker.AiEvent`           | `.Ai`               | [AI and Vectorize](../examples/ai-vectorize/README.md) |
 
 For [non-HTTP callbacks](EVENTS.md) return `.Done` or `.Fail` after the last
 operation. The same module can serve Fetch and receive other events.
@@ -388,6 +389,62 @@ Inbound `.Email` forwarding continues to use the incoming message.
 `bindings.aliases.jsonc` and update its callers. `Vars` and `Secrets` can
 still use that name. Regenerate affected accessors with
 `blood run worker_build -- types` and rebuild with the same configuration.
+
+### Workers AI and Vectorize
+
+`ai` and `vectorize` declarations generate independent `worker.Ai` and
+`worker.Vectorize` accessors. Both can be used in one Worker or separately and
+share the closed step family resumed through `worker.AiEvent`:
+
+```blood
+let messages: Vec<worker.AiMessage> = [
+    worker.AiMessage { role: "user", content: "Summarize the record." },
+]
+.Ai(env.AI().chat(move messages, worker.AiChatOptions { timeout_ms: 5000 }), state)
+```
+
+`Ai.chat` supports only `@cf/meta/llama-3.1-8b-instruct` with 1–16
+system/user/assistant messages (1–4,096 bytes each, 8,192 total) and returns
+`.Text` capped at 32,768 bytes. `Ai.embed` supports only
+`@cf/baai/bge-base-en-v1.5` with 1–8 texts (2,048 bytes each, 4,096 total) and
+return `.Embeddings` containing one finite 768-dimensional vector per text;
+the pinned `{ shape?, data, pooling? }` output shape is validated. Raw
+responses, streaming, WebSockets, batch jobs, tools and arbitrary models are
+excluded.
+
+`Vectorize.upsert` accepts 1–100 unique ids, 1–1,536 finite shared dimensions,
+an optional namespace up to 64 bytes and flat metadata JSON up to 10,240 bytes.
+`Vectorize.query` accepts 1–1,536 finite dimensions, `top_k` 1–100 (or 1–50
+when requesting values or any metadata mode other than `.None`), a namespace
+up to 64 bytes and a flat filter JSON of at most 4,096 bytes with the `$eq`,
+`$ne`, `$lt`, `$lte`, `$gt`, `$gte`, `$in` and `$nin` operators.
+`Vectorize.delete_by_ids` accepts 1–100 unique ids up to 64 bytes. Mutations
+return `.Mutation({ mutation_id })` from a nonempty `mutationId`; queries return
+`.Query({ matches, count })` with finite scores and metadata validated against
+the same flat rules (including finite numbers; nonfinite values never become
+`null`). Metadata input allows at most 32 flat unique fields with strings up to
+1,024 bytes, finite numbers, booleans or arrays of up to 16 such strings;
+duplicate keys in metadata and filters and duplicate filter operators are
+rejected. Vectorize mutations are asynchronous and may take a short indexing
+delay before becoming queryable; metadata filters require configured metadata
+indexes.
+
+Every call takes `timeout_ms` from 1 to 30,000 (default 10,000). The host
+clears its timer on success, error and timeout; AI aborts its signal and
+Vectorize ignores late settlements. Failures are `worker.AiError` categories
+`MissingBinding`, `WrongBinding`, `Invalid`, `LimitExceeded`, `Scope`, `Timeout`
+and `Unavailable`. Malformed host outputs are `Invalid` and oversized outputs
+are `LimitExceeded`. Inputs, embeddings, metadata and native error text are
+never logged or copied into results. `worker.AiEvent` includes every
+`worker.QueueMetricsEvent` case. See the
+[offline example and full limits](../examples/ai-vectorize/README.md).
+
+**Migration:** exhaustive matches on `worker.Operation` must add `.Ai(action)`
+and resume handlers use `worker.AiEvent`. If a generated `Env` accessor already
+uses `ai` or `vectorize`, give it a stable alias in `bindings.aliases.jsonc`;
+`Vars` and `Secrets` accessors may still use those names. Regenerate affected
+accessors with `blood run worker_build -- types` and rebuild with the same
+configuration.
 
 ### Durable Object namespaces
 

@@ -19,6 +19,7 @@ pub struct Pending<S> {
 pub enum Operation {
     Rpc(RpcOperation),
     SendEmail(SendEmailOperation),
+    Ai(AiOperation),
     RateLimit(RateLimitOperation),
     Email(EmailOperation),
     Queue(QueueOperation),
@@ -33,6 +34,11 @@ pub enum Operation {
 
 pub fn Step.SendEmail<S>(move op: SendEmailOperation, move state: S) -> Step<S> {
     .Pending(Pending { operation: .SendEmail(move op), state: move state })
+}
+
+/// Stage one closed AI or Vectorize subcommand on the shared step family.
+pub fn Step.Ai<S>(move op: AiOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Ai(move op), state: move state })
 }
 
 pub fn Step.Email<S>(move op: EmailOperation, move state: S) -> Step<S> {

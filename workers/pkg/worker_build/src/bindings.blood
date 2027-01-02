@@ -299,13 +299,13 @@ priv fn add_binding(mut state: ParseState, name: str, family: str,
     let scope = family_scope(family)
     let alias = alias_lookup(state.aliases, name)
     if alias is .Some(value) {
-        if scope == "env" && value == "send_email" {
+        if scope == "env" && (value == "send_email" || value == "ai" || value == "vectorize") {
             state.error = "invalid alias for binding ${safe_label(name)}"
             return
         }
         method = value
     } else {
-        if !usable_name(name) || (scope == "env" && name == "send_email") {
+        if !usable_name(name) || (scope == "env" && (name == "send_email" || name == "ai" || name == "vectorize")) {
             state.type_error = "binding ${safe_label(name)} requires an explicit stable alias"
         }
         method = name.clone()
@@ -1132,6 +1132,140 @@ priv fn parse_send_email(node: std.json.DocNode, mut state: ParseState) {
     }
 }
 
+priv fn parse_ai(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_object() {
+        if state.error.is_empty() { state.error = "ai must be an object" }
+        return
+    }
+    let binding: Option<str> = .None
+    let seen_binding = false
+    let seen_staging = false
+    let seen_remote = false
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if !state.error.is_empty() { return }
+        let key = f.key_str()
+        if key == "binding" {
+            if seen_binding {
+                state.error = "ai has duplicate binding fields"
+                return
+            }
+            seen_binding = true
+            let value = f.value.as_str()
+            let .Some(name) = value else {
+                state.error = "ai binding must be a string"
+                return
+            }
+            binding = .Some(move name)
+        } else if key == "staging" {
+            if seen_staging {
+                state.error = "ai has duplicate staging fields"
+                return
+            }
+            seen_staging = true
+            if !f.value.is_bool() {
+                state.error = "ai staging must be a boolean"
+                return
+            }
+        } else if key == "remote" {
+            if seen_remote {
+                state.error = "ai has duplicate remote fields"
+                return
+            }
+            seen_remote = true
+            if !f.value.is_bool() {
+                state.error = "ai remote must be a boolean"
+                return
+            }
+        } else {
+            state.error = "unsupported ai field ${safe_label(key)}"
+            return
+        }
+    }
+    let .Some(name) = binding else {
+        state.error = "ai requires a string binding"
+        return
+    }
+    add_binding(mut state, name, "ai")
+}
+
+priv fn parse_vectorize(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_array() {
+        if state.error.is_empty() { state.error = "vectorize must be an array" }
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        if !elem.is_object() {
+            state.error = "vectorize entries must be objects"
+            return
+        }
+        let binding: Option<str> = .None
+        let index_name: Option<str> = .None
+        let seen_binding = false
+        let seen_index = false
+        let seen_remote = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(f) {
+            if !state.error.is_empty() { return }
+            let key = f.key_str()
+            if key == "binding" {
+                if seen_binding {
+                    state.error = "vectorize entry has duplicate binding fields"
+                    return
+                }
+                seen_binding = true
+                let value = f.value.as_str()
+                let .Some(name) = value else {
+                    state.error = "vectorize binding must be a string"
+                    return
+                }
+                binding = .Some(move name)
+            } else if key == "index_name" {
+                if seen_index {
+                    state.error = "vectorize entry has duplicate index_name fields"
+                    return
+                }
+                seen_index = true
+                let value = f.value.as_str()
+                let .Some(name) = value else {
+                    state.error = "vectorize index_name must be a string"
+                    return
+                }
+                if name.is_empty() || name.len > 64 {
+                    state.error = "vectorize index_name must be 1 to 64 bytes"
+                    return
+                }
+                index_name = .Some(move name)
+            } else if key == "remote" {
+                if seen_remote {
+                    state.error = "vectorize entry has duplicate remote fields"
+                    return
+                }
+                seen_remote = true
+                if !f.value.is_bool() {
+                    state.error = "vectorize remote must be a boolean"
+                    return
+                }
+            } else {
+                state.error = "unsupported vectorize field ${safe_label(key)}"
+                return
+            }
+        }
+        if !state.error.is_empty() { return }
+        let .Some(name) = binding else {
+            state.error = "vectorize entry requires a string binding"
+            return
+        }
+        let .Some(_) = index_name else {
+            state.error = "vectorize entry requires a string index_name"
+            return
+        }
+        add_binding(mut state, name, "vectorize")
+    }
+}
+
 priv fn warn_family(mut state: ParseState, kind: str, name: Option<str>) {
     if name is .Some(value) {
         state.warnings.push("unsupported binding family $kind (${safe_label(value)})")
@@ -1182,7 +1316,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
         warn_nested_array(mut state, key, node, "bindings", "name")
     } else if key == "logfwdr" {
         warn_nested_array(mut state, key, node, "bindings", "name")
-    } else if key == "ai" || key == "browser" {
+    } else if key == "browser" {
         warn_family(mut state, key, first_field_string(node, "binding"))
     } else if key == "unsafe_bindings" {
         warn_named_array(mut state, key, node, "name")
@@ -1194,7 +1328,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
 }
 
 priv fn is_unsupported_key(key: str) -> bool {
-    for name in ["ai", "vectorize", "hyperdrive", "browser",
+    for name in ["hyperdrive", "browser",
         "mtls_certificates", "dispatch_namespaces", "workflows",
         "pipelines", "unsafe", "unsafe_bindings", "flagship",
         "logfwdr", "worker_loaders", "agent_memory", "images", "ai_search",
@@ -1278,7 +1412,7 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             key == "kv_namespaces" || key == "r2_buckets" || key == "d1_databases" ||
             key == "queues" || key == "services" || key == "assets" || key == "durable_objects" ||
             key == "version_metadata" || key == "ratelimits" || key == "analytics_engine_datasets" ||
-            key == "send_email" || is_unsupported_key(key)
+            key == "send_email" || key == "ai" || key == "vectorize" || is_unsupported_key(key)
         if binding_key {
             if seen.contains(key) {
                 state.error = "duplicate configuration key ${safe_label(key)}"
@@ -1314,6 +1448,10 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             parse_analytics_engine_datasets(f.value, mut state)
         } else if key == "send_email" {
             parse_send_email(f.value, mut state)
+        } else if key == "ai" {
+            parse_ai(f.value, mut state)
+        } else if key == "vectorize" {
+            parse_vectorize(f.value, mut state)
         } else if is_unsupported_key(key) {
             report_unsupported(key, f.value, mut state)
         }
@@ -1472,6 +1610,8 @@ pub fn selectors(m: Manifest, family: str) -> str {
     else if family == "ratelimit" || family == "ratelimits" { want = "ratelimit" }
     else if family == "analytics" || family == "analytics_engine" || family == "analytics_engine_datasets" { want = "analytics" }
     else if family == "send_email" { want = "send_email" }
+    else if family == "ai" { want = "ai" }
+    else if family == "vectorize" { want = "vectorize" }
     else { return "" }
     let cases = ""
     for binding in m.bindings {
@@ -1514,6 +1654,10 @@ pub fn selectors(m: Manifest, family: str) -> str {
             cases.push("case \"version_metadata:\" + $name: return env[$name] && typeof env[$name] === \"object\" && !Array.isArray(env[$name]) && typeof env[$name].id === \"string\" && typeof env[$name].tag === \"string\" && typeof env[$name].timestamp === \"string\" ? env[$name] : undefined;\n")
             continue
         }
+        if want == "vectorize" {
+            cases.push("case \"vectorize:\" + $name: return env[$name] && typeof env[$name].query === \"function\" && typeof env[$name].upsert === \"function\" && typeof env[$name].deleteByIds === \"function\" ? env[$name] : undefined;\n")
+            continue
+        }
         let member = if want == "kv" { "getWithMetadata" }
             else if want == "r2" { "head" }
             else if want == "d1" { "prepare" }
@@ -1522,6 +1666,7 @@ pub fn selectors(m: Manifest, family: str) -> str {
             else if want == "secret" { "get" }
             else if want == "ratelimit" { "limit" }
             else if want == "analytics" { "writeDataPoint" }
+            else if want == "ai" { "run" }
             else { "fetch" }
         cases.push("case \"$want:\" + $name: return typeof env[$name]?.$member === \"function\" ? env[$name] : undefined;\n")
     }
@@ -1556,6 +1701,8 @@ priv fn family_type(family: str) -> str {
     if family == "ratelimit" { return "worker.RateLimit" }
     if family == "analytics" { return "worker.AnalyticsEngine" }
     if family == "send_email" { return "worker.SendEmail" }
+    if family == "ai" { return "worker.Ai" }
+    if family == "vectorize" { return "worker.Vectorize" }
     ""
 }
 
@@ -1572,6 +1719,8 @@ priv fn family_call(family: str) -> str {
     if family == "ratelimit" { return "rate_limit" }
     if family == "analytics" { return "analytics_engine" }
     if family == "send_email" { return "send_email" }
+    if family == "ai" { return "ai" }
+    if family == "vectorize" { return "vectorize" }
     ""
 }
 

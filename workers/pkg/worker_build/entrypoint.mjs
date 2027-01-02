@@ -1220,6 +1220,7 @@ function createRuntime() {
     rateLimit: 251,
     sendEmail: 252,
     queueMetrics: 253,
+    ai: 254,
     cache: 32,
     fetch: 64,
     store: 96,
@@ -2492,6 +2493,245 @@ function createRuntime() {
       return { code: 9 }
     }
   }
+  // @ai
+  const aiChatModel = "@cf/meta/llama-3.1-8b-instruct"
+  const aiEmbeddingModel = "@cf/baai/bge-base-en-v1.5"
+  const aiEmbeddingDimensions = 768
+  const aiTimeoutError = Symbol("ai-timeout")
+
+  function aiByteLength(text) {
+    try {
+      return encoder.encode(text).length
+    } catch {
+      return Infinity
+    }
+  }
+
+  function aiFiniteVector(value, dimensions) {
+    if (!Array.isArray(value) || value.length !== dimensions) return false
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i]
+      if (typeof item !== "number" || !Number.isFinite(item)) return false
+    }
+    return true
+  }
+
+  function aiMetadataValid(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false
+    const proto = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) return false
+    const keys = Object.keys(value)
+    if (keys.length === 0 || keys.length > 32) return false
+    for (const key of keys) {
+      if (key.length === 0 || aiByteLength(key) > 128) return false
+      const item = value[key]
+      if (typeof item === "string") {
+        if (aiByteLength(item) > 1024) return false
+      } else if (typeof item === "boolean") {
+        continue
+      } else if (typeof item === "number") {
+        if (!Number.isFinite(item)) return false
+      } else if (Array.isArray(item)) {
+        if (item.length > 16) return false
+        for (const element of item) {
+          if (typeof element !== "string" || aiByteLength(element) > 1024) return false
+        }
+      } else {
+        return false
+      }
+    }
+    return true
+  }
+
+  function aiResult(payload) {
+    let bytes
+    try {
+      bytes = encoder.encode(JSON.stringify(payload))
+    } catch {
+      return { code: 8 }
+    }
+    return bytes.length <= bodyLimit ? { code: 0, bytes } : { code: 7 }
+  }
+
+  async function aiOperation(scope, op) {
+    if (!op || typeof op !== "object") return { code: 8 }
+    if (op.error) return { code: op.error }
+    if (!Number.isInteger(op.timeout_ms) || op.timeout_ms < 1 || op.timeout_ms > 30000)
+      return { code: 8 }
+    const family = op.family
+    const kind = op.op
+    if (!(
+      (family === "ai" && kind === "run") ||
+      (family === "vectorize" && (kind === "upsert" || kind === "query" || kind === "delete"))
+    ))
+      return { code: 8 }
+    if (typeof op.binding !== "string") return { code: 8 }
+    const env = scope.env
+    let target
+    try {
+      if (!Object.hasOwn(env, op.binding)) return { code: 12 }
+      target = (() => {
+        switch (family + ":" + op.binding) {
+          /* AI */
+          /* VECTORIZE */
+          default:
+            return undefined
+        }
+      })()
+    } catch {
+      return { code: 9 }
+    }
+    if (!target) return { code: 13 }
+
+    let controller
+    let call
+    try {
+      if (family === "ai") {
+        if (op.model === aiChatModel) {
+          controller = new AbortController()
+          const messages = op.messages.map(({ role, content }) => ({ role, content }))
+          call = async () =>
+            await target.run(aiChatModel, { messages }, { signal: controller.signal })
+        } else if (op.model === aiEmbeddingModel) {
+          controller = new AbortController()
+          call = async () =>
+            await target.run(aiEmbeddingModel, { text: op.texts }, { signal: controller.signal })
+        } else {
+          return { code: 8 }
+        }
+      } else if (kind === "upsert") {
+        const vectors = op.vectors.map((vector) => {
+          const entry = { id: vector.id, values: vector.values }
+          if (vector.namespace) entry.namespace = vector.namespace
+          if (vector.metadata) entry.metadata = JSON.parse(vector.metadata)
+          return entry
+        })
+        call = async () => await target.upsert(vectors)
+      } else if (kind === "query") {
+        const options = {
+          topK: op.top_k,
+          returnValues: op.return_values,
+          returnMetadata: op.return_metadata,
+        }
+        if (op.namespace) options.namespace = op.namespace
+        if (op.filter) options.filter = JSON.parse(op.filter)
+        call = async () => await target.query(op.vector, options)
+      } else if (kind === "delete") {
+        call = async () => await target.deleteByIds(op.ids)
+      } else {
+        return { code: 8 }
+      }
+    } catch {
+      return { code: 8 }
+    }
+
+    let timer
+    let expired = false
+    let result
+    try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true
+          try {
+            controller?.abort()
+          } catch {}
+          reject(aiTimeoutError)
+        }, op.timeout_ms)
+      })
+      result = await Promise.race([call(), deadline])
+    } catch {
+      return { code: expired ? 11 : 9 }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+
+    try {
+      if (family === "ai") {
+        if (op.model === aiChatModel) {
+          if (!result || typeof result !== "object" || typeof result.response !== "string")
+            return { code: 8 }
+          if (aiByteLength(result.response) > 32768) return { code: 7 }
+          return aiResult({ kind: "text", text: result.response })
+        }
+        if (!result || typeof result !== "object" || !Array.isArray(result.data)) return { code: 8 }
+        if (result.data.length !== op.texts.length) return { code: 8 }
+        if (result.shape !== undefined) {
+          if (
+            !Array.isArray(result.shape) ||
+            result.shape.length !== 2 ||
+            result.shape[0] !== result.data.length ||
+            result.shape[1] !== aiEmbeddingDimensions
+          )
+            return { code: 8 }
+        }
+        if (result.pooling !== undefined && !["mean", "cls"].includes(result.pooling))
+          return { code: 8 }
+        const embeddings = []
+        for (const vector of result.data) {
+          if (!aiFiniteVector(vector, aiEmbeddingDimensions)) return { code: 8 }
+          embeddings.push(Array.from(vector))
+        }
+        return aiResult({ kind: "embeddings", embeddings })
+      }
+      if (kind === "upsert" || kind === "delete") {
+        if (
+          !result ||
+          typeof result !== "object" ||
+          typeof result.mutationId !== "string" ||
+          result.mutationId.length === 0 ||
+          aiByteLength(result.mutationId) > 256
+        )
+          return { code: 8 }
+        return aiResult({ kind: "mutation", mutation_id: result.mutationId })
+      }
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !Array.isArray(result.matches) ||
+        !Number.isSafeInteger(result.count) ||
+        result.count !== result.matches.length ||
+        result.count > op.top_k
+      )
+        return { code: 8 }
+      const matches = []
+      for (const match of result.matches) {
+        if (
+          !match ||
+          typeof match !== "object" ||
+          typeof match.id !== "string" ||
+          !match.id ||
+          aiByteLength(match.id) > 64 ||
+          typeof match.score !== "number" ||
+          !Number.isFinite(match.score)
+        )
+          return { code: 8 }
+        const output = { id: match.id, score: match.score }
+        if (match.namespace !== undefined) {
+          if (typeof match.namespace !== "string" || aiByteLength(match.namespace) > 64)
+            return { code: 8 }
+          output.namespace = match.namespace
+        }
+        if (match.metadata !== undefined) {
+          if (!aiMetadataValid(match.metadata)) return { code: 8 }
+          const metadata = JSON.stringify(match.metadata)
+          if (typeof metadata !== "string") return { code: 8 }
+          if (aiByteLength(metadata) > 10240) return { code: 7 }
+          output.metadata = metadata
+        }
+        if (match.values !== undefined) {
+          if (!aiFiniteVector(match.values, op.vector.length)) return { code: 8 }
+          output.values = Array.from(match.values)
+        } else if (op.return_values) {
+          return { code: 8 }
+        }
+        matches.push(output)
+      }
+      return aiResult({ kind: "query", count: result.count, matches })
+    } catch {
+      return { code: 8 }
+    }
+  }
+  // @end
   // @steps
   async function rateLimitOperation(scope, op) {
     if (op.error) return { code: op.error }
@@ -2594,6 +2834,9 @@ function createRuntime() {
       // @send_email
       case stepFlag.sendEmail:
         return sendEmail(scope, op)
+      // @ai
+      case stepFlag.ai:
+        return aiOperation(scope, op)
       // @producers
       case stepFlag.queueMetrics:
         return queueMetrics(scope.env, op)
@@ -2632,11 +2875,13 @@ function createRuntime() {
       const limit =
         family === stepFlag.sendEmail
           ? 6 * (65536 + 4 * 256) + 256
-          : family === stepFlag.queue
-            ? 2 * 1024 * 1024
-            : family === stepFlag.rateLimit
-              ? 6 * 65536 + 2048
-              : metadataLimit
+          : family === stepFlag.ai
+            ? 4 * 1024 * 1024
+            : family === stepFlag.queue
+              ? 2 * 1024 * 1024
+              : family === stepFlag.rateLimit
+                ? 6 * 65536 + 2048
+                : metadataLimit
       const op = command.length > limit ? null : JSON.parse(decoder.decode(command))
       // State cannot retain a stream. Release an ignored GET before starting
       // another resource operation, so idle bodies cannot exhaust connections.

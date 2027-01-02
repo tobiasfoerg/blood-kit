@@ -97,6 +97,18 @@ adapter for `worker.SendEmailEvent` includes the selected address restrictions
 in its generated JavaScript. Treat build artifacts as sensitive. Rebuild after
 editing an address, even when the generated Blood accessor is unchanged.
 
+[`ai` and `vectorize`](../examples/ai-vectorize/README.md) generate independent
+`worker.Ai` and `worker.Vectorize` accessors and selectors. Validate `ai`
+objects with a binding name and optional boolean `staging`/`remote`, and
+`vectorize` arrays with a binding name, a 1–64 byte `index_name` and optional
+boolean `remote`. Index names and flags stay out of generated source. Named
+environments declare their own bindings; `Env` accessors named `ai` and
+`vectorize` require stable aliases (`Vars` and `Secrets` may use those names).
+A resume handler using `worker.AiEvent` enables step
+family 254 through the closed `run`, `upsert`, `query` and `delete`
+subcommands. `worker.AiEvent` includes the `QueueMetricsEvent` cases, so selecting
+it also compiles the Send Email continuation support.
+
 `version_metadata`, `ratelimits` and `analytics_engine_datasets` generate
 `worker.VersionMetadata`, `worker.RateLimit` and `worker.AnalyticsEngine`
 accessors, subject to the same aliases, collision checks and named-environment
