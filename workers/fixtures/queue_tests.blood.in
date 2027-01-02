@@ -49,3 +49,101 @@ test "queue result maps binding and host errors" {
     assert queue_result(15) is .Error(.Scope)
     assert queue_result(99) is .Error(.Failed)
 }
+
+test "queue packets preserve empty and arbitrary binary bodies" {
+    let queue = test_queue()
+    let empty: Vec<u8> = []
+    let empty_packet = queue_packet(queue.send(QueueSend.bytes(move empty)), 42)
+    assert empty_packet.contains("\"error\":0") && empty_packet.contains("\"bytes\":[]")
+    let .Ok(empty_command) = try std.json.decode<QueueCommand>(empty_packet) else { assert false; return }
+    assert !empty_command.messages[0].json && empty_command.messages[0].body.is_empty()
+    let .Some(empty_bytes) = empty_command.messages[0].bytes else { assert false; return }
+    assert empty_bytes.len() == 0
+
+    let input: Vec<u8> = [0u8, 1, 2, 127, 128, 255, 254, 65, 0].to_vec()
+    let packet = queue_packet(queue.send(QueueSend.bytes(move input)), 42)
+    let .Ok(command) = try std.json.decode<QueueCommand>(packet) else { assert false; return }
+    let .Some(bytes) = command.messages[0].bytes else { assert false; return }
+    assert bytes.len() == 9 && bytes[0] == 0 && bytes[1] == 1 && bytes[2] == 2
+    assert bytes[3] == 127 && bytes[4] == 128 && bytes[5] == 255 && bytes[6] == 254
+    assert bytes[7] == 65 && bytes[8] == 0
+
+    let empty_batch = queue.send_batch([QueueSend.bytes(Vec.filled(0, 0))])
+    let batch_packet = queue_packet(move empty_batch, 42)
+    let .Ok(batch) = try std.json.decode<QueueCommand>(batch_packet) else { assert false; return }
+    assert batch.batch && batch.error == 0 && batch.messages.len() == 1
+    let .Some(batch_bytes) = batch.messages[0].bytes else { assert false; return }
+    assert batch_bytes.len() == 0
+}
+
+test "queue binary limits count raw bytes before dispatch" {
+    let queue = test_queue()
+    assert queue_packet(queue.send(QueueSend.bytes(Vec.filled(128000, 7))), 42).contains("\"error\":0")
+    let oversized = queue_packet(queue.send(QueueSend.bytes(Vec.filled(128001, 7))), 42)
+    assert oversized == "{\"binding\":\"\",\"batch\":false,\"delay\":null,\"messages\":[],\"error\":7}"
+    let full = QueueSend.bytes(Vec.filled(64000, 7))
+    assert queue_packet(queue.send_batch([full.clone(), full.clone(), full.clone(), full.clone()]), 42).contains("\"error\":0")
+    assert queue_packet(queue.send_batch([full.clone(), full.clone(), full.clone(), full.clone(), QueueSend.bytes(Vec.filled(1, 7))]), 42).contains("\"error\":7")
+    assert queue_packet(queue.send_batch([QueueSend.bytes(Vec.filled(128000, 7)), QueueSend.bytes(Vec.filled(128001, 7))]), 42).contains("\"error\":7")
+    assert queue_packet(queue.send_batch(Vec.filled(100, QueueSend.bytes(Vec.filled(0, 0)))), 42).contains("\"error\":0")
+    assert queue_packet(queue.send_batch(Vec.filled(101, QueueSend.bytes(Vec.filled(0, 0)))), 42).contains("\"error\":7")
+    assert queue_packet(queue.send(QueueSend.bytes(Vec.filled(1, 7)).delay_seconds(86401)), 42).contains("\"error\":8")
+    assert queue_packet(queue.send_batch([QueueSend.bytes(Vec.filled(0, 0))], .Some(86401)), 42).contains("\"error\":8")
+    assert queue_packet(queue.send_batch([]), 42).contains("\"error\":8")
+    let stale = queue_packet(queue.send(QueueSend.bytes(Vec.filled(3, 9))), 43)
+    assert stale.contains("\"error\":15") && stale.contains("\"messages\":[]") && !stale.contains("JOBS")
+}
+
+test "queue metrics packets scope bindings and decode snapshots" {
+    let queue = test_queue()
+    let packet = queue_metrics_packet(queue.metrics(), 42)
+    assert packet == "{\"binding\":\"JOBS\",\"error\":0}"
+    let stale = queue_metrics_packet(queue.metrics(), 43)
+    assert stale == "{\"binding\":\"\",\"error\":15}"
+    let empty = Queue { target: BindingRef { invocation: 42, name: "" } }
+    assert queue_metrics_packet(empty.metrics(), 42).contains("\"error\":8")
+    let long = Queue { target: BindingRef { invocation: 42, name: std.text.join(Vec.filled(257, "A"), "") } }
+    let over = queue_metrics_packet(long.metrics(), 42)
+    assert over == "{\"binding\":\"\",\"error\":8}"
+
+    let some_info = std.json.encode(QueueMetrics {
+        backlog_count: 4,
+        backlog_bytes: 4096,
+        oldest_message_timestamp_ms: .Some(1700000000000),
+    })
+    let .Metrics(some) = queue_metrics_result(0, std.bytes.of_str(some_info)) else { assert false; return }
+    assert some.backlog_count == 4 && some.backlog_bytes == 4096
+    assert some.oldest_message_timestamp_ms is .Some(1700000000000)
+    let none_info = std.json.encode(QueueMetrics {
+        backlog_count: 0,
+        backlog_bytes: 0,
+        oldest_message_timestamp_ms: .None,
+    })
+    let .Metrics(none) = queue_metrics_result(0, std.bytes.of_str(none_info)) else { assert false; return }
+    assert none.backlog_count == 0 && none.backlog_bytes == 0 && none.oldest_message_timestamp_ms.is_none()
+    assert queue_metrics_result(0, b"not-json") is .Error(.Invalid)
+    assert queue_metrics_result(7, b"") is .Error(.LimitExceeded)
+    assert queue_metrics_result(8, b"") is .Error(.Invalid)
+    assert queue_metrics_result(12, b"") is .Error(.MissingBinding)
+    assert queue_metrics_result(13, b"") is .Error(.WrongBinding)
+    assert queue_metrics_result(15, b"") is .Error(.Scope)
+    assert queue_metrics_result(9, b"") is .Error(.Failed)
+    let event: QueueMetricsEvent = .QueueMetrics(.Metrics(QueueMetrics {
+        backlog_count: 1,
+        backlog_bytes: 2,
+        oldest_message_timestamp_ms: .None,
+    }))
+    let _ = event
+}
+
+test "queue messages keep text JSON defaults and expose binary bytes" {
+    let raw = "{\"queue\":\"jobs\",\"messages\":[{\"id\":\"a\",\"timestamp\":1,\"attempts\":1,\"body\":\"plain\",\"is_text\":true},{\"id\":\"b\",\"timestamp\":2,\"attempts\":2,\"body\":\"\",\"is_text\":false,\"is_binary\":true,\"bytes\":[0,255]}]}"
+    let .Ok(batch) = try std.json.decode<MessageBatch>(raw) else { assert false; return }
+    assert batch.queue == "jobs" && batch.messages.len() == 2
+    let legacy = batch.messages[0]
+    assert legacy.body == "plain" && legacy.is_text && !legacy.is_binary && legacy.bytes.len() == 0
+    let binary = batch.messages[1]
+    assert binary.body.is_empty() && !binary.is_text && binary.is_binary
+    assert binary.bytes.len() == 2 && binary.bytes[0] == 0 && binary.bytes[1] == 255
+    assert (try Message.json<str>(binary)).is_err()
+}

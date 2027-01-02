@@ -155,10 +155,19 @@ try {
   }
   let shared = {}
   for (let i = 0; i < 50; i++) shared = { left: shared, right: shared }
-  for (const body of [shared, new Uint8Array(1), new Date(), { x: Infinity }, "x".repeat(131073)]) {
+  for (const body of [shared, new Date(), new Map(), { x: Infinity }, "x".repeat(131073)]) {
     const job = probe("bad", "jobs", body)
     await assert.rejects(job.task)
     assert.deepEqual(job.decisions, [])
+  }
+  for (const body of [new Uint8Array([0, 255]), new ArrayBuffer(0)]) {
+    const job = probe("binary", "jobs", body)
+    job.gate.resolve()
+    await job.task
+    assert.deepEqual(job.decisions, [
+      ["ack", 0],
+      ["retry", 1, 86400],
+    ])
   }
   const many = Array.from({ length: 40 }, () => ({
     id: "x",

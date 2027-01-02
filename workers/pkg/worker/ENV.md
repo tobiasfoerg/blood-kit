@@ -6,8 +6,8 @@ Declare a producer in `wrangler.jsonc`:
 {
   "queues": {
     "producers": [{ "binding": "JOBS", "queue": "background-jobs" }],
-    "consumers": [{ "queue": "background-jobs" }]
-  }
+    "consumers": [{ "queue": "background-jobs" }],
+  },
 }
 ```
 
@@ -27,3 +27,11 @@ or `queue` (already an Env method), put `{ "job-queue": "JOBS" }` or
 `{ "queue": "JOBS" }` in `bindings.aliases.jsonc` beside the Wrangler config.
 The alias must be a distinct Blood method name. Dynamic lookup still uses
 the original binding name.
+
+Producer handles support `QueueSend.text`, `QueueSend.json`,
+`QueueSend.bytes` (raw binary), `send`, `send_batch` and `Queue.metrics()`
+(realtime backlog snapshot, resumed through `worker.QueueMetricsEvent`). See
+[queue delivery](EVENTS.md#queues) for binary byte fields, metrics units,
+freshness, error categories and limits. The [events example](../examples/events/README.md)
+exercises typed `JOBS` and `BACKLOG` accessors, binary round trips and local
+metrics.

@@ -52,28 +52,64 @@ decision to the wrong event fails.
 
 Use the [producer binding](ENV.md) with `.Queue(jobs.send(message), state)`
 or `jobs.send_batch(messages, .Some(30))`. `QueueSend.text` preserves plain
-text and `QueueSend.json` encodes a `std.Json` value. Message-level
-`delay_seconds` overrides a batch delay; zero explicitly requests immediate
-delivery. Large integers round through JavaScript numbers; use strings for
-exact identifiers. [Limits](https://developers.cloudflare.com/queues/platform/limits/)
-also apply to the native serialization.
+text, `QueueSend.json` encodes a `std.Json` value, and `QueueSend.bytes`
+sends raw `Vec<u8>` bytes with the native `bytes` content type. Empty and
+arbitrary binary bodies are preserved. Message-level `delay_seconds`
+overrides a batch delay; zero explicitly requests immediate delivery. Large
+integers round through JavaScript numbers; use strings for exact identifiers.
+[Limits](https://developers.cloudflare.com/queues/platform/limits/) also apply
+to the native serialization. The SDK checks 1..100 messages per batch,
+86,400-second delays, 128,000 bytes per message, and 256,000 bytes per batch
+before dispatch, counting raw binary bytes rather than their JSON wire
+expansion. Rejected packets omit the binding and message bodies.
 
 `MessageBatch.queue` identifies the source. Each message includes `id`,
-`timestamp` (Unix milliseconds), `attempts`, `body` and `is_text`.
-Use `message.json<T>()` for typed decoding. Workers delivers deserialized
-values: a JSON string and plain text are indistinguishable. Use a tagged JSON
-object for mixed protocols. Raw binary, arbitrary structured clones and
-backlog metrics are outside this API. Unsupported bodies reject delivery.
-The adapter accepts JSON trees up to 64 levels deep, rejects cycles and
-shared subtrees before serialization, and limits encoded message records
-to 4 MiB per batch. Reduce `max_batch_size` for queues with large bodies.
+`timestamp` (Unix milliseconds), `attempts`, `body`, `is_text`, `is_binary`
+and `bytes`. Text and JSON messages keep the earlier layout: `body` and
+`is_text` as before, with `is_binary` false and an empty `bytes`. Binary
+messages have `is_binary` true, `is_text` false, an empty `body`, and the
+exact bytes in `bytes`; empty binary bodies are valid. `message.json<T>()`
+decodes JSON or text bodies and fails on binary. Workers delivers deserialized
+JSON values: a JSON string and plain text are indistinguishable. Use a tagged
+JSON object for mixed protocols. Arbitrary structured clones (`v8`), cycles
+and shared JSON subtrees are outside this API and reject delivery. The
+adapter accepts JSON trees up to 64 levels deep and limits encoded message
+records to 4 MiB per batch; each binary message is capped at 128 KiB. Reduce
+`max_batch_size` for queues with large bodies.
+
+Use `Step.QueueMetrics(jobs.metrics(), state)` for a realtime backlog snapshot
+and opt in with `worker.QueueMetricsEvent`, which includes every
+`worker.SendEmailEvent` result and adds `.QueueMetrics(worker.QueueMetricsResult)`.
+`.Metrics(worker.QueueMetrics)` exposes:
+
+- `backlog_count`: number of unacknowledged messages.
+- `backlog_bytes`: runtime-reported total message size in raw bytes, not KiB.
+- `oldest_message_timestamp_ms`: oldest message timestamp as UTC Unix epoch
+  milliseconds, or `.None` when the queue is empty.
+
+The values are a point-in-time snapshot per call, not cached history; local
+Miniflare keeps an in-memory queue per Wrangler process and resets it on
+restart. Pinned workerd 1.20261217.1 notes that metrics belong to a queue shard
+rather than the whole queue; hosted sharded/metrics freshness is not verified
+locally. The adapter accepts `Date` or numeric millisecond timestamps, treats
+`undefined`, `null` and `0` as empty, and rejects non-object, negative,
+non-integer, unsafe or otherwise malformed responses as `.Error(.Invalid)`.
+Metrics errors are `.MissingBinding`, `.WrongBinding` (absent producer methods
+or `metrics`), `.Scope` (stale handle), `.Invalid`, `.Failed` (rejected host
+call) or `.LimitExceeded` for mappings shared with sends. `send`/`sendBatch`
+results still expose only `.Sent` / `.Error(QueueError)`; runtime metadata on
+send responses is not exposed, preserving existing acknowledgement behavior.
 
 With `needs { worker.Delivery }`, call `ctx.ack(index)`, `ctx.retry(index,
 .Some(seconds))`, `ctx.ack_all()` or `ctx.retry_all()` on the original batch.
 Indices start at zero. Delay is optional, up to 86,400 seconds. Explicit
 decisions take effect immediately. Workers decides precedence and redelivers
 undecided work on failure; successful completion acknowledges the rest.
-Consumers must tolerate duplicates. See [delivery rules](https://developers.cloudflare.com/queues/configuration/batching-retries/).
+Pinned local Wrangler retried every message in a batch after a thrown handler,
+including messages acknowledged earlier in that batch; do not rely on an
+acknowledgement surviving a handler failure. Mixed retry/ack tests use a
+successful handler. Consumers must tolerate duplicates. See
+[delivery rules](https://developers.cloudflare.com/queues/configuration/batching-retries/).
 
 ## Cron
 
@@ -109,10 +145,17 @@ node pkg/web_sys/tests/events-local.mjs
 node pkg/web_sys/tests/events-workerd.mjs
 node pkg/web_sys/tests/events.mjs
 node pkg/web_sys/tests/email.mjs
+node pkg/web_sys/tests/queues.mjs
+node pkg/web_sys/tests/queues-local.mjs
 node pkg/web_sys/tests/tail.mjs
 ```
 
-The first two use local Wrangler and workerd delivery. The other three
-exercise the generated adapter with synthetic inputs. `events.mjs` also
-runs the isolated native fixtures and builds both synchronous and async
-event-only Workers. No test needs an account, hosted telemetry or real mail.
+The local Wrangler and workerd tests exercise real delivery; `queues.mjs`,
+`email.mjs`, `events.mjs` and `tail.mjs` exercise generated adapters with
+synthetic inputs. `queues.mjs` uses mocked metrics and controlled bindings to
+check binary framing, validation, errors and consumer bytes; `queues-local.mjs`
+uses fresh local Wrangler state on ports 20170–20179 (default 20172) to check
+real binary round trips, mixed retry/ack behaviour and real local metrics
+units/freshness. `events.mjs` also runs the isolated native fixtures and builds
+both synchronous and async event-only Workers. No test needs an account,
+hosted telemetry or real mail.

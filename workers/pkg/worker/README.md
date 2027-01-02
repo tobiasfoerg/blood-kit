@@ -65,16 +65,17 @@ Choose the narrowest event type that covers the handler. Each row includes
 the operations above it. The [builder](../worker_build/README.md) uses the
 resume signature to select host calls.
 
-| Resume parameter        | Additional steps    | Example                                          |
-| ----------------------- | ------------------- | ------------------------------------------------ |
-| `worker.Event`          | `.Fetch`, `.Cache`  | [Proxy](../examples/proxy/README.md)             |
-| `worker.ResourceEvent`  | `.Kv`, `.Stream`    | [KV](../examples/kv/README.md)                   |
-| `worker.R2Event`        | `.R2`               | [R2](../examples/r2/README.md)                   |
-| `worker.D1Event`        | `.D1`               | [D1](../examples/d1/README.md)                   |
-| `worker.SecretEvent`    | Secrets Store `get` | [Environment](../examples/environment/README.md) |
-| `worker.QueueEvent`     | `.Queue`, `.Email`  | [Events](../examples/events/README.md)           |
-| `worker.RateLimitEvent` | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)     |
-| `worker.SendEmailEvent` | `.SendEmail`        | [Send Email](../examples/send-email/README.md)   |
+| Resume parameter           | Additional steps    | Example                                          |
+| -------------------------- | ------------------- | ------------------------------------------------ |
+| `worker.Event`             | `.Fetch`, `.Cache`  | [Proxy](../examples/proxy/README.md)             |
+| `worker.ResourceEvent`     | `.Kv`, `.Stream`    | [KV](../examples/kv/README.md)                   |
+| `worker.R2Event`           | `.R2`               | [R2](../examples/r2/README.md)                   |
+| `worker.D1Event`           | `.D1`               | [D1](../examples/d1/README.md)                   |
+| `worker.SecretEvent`       | Secrets Store `get` | [Environment](../examples/environment/README.md) |
+| `worker.QueueEvent`        | `.Queue`, `.Email`  | [Events](../examples/events/README.md)           |
+| `worker.RateLimitEvent`    | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)     |
+| `worker.SendEmailEvent`    | `.SendEmail`        | [Send Email](../examples/send-email/README.md)   |
+| `worker.QueueMetricsEvent` | `.QueueMetrics`     | [Events](../examples/events/README.md)           |
 
 For [non-HTTP callbacks](EVENTS.md) return `.Done` or `.Fail` after the last
 operation. The same module can serve Fetch and receive other events.
@@ -338,6 +339,39 @@ without these bindings can fail both operations with `.MissingBinding`.
 Exhaustive matches on `worker.Operation` must handle `.RateLimit`; existing
 resume event types are unchanged. Regenerate typed accessors with
 `blood run worker_build -- types` in each affected app and rebuild the Worker.
+
+### Queues and binary payloads
+
+`env.JOBS().send(worker.QueueSend.bytes(bytes))` and
+`send_batch` accept raw `Vec<u8>` binary bodies with the native `bytes`
+content type, including empty bodies. `QueueSend.text` and `QueueSend.json`
+are unchanged. The SDK validates binding names, 1..100 messages, delays up to
+86,400 seconds, 128,000 bytes per message and 256,000 bytes per batch before
+dispatch; binary limits use raw byte length. See
+[queue delivery](../worker/EVENTS.md#queues) for `Message.is_binary`/`bytes`,
+encoded limits and delivery decisions.
+
+`env.JOBS().metrics()` returns `Step.QueueMetrics` resumed through
+`worker.QueueMetricsEvent` (which includes every `SendEmailEvent` result):
+`.Metrics(worker.QueueMetrics)` or `.Error(worker.QueueError)`.
+`QueueMetrics` fields are `backlog_count`, `backlog_bytes` (raw bytes) and
+`oldest_message_timestamp_ms` (UTC Unix milliseconds, `.None` when empty).
+Metrics are realtime snapshots per call, not history; pinned workerd reports a
+shard's metrics and local Wrangler keeps an in-memory queue per process.
+Malformed runtime responses map to `.Invalid`; rejected host calls map to
+`.Failed`; absent, wrong-family and stale handles get the same binding error
+categories as sends. Hosted sharded metrics and freshness are not verified
+locally. Runtime send-result metadata is not exposed so `QueueResult` and
+existing acknowledgements stay unchanged.
+
+**Migration:** exhaustive matches on `worker.Operation` must add
+`.QueueMetrics(action)`. `worker.SendEmailEvent` and `worker.QueueEvent` are
+unchanged; use `worker.QueueMetricsEvent` for metrics plus earlier results.
+`worker.Message` gained `is_binary` and `bytes` fields with defaults, so
+text/JSON fixtures and existing JSON bodies stay compatible. Regenerate
+accessors with `blood run worker_build -- types` after adding queues. The
+[events example](../examples/events/README.md) shows typed binary and metrics
+routes and the local/synthetic test split.
 
 ### Outbound Send Email
 

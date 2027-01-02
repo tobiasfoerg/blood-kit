@@ -22,12 +22,18 @@ pub struct Message {
     pub id: str,
     pub timestamp: i64,
     pub attempts: u32,
-    /// Plain text for strings, encoded JSON for other JSON values.
+    /// Plain text for strings, encoded JSON for other JSON values, and empty
+    /// for binary messages.
     pub body: str,
     pub is_text: bool,
+    /// True for a message sent with the native "bytes" content type.
+    pub is_binary: bool = false,
+    /// Raw bytes for a binary message; empty for text and JSON messages.
+    pub bytes: Vec<u8> = [],
 }
 
 /// Workers exposes the deserialized body. A JSON string arrives as text too.
+/// Binary messages have no JSON body and fail decoding.
 pub fn Message.json<T: std.Json>(message: Message) -> T fails { std.json.Bad } {
     if message.is_text { return std.json.decode<T>(std.json.encode(message.body))? }
     std.json.decode<T>(message.body)?

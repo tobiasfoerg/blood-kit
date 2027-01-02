@@ -348,7 +348,7 @@ priv fn fetch_hooks(app: str, fetch: str) -> Vec<str>
         let name = line[at + 3..end]
         names.push(name.clone())
         if name == "$app.${fetch}_resume" {
-            for input in ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent", "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent", "worker.SendEmailEvent"] {
+            for input in ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent", "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent", "worker.SendEmailEvent", "worker.QueueMetricsEvent"] {
                 if line.contains(": $input,") { names.push(input.clone()) }
             }
         }
@@ -477,7 +477,8 @@ Workspace {
     let auto_pull = hooks.contains("$app.${fetch}_pull")
     let has_wait = hooks.contains("$app.${fetch}_wait_until")
     let has_resume = hooks.contains("$app.${fetch}_resume")
-    let send_mail = hooks.contains("worker.SendEmailEvent")
+    let queue_metrics = hooks.contains("worker.QueueMetricsEvent")
+    let send_mail = queue_metrics || hooks.contains("worker.SendEmailEvent")
     if send_mail { enabled.push("send_email") }
     let rate_limits = send_mail || hooks.contains("worker.RateLimitEvent")
     let producers = rate_limits || hooks.contains("worker.QueueEvent")
@@ -695,7 +696,7 @@ Package {
             std.Malformed { .. } => fail std.sys.io(.Invalid, "resume.blood.in"),
             _ => ?,
         }
-        let event_type = if send_mail { "worker.SendEmailEvent" } else if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
+        let event_type = if queue_metrics { "worker.QueueMetricsEvent" } else if send_mail { "worker.SendEmailEvent" } else if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
         if resources {
             let layer = std.sys.Fs.read_text("$tools/ports.blood.in") catch {
                 std.Malformed { .. } => fail std.sys.io(.Invalid, "ports.blood.in"),
@@ -785,6 +786,14 @@ Package {
                     finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
 """ }
         let send_mail_event = if send_mail { "if family == 252 { return .SendEmail(worker.send_email_result(code)) }" } else { "" }
+        let queue_metrics_step = if queue_metrics { """
+                    flags = 253
+                    pack_operation(json, worker.queue_metrics_packet(move action, invocation), .None, mut length, mut init_length)
+""" } else { """
+                    let error = worker.Response.new(.Text("Queue metrics require worker.QueueMetricsEvent"), web_sys.ResponseInit { status: 500 }) ?? worker.Response.error()
+                    finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
+""" }
+        let queue_metrics_event = if queue_metrics { "if family == 253 { return .QueueMetrics(worker.queue_metrics_result(code, info)) }" } else { "" }
         let rpc_step = if rpc { """
                     flags = 250
                     pack_operation(json, worker.rpc_packet(move action, invocation), .None, mut length, mut init_length)
@@ -799,6 +808,7 @@ Package {
             .replace("QUEUE_STEP", queue_step).replace("QUEUE_EVENT", queue_event)
             .replace("RATE_LIMIT_EVENT", rate_limit_event)
             .replace("SEND_MAIL_STEP", send_mail_step).replace("SEND_MAIL_EVENT", send_mail_event)
+            .replace("QUEUE_METRICS_STEP", queue_metrics_step).replace("QUEUE_METRICS_EVENT", queue_metrics_event)
             .replace("KV_EVENT", kv_event).replace("KV_STEP", kv_step)
     } else { "" }
     let body = if !has_body { "" } else {

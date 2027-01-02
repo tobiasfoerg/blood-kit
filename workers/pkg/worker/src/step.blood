@@ -22,6 +22,7 @@ pub enum Operation {
     RateLimit(RateLimitOperation),
     Email(EmailOperation),
     Queue(QueueOperation),
+    QueueMetrics(QueueMetricsOperation),
     Cache(CacheOperation),
     Fetch(Request),
     BoundFetch(BoundFetch),
@@ -46,6 +47,10 @@ pub fn Step.Queue<S>(move op: QueueOperation, move state: S) -> Step<S> {
     .Pending(Pending { operation: .Queue(move op), state: move state })
 }
 
+pub fn Step.QueueMetrics<S>(move op: QueueMetricsOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .QueueMetrics(move op), state: move state })
+}
+
 /// Producer continuations can also issue any earlier resource operation.
 pub enum QueueEvent {
     Cache(CacheResult),
@@ -58,6 +63,23 @@ pub enum QueueEvent {
     Secret(SecretResult),
     Queue(QueueResult),
     Email(EmailResult),
+}
+
+/// Opt in to Queue metrics without changing exhaustive matches on earlier events.
+pub enum QueueMetricsEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+    RateLimit(RateLimitResult),
+    SendEmail(SendEmailResult),
+    QueueMetrics(QueueMetricsResult),
 }
 
 pub struct CacheWrite {

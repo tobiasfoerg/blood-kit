@@ -9,12 +9,14 @@ pub fn Env.queue(env: Env, name: str) -> Queue {
     Queue { target: BindingRef { invocation: env.invocation, name: name.clone() } }
 }
 
-/// One outgoing message. The host parses only JSON bodies, so a text body
-/// such as `null` stays a string.
+/// One outgoing message. Text and JSON bodies use `body`; binary bodies use
+/// `bytes` with the native "bytes" content type. The host parses only JSON
+/// bodies, so a text body such as `null` stays a string.
 @derive(std.Json)
 pub struct QueueSend {
     priv body: str,
     priv json: bool,
+    @std.Json(omit_empty: true) priv bytes: Option<Vec<u8>> = .None,
     priv delay: Option<u32> = .None,
 }
 
@@ -26,6 +28,13 @@ pub fn QueueSend.text(body: str) -> QueueSend {
 /// numbers that must survive conversion through JavaScript without rounding.
 pub fn QueueSend.json<T: std.Json>(value: T) -> QueueSend {
     QueueSend { body: std.json.encode(value), json: true }
+}
+
+/// Send raw bytes with the native "bytes" content type. Empty and arbitrary
+/// bytes are preserved. The 128,000-byte message limit and 256,000-byte batch
+/// limit are checked before dispatch.
+pub fn QueueSend.bytes(move body: Vec<u8>) -> QueueSend {
+    QueueSend { body: "", json: false, bytes: .Some(move body) }
 }
 
 /// Override the batch or queue delay, including with zero for immediate delivery.
@@ -85,8 +94,82 @@ pub enum QueueResult {
     Error(QueueError),
 }
 
+/// Realtime backlog snapshot returned by `Queue.metrics()`.
+/// `backlog_count` is the number of unacknowledged messages in the queue,
+/// `backlog_bytes` is their runtime-reported total size in bytes, and
+/// `oldest_message_timestamp_ms` is the oldest message's UTC Unix timestamp
+/// in milliseconds, or `.None` when the queue is empty.
+@derive(Copy, std.Json)
+pub struct QueueMetrics {
+    pub backlog_count: u64,
+    pub backlog_bytes: u64,
+    pub oldest_message_timestamp_ms: Option<i64>,
+}
+
+/// Result of one `Queue.metrics()` call.
+@derive(Copy)
+pub enum QueueMetricsResult {
+    Metrics(QueueMetrics),
+    Error(QueueError),
+}
+
+pub struct QueueMetricsOperation {
+    priv invocation: u64,
+    priv binding: str,
+}
+
+/// Stage one realtime backlog metrics read. Return
+/// `Step.QueueMetrics(env.JOBS().metrics(), state)` and match
+/// `.QueueMetrics(result)` on `worker.QueueMetricsEvent`. Metrics are a
+/// point-in-time snapshot, not persisted history; the runtime may report a
+/// shard's backlog rather than the whole queue.
+pub fn Queue.metrics(queue: Queue) -> QueueMetricsOperation {
+    QueueMetricsOperation {
+        invocation: queue.target.invocation,
+        binding: queue.target.name.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct QueueMetricsCommand {
+    priv binding: str,
+    priv error: u32 = 0,
+}
+
+/// Validate a metrics operation before dispatch. Rejected packets omit the
+/// binding name.
+pub fn queue_metrics_packet(move op: QueueMetricsOperation, invocation: u64) -> str {
+    let code: u32 = if op.invocation != invocation { 15 }
+        else if op.binding.is_empty() || op.binding.len > 256 { 8 }
+        else { 0 }
+    if code != 0 {
+        return std.json.encode(QueueMetricsCommand { binding: "", error: code })
+    }
+    std.json.encode(QueueMetricsCommand { binding: move op.binding, error: 0 })
+}
+
+pub fn queue_metrics_result(code: u32, info: [u8]) -> QueueMetricsResult {
+    if code == 0 {
+        let .Ok(metrics) = try std.json.decode_bytes<QueueMetrics>(info) else { return .Error(.Invalid) }
+        return .Metrics(move metrics)
+    }
+    .Error(queue_error(code))
+}
+
+priv fn queue_error(code: u32) -> QueueError {
+    match code {
+        7 => .LimitExceeded,
+        8 => .Invalid,
+        12 => .MissingBinding,
+        13 => .WrongBinding,
+        15 => .Scope,
+        _ => .Failed,
+    }
+}
+
 // Cloudflare measures KB in decimal bytes. Native metadata can still push a
-// message past the service limit even if the body alone fits.
+// message past the service limit even if the body alone fits. Binary bodies
+// count by raw byte length, not by their JSON wire representation.
 priv fn queue_validation(command: QueueCommand) -> u32 {
     if command.binding.is_empty() || command.binding.len() > 256 || command.messages.is_empty() { return 8 }
     if command.messages.len() > 100 { return 7 }
@@ -94,8 +177,9 @@ priv fn queue_validation(command: QueueCommand) -> u32 {
     let total: u64 = 0
     for message in command.messages {
         if (message.delay ?? 0) > 86400 { return 8 }
-        if message.body.len() > 128000 { return 7 }
-        total += message.body.len()
+        let size: u64 = if message.bytes is .Some(bytes) { bytes.len() } else { message.body.len() }
+        if size > 128000 { return 7 }
+        total += size
         if total > 256000 { return 7 }
     }
     0
@@ -114,13 +198,6 @@ pub fn queue_packet(move op: QueueOperation, invocation: u64) -> str {
 
 /// Map native failures without exposing host exception text.
 pub fn queue_result(code: u32) -> QueueResult {
-    match code {
-        0 => .Sent,
-        7 => .Error(.LimitExceeded),
-        8 => .Error(.Invalid),
-        12 => .Error(.MissingBinding),
-        13 => .Error(.WrongBinding),
-        15 => .Error(.Scope),
-        _ => .Error(.Failed),
-    }
+    if code == 0 { return .Sent }
+    .Error(queue_error(code))
 }

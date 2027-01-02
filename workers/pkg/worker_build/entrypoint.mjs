@@ -903,7 +903,7 @@ function createRuntime() {
     try {
       if (flags === 24) {
         throw new TypeError(
-          "Queue and Email operations require worker.QueueEvent; forwarding also requires an email handler",
+          "Queue and Email operations require worker.QueueEvent; queue metrics require worker.QueueMetricsEvent; forwarding also requires an email handler",
         )
       }
       // A synthetic 500 would look like a completed turn and commit the snapshot.
@@ -1219,6 +1219,7 @@ function createRuntime() {
     rpc: 250,
     rateLimit: 251,
     sendEmail: 252,
+    queueMetrics: 253,
     cache: 32,
     fetch: 64,
     store: 96,
@@ -2339,19 +2340,43 @@ function createRuntime() {
   // @producers
   async function enqueue(env, op) {
     if (op.error) return { code: op.error }
-    if (!Object.hasOwn(env, op.binding)) return { code: 12 }
     try {
+      if (!Object.hasOwn(env, op.binding)) return { code: 12 }
       const queue = (() => {
         switch ("queue:" + op.binding) {
           /* QUEUES */
         }
       })()
       if (!queue || typeof queue.sendBatch !== "function") return { code: 13 }
-      const messages = op.messages.map(({ body, json, delay }) => ({
-        body: json ? JSON.parse(body) : body,
-        contentType: json ? "json" : "text",
-        ...(delay == null ? {} : { delaySeconds: delay }),
-      }))
+      const messages = []
+      for (const { body, json, bytes, delay } of op.messages) {
+        if (delay != null && (!Number.isInteger(delay) || delay < 0 || delay > 86400))
+          return { code: 8 }
+        let value, contentType
+        if (bytes != null) {
+          if (
+            !Array.isArray(bytes) ||
+            bytes.length > 128000 ||
+            !bytes.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)
+          )
+            return { code: 8 }
+          value = Uint8Array.from(bytes)
+          contentType = "bytes"
+        } else if (json) {
+          if (typeof body !== "string" || body.length > 131072) return { code: 8 }
+          value = JSON.parse(body)
+          contentType = "json"
+        } else {
+          if (typeof body !== "string" || body.length > 131072) return { code: 8 }
+          value = body
+          contentType = "text"
+        }
+        messages.push({
+          body: value,
+          contentType,
+          ...(delay == null ? {} : { delaySeconds: delay }),
+        })
+      }
       if (op.batch)
         await queue.sendBatch(messages, op.delay == null ? {} : { delaySeconds: op.delay })
       else {
@@ -2359,6 +2384,47 @@ function createRuntime() {
         await queue.send(body, options)
       }
       return { code: 0 }
+    } catch {
+      return { code: 9 }
+    }
+  }
+
+  async function queueMetrics(env, op) {
+    if (op.error) return { code: op.error }
+    try {
+      if (!Object.hasOwn(env, op.binding)) return { code: 12 }
+      const queue = (() => {
+        switch ("queue:" + op.binding) {
+          /* QUEUES */
+        }
+      })()
+      if (!queue || typeof queue.sendBatch !== "function") return { code: 13 }
+      if (typeof queue.metrics !== "function") return { code: 13 }
+      const raw = await queue.metrics()
+      if (!raw || typeof raw !== "object") return { code: 8 }
+      const { backlogCount, backlogBytes, oldestMessageTimestamp } = raw
+      if (!Number.isSafeInteger(backlogCount) || backlogCount < 0) return { code: 8 }
+      if (!Number.isSafeInteger(backlogBytes) || backlogBytes < 0) return { code: 8 }
+      let oldest = null
+      if (oldestMessageTimestamp != null) {
+        let millis
+        if (oldestMessageTimestamp instanceof Date) millis = oldestMessageTimestamp.getTime()
+        else if (typeof oldestMessageTimestamp === "number") millis = oldestMessageTimestamp
+        else return { code: 8 }
+        if (!Number.isSafeInteger(millis) || millis < 0) return { code: 8 }
+        // The native runtimes use 0 or undefined when the queue has no oldest message.
+        if (millis !== 0) oldest = millis
+      }
+      return {
+        code: 0,
+        info: encoder.encode(
+          JSON.stringify({
+            backlog_count: backlogCount,
+            backlog_bytes: backlogBytes,
+            oldest_message_timestamp_ms: oldest,
+          }),
+        ),
+      }
     } catch {
       return { code: 9 }
     }
@@ -2529,6 +2595,8 @@ function createRuntime() {
       case stepFlag.sendEmail:
         return sendEmail(scope, op)
       // @producers
+      case stepFlag.queueMetrics:
+        return queueMetrics(scope.env, op)
       case stepFlag.queue:
         return enqueue(scope.env, op)
       // @readers
@@ -2834,6 +2902,25 @@ function createRuntime() {
       return JSON.stringify(value)
     }
     const messages = batch.messages.map(({ id, timestamp, attempts, body }) => {
+      if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+        const view =
+          body instanceof ArrayBuffer
+            ? new Uint8Array(body)
+            : new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+        if (view.byteLength > 131072) throw new RangeError("Queue body exceeds 128 KiB")
+        const message = {
+          id,
+          timestamp: timestamp.getTime(),
+          attempts,
+          body: "",
+          is_text: false,
+          is_binary: true,
+          bytes: Array.from(view),
+        }
+        remaining -= encoder.encode(JSON.stringify(message)).length
+        if (remaining < 0) throw new RangeError("Queue batch exceeds 4 MiB")
+        return message
+      }
       const is_text = typeof body === "string"
       const text = is_text ? body : jsonBody(body)
       if (text.length > 131072 || encoder.encode(text).length > 131072)

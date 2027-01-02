@@ -17,7 +17,9 @@ done
 
 Look for `events email rejected`, `events email forwarded` and `events email read`
 in Wrangler. Forwarding and stream reads use `fetch_resume` with
-`worker.QueueEvent`, the result family for both Queue and Email operations.
+`worker.QueueEvent`, the result family for both Queue and Email operations;
+`worker.QueueMetricsEvent` extends it with Queue metrics and outbound email
+results.
 The envelope addresses
 deliberately differ from `From` and `To` in the MIME content.
 
