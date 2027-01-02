@@ -1,0 +1,10 @@
+Package {
+    name: "pilot"
+    ffi: Ffi {}
+    entry: "pilot.main"
+    src: "src"
+    deps: [
+        Dep { name: "deltick", allow_ffi: true }
+        Dep { name: "web_sys", caps: [] }
+    ]
+}
