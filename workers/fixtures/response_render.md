@@ -9,9 +9,9 @@ internal document checks as the public constructors. From the repository root:
   set -eu
   stage=$(mktemp -d)
   mkdir -p "$stage/web_sys"
-  cp -R "$(node tools/bloods.mjs path)/." "$stage/web_sys/"
-  sed 's|members: .*|members: ["web_sys"]|' workspace.blood > "$stage/workspace.blood"
-  cp pkg/web_sys/fixtures/response_render_bench.blood.in "$stage/web_sys/src/response_render_bench.blood"
+  cp -R pkg/web_sys/. "$stage/web_sys/"
+  echo 'Workspace { toolchain: "0.0.30", members: ["web_sys"] }' > "$stage/workspace.blood"
+  cp workers/fixtures/response_render_bench.blood.in "$stage/web_sys/src/response_render_bench.blood"
   cd "$stage"
   blood bench web_sys/src/response_render_bench.blood --save "$stage/baseline.json"
 )

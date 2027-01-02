@@ -9,15 +9,13 @@ with the workspace-pinned Blood toolchain installed:
   set -eu
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/kv-json-scan.XXXXXX")
   trap 'rm -rf "$scratch"' EXIT
-  cp -R worker "$scratch/worker"
-  cp package.lock "$scratch/"
-  sed 's/members: .*/members: ["worker"]/' workspace.blood \
-    > "$scratch/workspace.blood"
-  sed '/^\/\/ @statements$/,$d' worker_build/native.blood.in \
+  cp -R workers/pkg/worker pkg/web_sys pkg/router "$scratch/"
+  echo 'Workspace { toolchain: "0.0.30", members: ["worker", "web_sys", "router"] }' > "$scratch/workspace.blood"
+  sed '/^\/\/ @statements$/,$d' workers/pkg/worker_build/native.blood.in \
     > "$scratch/worker/src/kv_native_wire.blood"
-  cp worker_build/kv.blood.in "$scratch/worker/src/kv_native_adapter.blood"
-  cp worker_build/transport.blood.in "$scratch/worker/src/transport.blood"
-  cp pkg/web_sys/fixtures/kv_json_scan_tests.blood.in \
+  cp workers/pkg/worker_build/kv.blood.in "$scratch/worker/src/kv_native_adapter.blood"
+  cp workers/pkg/worker_build/transport.blood.in "$scratch/worker/src/transport.blood"
+  cp workers/fixtures/kv_json_scan_tests.blood.in \
     "$scratch/worker/src/kv_json_scan_tests.blood"
   cd "$scratch"
   blood test worker/src/kv_json_scan_tests.blood --engine native --offline

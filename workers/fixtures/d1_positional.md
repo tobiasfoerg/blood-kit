@@ -6,17 +6,15 @@ From the repository root, stage them in a temporary workspace:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/d1-positional.XXXXXX")
-cp -R worker "$scratch/worker"
-cp package.lock "$scratch/"
-sed 's/members: .*/members: ["worker"]/' workspace.blood \
-  > "$scratch/workspace.blood"
+cp -R workers/pkg/worker pkg/web_sys pkg/router "$scratch/"
+echo 'Workspace { toolchain: "0.0.30", members: ["worker", "web_sys", "router"] }' > "$scratch/workspace.blood"
 {
-  head -n 1 worker_build/d1.blood.in
+  head -n 1 workers/pkg/worker_build/d1.blood.in
   printf '\n@derive(std.Json)\n'
-  sed -n '/^priv struct NativeFacts {$/,/^}$/p' worker_build/native.blood.in
-  tail -n +2 worker_build/d1.blood.in
+  sed -n '/^priv struct NativeFacts {$/,/^}$/p' workers/pkg/worker_build/native.blood.in
+  tail -n +2 workers/pkg/worker_build/d1.blood.in
 } > "$scratch/worker/src/d1_adapter.blood"
-cp pkg/web_sys/fixtures/d1_positional_tests.blood.in \
+cp workers/fixtures/d1_positional_tests.blood.in \
   "$scratch/worker/src/d1_positional_tests.blood"
 (
   set -e
@@ -26,4 +24,4 @@ cp pkg/web_sys/fixtures/d1_positional_tests.blood.in \
 )
 ```
 
-Run the [local D1 example](../../../examples/d1/) for actual binding coverage.
+Run the [local D1 example](../examples/d1/) for actual binding coverage.

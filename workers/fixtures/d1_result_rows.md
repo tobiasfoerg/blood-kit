@@ -6,17 +6,15 @@ adapter and all available D1 fixtures in a temporary workspace:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/d1-rows.XXXXXX")
-cp -R worker "$scratch/worker"
-cp package.lock "$scratch/"
-sed 's/members: .*/members: ["worker"]/' workspace.blood \
-  > "$scratch/workspace.blood"
+cp -R workers/pkg/worker pkg/web_sys pkg/router "$scratch/"
+echo 'Workspace { toolchain: "0.0.30", members: ["worker", "web_sys", "router"] }' > "$scratch/workspace.blood"
 {
-  head -n 1 worker_build/d1.blood.in
+  head -n 1 workers/pkg/worker_build/d1.blood.in
   printf '\n@derive(std.Json)\n'
-  sed -n '/^priv struct NativeFacts {$/,/^}$/p' worker_build/native.blood.in
-  tail -n +2 worker_build/d1.blood.in
+  sed -n '/^priv struct NativeFacts {$/,/^}$/p' workers/pkg/worker_build/native.blood.in
+  tail -n +2 workers/pkg/worker_build/d1.blood.in
 } > "$scratch/worker/src/d1_adapter.blood"
-for f in pkg/web_sys/fixtures/d1_*_tests.blood.in; do
+for f in workers/fixtures/d1_*_tests.blood.in; do
   name=${f##*/}
   cp "$f" "$scratch/worker/src/${name%.in}"
 done
@@ -28,4 +26,4 @@ done
 )
 ```
 
-Run the [local D1 example](../../../examples/d1/) for actual binding coverage.
+Run the [local D1 example](../examples/d1/) for actual binding coverage.
