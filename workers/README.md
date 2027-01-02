@@ -46,6 +46,7 @@ the [compatibility policy](COMPATIBILITY.md) and the [roadmap](ROADMAP.md).
 | [Durable Objects](examples/objects/README.md)                           | Partial      | Typed namespaces, IDs, stub Fetch, one local class, [SQLite, transactions and alarms](examples/objects/STORAGE.md).                                                                                                   |
 | [WebSockets](examples/sockets/README.md)                                | Partial      | Server upgrades, text and binary messages, close, errors and Durable Object hibernation callbacks.                                                                                                                    |
 | [Service Binding RPC](examples/rpc/README.md)                           | Partial      | Declared unary calls, scalar results and invocation-scoped remote targets.                                                                                                                                            |
+| [Dynamic Dispatch](examples/dispatch/README.md)                         | Partial      | Generated namespace accessors, bounded target/props/limits and a closed selector. Local synthetic coverage; hosted dispatch requires verification.                                                                    |
 | [Other entrypoints](worker/EVENTS.md#other-entrypoints)                 | Missing      | Inbound `connect` and Workflows.                                                                                                                                                                                      |
 
 ## Verify
@@ -61,8 +62,8 @@ vp run build
 The native tests cover the portable Web APIs and router. The build compiles
 the examples. See [PR correctness checks](.github/CORRECTNESS.md) for binding
 and adapter tests. Follow the [event checks](worker/EVENTS.md#verification)
-and example guides for local runtime coverage. Hosted delivery and telemetry
-need separate verification.
+and example guides for local runtime coverage. Hosted delivery, telemetry and
+dynamic dispatch need separate verification.
 
 Use the [Deltick benchmarks](bench/README.md) to compare Blood with
 workers-rs, TypeScript or a Git revision in local Wrangler.

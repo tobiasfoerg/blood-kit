@@ -1,4 +1,12 @@
 @derive(std.Json)
+priv struct DispatchOutbound {
+    target: str,
+    props: str,
+    cpu_ms: u32,
+    sub_requests: u32,
+}
+
+@derive(std.Json)
 priv struct Outbound {
     kind: str,
     family: str,
@@ -14,15 +22,23 @@ priv struct Outbound {
     stream_response: bool,
     timer_ids: Vec<str>,
     follows_request: bool,
+    @std.Json(omit_empty: true) dispatch: Option<DispatchOutbound> = .None,
 }
 
-priv fn outbound(move request: worker.Request, move family: str, move binding: str, move object_id: str, state: [u8], invocation: u64,
-    mut length: u32, mut init_length: u32) -> u64 {
+priv fn outbound(move request: worker.Request, move family: str, move binding: str, move object_id: str,
+    move dispatch_target: str, move dispatch_props: str, dispatch_cpu_ms: u32, dispatch_sub_requests: u32,
+    dispatch_error: u32, state: [u8], invocation: u64, mut length: u32, mut init_length: u32) -> u64 {
     // All Fetch targets share this path. Reject before transferring the body
     // or looking up a binding. Integrity stays rejected until the host can
     // verify responses; unsupported cache modes have no host representation.
     if !request.inner.integrity.is_empty() {
         return pack_operation(state, "{\"kind\":\"unsupportedIntegrity\"}", .None, mut length, mut init_length)
+    }
+    if dispatch_error == 7 {
+        return pack_operation(state, "{\"kind\":\"invalidDispatchLimit\"}", .None, mut length, mut init_length)
+    }
+    if dispatch_error == 8 {
+        return pack_operation(state, "{\"kind\":\"invalidDispatch\"}", .None, mut length, mut init_length)
     }
     let cache = match request.inner.cache {
         .Default => "",
@@ -39,6 +55,15 @@ priv fn outbound(move request: worker.Request, move family: str, move binding: s
     let timer_ids: Vec<str> = []
     for timer in signal.timer_ids() { timer_ids.push("${timer}") }
     let follows_request = signal.follows_request()
+    let dispatch_wire: Option<DispatchOutbound> = .None
+    if family == "dispatch" {
+        dispatch_wire = .Some(DispatchOutbound {
+            target: move dispatch_target,
+            props: move dispatch_props,
+            cpu_ms: dispatch_cpu_ms,
+            sub_requests: dispatch_sub_requests,
+        })
+    }
     let kind = if signal.aborted() {
         if timed_out { "timeout" } else { "aborted" }
     } else if used { "used" }
@@ -47,7 +72,7 @@ priv fn outbound(move request: worker.Request, move family: str, move binding: s
     let command = std.json.encode(Outbound { kind: kind.clone(), family: move family, binding: move binding, method: move method, url: move url,
         headers: move headers, redirect: match redirect { .Follow => "follow", .Manual => "manual", .Error => "error" },
         cache, mode, exact_length, stream_response, object_id: move object_id,
-        timer_ids: move timer_ids, follows_request })
+        timer_ids: move timer_ids, follows_request, dispatch: move dispatch_wire })
     let payload: Option<Vec<u8>> = if kind == "fetch" { move bytes } else { .None }
     pack_operation(state, command, move payload, mut length, mut init_length)
 }
@@ -188,12 +213,17 @@ priv fn finish_step(move step: worker.Step<APP.State>, invocation: u64, head_onl
                 },
                 .Fetch(request) => {
                     flags = 64
-                    outbound(move request, "", "", "", json, invocation, mut length, mut init_length)
+                    outbound(move request, "", "", "", "", "", 0, 0, 0, json, invocation, mut length, mut init_length)
                 },
                 .BoundFetch(action) => {
                     flags = 64
-                    let (request, family, binding, object_id) = worker.bound_request(move action, invocation)
-                    outbound(move request, move family, move binding, move object_id, json, invocation, mut length, mut init_length)
+                    let worker.BoundParts {
+                        request, family, binding, object_id, dispatch_target, dispatch_props,
+                        dispatch_cpu_ms, dispatch_sub_requests, dispatch_error,
+                    } = worker.bound_request(move action, invocation)
+                    outbound(move request, move family, move binding, move object_id,
+                        move dispatch_target, move dispatch_props, dispatch_cpu_ms, dispatch_sub_requests,
+                        dispatch_error, json, invocation, mut length, mut init_length)
                 },
             }
         },

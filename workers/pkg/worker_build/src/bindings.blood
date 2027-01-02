@@ -110,10 +110,15 @@ priv fn valid_class_name(name: str) -> bool {
     true
 }
 
+priv fn reserved_env_method(name: str) -> bool {
+    name == "send_email" || name == "hyperdrive" || name == "ai" ||
+        name == "vectorize" || name == "dispatch_namespace"
+}
+
 priv fn usable_name(name: str) -> bool {
     for member in ["vars", "secrets", "text", "json", "with_secret", "kv", "r2", "d1", "service", "assets",
-        "secret_store", "queue", "durable_object", "version_metadata", "rate_limit", "analytics_engine",
-        "env"] {
+        "secret_store", "queue", "durable_object", "version_metadata", "rate_limit",
+        "analytics_engine", "env"] {
         if name == member { return false }
     }
     valid_identifier(name) && !reserved_word(name)
@@ -299,13 +304,13 @@ priv fn add_binding(mut state: ParseState, name: str, family: str,
     let scope = family_scope(family)
     let alias = alias_lookup(state.aliases, name)
     if alias is .Some(value) {
-        if scope == "env" && (value == "send_email" || value == "hyperdrive" || value == "ai" || value == "vectorize") {
+        if scope == "env" && reserved_env_method(value) {
             state.error = "invalid alias for binding ${safe_label(name)}"
             return
         }
         method = value
     } else {
-        if !usable_name(name) || (scope == "env" && (name == "send_email" || name == "hyperdrive" || name == "ai" || name == "vectorize")) {
+        if !usable_name(name) || (scope == "env" && reserved_env_method(name)) {
             state.type_error = "binding ${safe_label(name)} requires an explicit stable alias"
         }
         method = name.clone()
@@ -577,6 +582,150 @@ priv fn parse_assets(node: std.json.DocNode, mut state: ParseState) {
     }
     let .Some(name) = binding else { return }
     add_binding(mut state, name, "assets")
+}
+
+// Wrangler's dispatch_namespaces entries require a binding name and may carry
+// namespace, outbound and remote settings. Those configuration values stay out
+// of generated source; only the binding name and family are retained.
+priv fn parse_dispatch_outbound(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_object() {
+        state.error = "dispatch_namespaces outbound must be an object"
+        return
+    }
+    let seen_service = false
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if !state.error.is_empty() { return }
+        let key = f.key_str()
+        if duplicate_key(node, key) {
+            state.error = "dispatch_namespaces outbound has duplicate ${safe_label(key)} fields"
+            return
+        }
+        if key == "service" {
+            seen_service = true
+            let value = f.value.as_str()
+            let .Some(service) = value else {
+                state.error = "dispatch_namespaces outbound service must be a string"
+                return
+            }
+            if service.len == 0 {
+                state.error = "dispatch_namespaces outbound service must be a non-empty string"
+                return
+            }
+        } else if key == "environment" {
+            let value = f.value.as_str()
+            let .Some(environment) = value else {
+                state.error = "dispatch_namespaces outbound environment must be a string"
+                return
+            }
+            if environment.len == 0 {
+                state.error = "dispatch_namespaces outbound environment must be a non-empty string"
+                return
+            }
+        } else if key == "parameters" {
+            if !f.value.is_array() {
+                state.error = "dispatch_namespaces outbound parameters must be an array"
+                return
+            }
+            let elems = f.value.elems()
+            while elems.next(f.value) is .Some(elem) {
+                let value = elem.as_str()
+                let .Some(parameter) = value else {
+                    state.error = "dispatch_namespaces outbound parameters must contain strings"
+                    return
+                }
+                if parameter.len == 0 {
+                    state.error = "dispatch_namespaces outbound parameters must contain non-empty strings"
+                    return
+                }
+            }
+        } else {
+            state.error = "unsupported dispatch_namespaces outbound field ${safe_label(key)}"
+            return
+        }
+    }
+    if !seen_service {
+        state.error = "dispatch_namespaces outbound requires a string service"
+    }
+}
+
+priv fn parse_dispatch_namespaces(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_array() {
+        if state.error.is_empty() { state.error = "dispatch_namespaces must be an array" }
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        if !elem.is_object() {
+            state.error = "dispatch_namespaces entries must be objects"
+            return
+        }
+        let name: Option<str> = .None
+        let seen_binding = false
+        let seen_namespace = false
+        let seen_outbound = false
+        let seen_remote = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(f) {
+            if !state.error.is_empty() { return }
+            let key = f.key_str()
+            if key == "binding" {
+                if seen_binding {
+                    state.error = "dispatch_namespaces entry has duplicate binding fields"
+                    return
+                }
+                seen_binding = true
+                let value = f.value.as_str()
+                let .Some(binding_name) = value else {
+                    state.error = "dispatch_namespaces binding must be a string"
+                    return
+                }
+                name = .Some(move binding_name)
+            } else if key == "namespace" {
+                if seen_namespace {
+                    state.error = "dispatch_namespaces entry has duplicate namespace fields"
+                    return
+                }
+                seen_namespace = true
+                let value = f.value.as_str()
+                let .Some(space) = value else {
+                    state.error = "dispatch_namespaces namespace must be a string"
+                    return
+                }
+                if space.len == 0 {
+                    state.error = "dispatch_namespaces namespace must be a non-empty string"
+                    return
+                }
+            } else if key == "outbound" {
+                if seen_outbound {
+                    state.error = "dispatch_namespaces entry has duplicate outbound fields"
+                    return
+                }
+                seen_outbound = true
+                parse_dispatch_outbound(f.value, mut state)
+            } else if key == "remote" {
+                if seen_remote {
+                    state.error = "dispatch_namespaces entry has duplicate remote fields"
+                    return
+                }
+                seen_remote = true
+                if !f.value.is_bool() {
+                    state.error = "dispatch_namespaces remote must be a boolean"
+                    return
+                }
+            } else {
+                state.error = "unsupported dispatch_namespaces field ${safe_label(key)}"
+                return
+            }
+        }
+        if !state.error.is_empty() { return }
+        let .Some(binding_name) = name else {
+            state.error = "dispatch_namespaces entry requires a string binding"
+            return
+        }
+        add_binding(mut state, binding_name, "dispatch")
+    }
 }
 
 // Local Durable Object bindings only. Wrangler stores these entries under
@@ -1579,7 +1728,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
 
 priv fn is_unsupported_key(key: str) -> bool {
     for name in ["browser",
-        "mtls_certificates", "dispatch_namespaces", "workflows",
+        "mtls_certificates", "workflows",
         "pipelines", "unsafe", "unsafe_bindings", "flagship",
         "logfwdr", "worker_loaders", "agent_memory", "images", "ai_search",
         "k2", "artifacts", "vpc_services", "vpc_networks", "realtimekit", "otlp"] {
@@ -1661,6 +1810,7 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
         let binding_key = key == "vars" || key == "secrets" || key == "secrets_store_secrets" ||
             key == "kv_namespaces" || key == "r2_buckets" || key == "d1_databases" ||
             key == "queues" || key == "services" || key == "assets" || key == "durable_objects" ||
+            key == "dispatch_namespaces" ||
             key == "version_metadata" || key == "ratelimits" || key == "analytics_engine_datasets" ||
             key == "send_email" || key == "ai" || key == "vectorize" || key == "hyperdrive" || is_unsupported_key(key)
         if binding_key {
@@ -1688,6 +1838,8 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             parse_binding_array(f.value, "service", key, mut state)
         } else if key == "assets" {
             parse_assets(f.value, mut state)
+        } else if key == "dispatch_namespaces" {
+            parse_dispatch_namespaces(f.value, mut state)
         } else if key == "durable_objects" {
             parse_durable_objects(f.value, mut state)
         } else if key == "version_metadata" {
@@ -1855,6 +2007,7 @@ pub fn selectors(m: Manifest, family: str) -> str {
     else if family == "d1" || family == "d1_databases" { want = "d1" }
     else if family == "queue" || family == "queues" || family == "queues.producers" { want = "queue" }
     else if family == "service" || family == "services" { want = "service" }
+    else if family == "dispatch" || family == "dispatch_namespaces" || family == "dispatch_namespace" { want = "dispatch" }
     else if family == "durable" || family == "durable_objects" { want = "durable" }
     else if family == "assets" { want = "assets" }
     else if family == "secret" || family == "secrets_store_secrets" || family == "secret_store" { want = "secret" }
@@ -1919,6 +2072,7 @@ pub fn selectors(m: Manifest, family: str) -> str {
             else if want == "r2" { "head" }
             else if want == "d1" { "prepare" }
             else if want == "queue" { "send" }
+            else if want == "dispatch" { "get" }
             else if want == "durable" { "idFromName" }
             else if want == "secret" { "get" }
             else if want == "ratelimit" { "limit" }
@@ -1953,6 +2107,7 @@ priv fn family_type(family: str) -> str {
     if family == "d1" { return "worker.D1" }
     if family == "queue" { return "worker.Queue" }
     if family == "service" { return "worker.Service" }
+    if family == "dispatch" { return "worker.DispatchNamespace" }
     if family == "durable" { return "worker.DurableObjectNamespace" }
     if family == "assets" { return "worker.Assets" }
     if family == "secret" { return "worker.SecretStoreSecret" }
@@ -1972,6 +2127,7 @@ priv fn family_call(family: str) -> str {
     if family == "d1" { return "d1" }
     if family == "queue" { return "queue" }
     if family == "service" { return "service" }
+    if family == "dispatch" { return "dispatch_namespace" }
     if family == "durable" { return "durable_object" }
     if family == "assets" { return "assets" }
     if family == "secret" { return "secret_store" }

@@ -535,6 +535,7 @@ Workspace {
     let stores = if secrets { selectors(selected, "secret") } else { "" }
     let fetchers = if has_resume { selectors(selected, "service") } else { "" }
     if has_resume { fetchers.push(selectors(selected, "assets")) }
+    if has_resume { fetchers.push(selectors(selected, "dispatch")) }
     if durable { fetchers.push(selectors(selected, "durable")) }
     let ports: Vec<str> = []
     let imports = ""
@@ -623,13 +624,37 @@ pub fn socket_target(stub: DurableObjectStub, current: u64) -> (str, str) {
     (target.name.clone(), stub.id.value.clone())
 }
 
-pub fn bound_request(move op: BoundFetch, current: u64) -> (Request, str, str, str) {
-    let BoundFetch { family, target, request, object_id } = move op
-    let kind = match family { .Service => "service", .Assets => "assets", .Durable => "durable" }
-    if target.invocation != current || target.name.is_empty() || target.name.len > 256 {
-        return (move request, kind, "", "")
+pub struct BoundParts {
+    pub request: Request,
+    pub family: str,
+    pub binding: str,
+    pub object_id: str,
+    pub dispatch_target: str,
+    pub dispatch_props: str,
+    pub dispatch_cpu_ms: u32,
+    pub dispatch_sub_requests: u32,
+    pub dispatch_error: u32,
+}
+
+pub fn bound_request(move op: BoundFetch, current: u64) -> BoundParts {
+    let BoundFetch { family, target, request, object_id, dispatch } = move op
+    let kind = match family {
+        .Service => "service", .Assets => "assets", .Durable => "durable", .Dispatch => "dispatch",
     }
-    (move request, kind, move target.name, move object_id)
+    let DispatchCall { target: dispatch_target, props: dispatch_props, cpu_ms: dispatch_cpu_ms,
+        sub_requests: dispatch_sub_requests, error: dispatch_error } = move dispatch
+    if target.invocation != current || target.name.is_empty() || target.name.len > 256 {
+        return BoundParts {
+            request: move request, family: kind, binding: "", object_id: "",
+            dispatch_target: "", dispatch_props: "", dispatch_cpu_ms: 0,
+            dispatch_sub_requests: 0, dispatch_error: 0,
+        }
+    }
+    BoundParts {
+        request: move request, family: kind, binding: move target.name, object_id: move object_id,
+        dispatch_target: move dispatch_target, dispatch_props: move dispatch_props,
+        dispatch_cpu_ms, dispatch_sub_requests, dispatch_error,
+    }
 }
 
 pub fn with_invocation<T>(invocation: u64, props: [u8], version: Option<[u8]>, call: |Env, Context| -> T from { call }) -> T {

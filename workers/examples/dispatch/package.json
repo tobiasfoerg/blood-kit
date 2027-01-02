@@ -1,0 +1,7 @@
+{
+  "name": "dispatch",
+  "private": true,
+  "scripts": {
+    "build": "blood run worker_build -- dispatch_demo.fetch --typed --strict"
+  }
+}

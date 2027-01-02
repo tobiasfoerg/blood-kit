@@ -19,7 +19,7 @@ pub fn Env.assets(env: Env, name: str) -> Assets {
 }
 
 @derive(Copy)
-priv enum FetchFamily { Service, Assets, Durable }
+priv enum FetchFamily { Service, Assets, Durable, Dispatch }
 
 /// Opaque until the runtime checks the invocation and selects the receiver.
 pub struct BoundFetch {
@@ -27,12 +27,21 @@ pub struct BoundFetch {
     priv target: BindingRef,
     priv request: Request,
     priv object_id: str,
+    priv dispatch: DispatchCall,
+}
+
+priv fn bound_fetch_call<S>(family: FetchFamily, target: BindingRef, move request: Request, move state: S, object_id: str, move dispatch: DispatchCall) -> Step<S> {
+    request.inner.signal = request.inner.signal.for_host()
+    let op = BoundFetch { family, target: target.clone(), request: move request, object_id: object_id.clone(), dispatch: move dispatch }
+    .Pending(Pending { operation: .BoundFetch(move op), state: move state })
 }
 
 priv fn bound_fetch<S>(family: FetchFamily, target: BindingRef, move request: Request, move state: S, object_id: str = "") -> Step<S> {
-    request.inner.signal = request.inner.signal.for_host()
-    let op = BoundFetch { family, target: target.clone(), request: move request, object_id: object_id.clone() }
-    .Pending(Pending { operation: .BoundFetch(move op), state: move state })
+    bound_fetch_call(family, target, move request, move state, object_id, DispatchCall.empty())
+}
+
+priv fn bound_fetch_dispatch<S>(target: BindingRef, move dispatch: DispatchCall, move request: Request, move state: S) -> Step<S> {
+    bound_fetch_call(.Dispatch, target, move request, move state, "", move dispatch)
 }
 
 /// Resume as Fetched or Failed, just like Step.Fetch.

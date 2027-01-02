@@ -38,6 +38,44 @@ Categories describe what Workers dispatch does with each field:
 | `duplex`          | Require an explicit setting for a new stream body.                    | Locally enforced             | Locally enforced             | Locally enforced             | The adapter derives native `duplex: "half"` only for an upload stream; otherwise it is omitted.                                                                                                       |
 | `signal`          | Create a dependent signal.                                            | Locally enforced             | Locally enforced             | Locally enforced             | Pre-dispatch abort state returns Aborted or Timeout before lookup/upload. Supported timers and linked request disconnects drive a host controller and forward its signal.                             |
 
+## Dynamic Dispatch
+
+`worker.DispatchNamespace.fetch(target, request, options, state)` uses the
+same outbound adapter and field matrix as Global Fetch, Service and Assets.
+The declared namespace binding is selected by generated JavaScript; the
+dynamic target and dispatch options are validated in Blood before the host
+resolves `namespace.get(target, args, options)`. The supported options are a
+JSON object `props` (at most 16 KiB encoded) and optional positive limits
+`cpu_ms` (1–300,000) and `sub_requests` (1–10,000,000). Per-call `outbound`
+parameters are unsupported.
+
+Invalid targets, options and props fail `.Failed(.Invalid("Invalid dispatch
+request"))` or `.Failed(.LimitExceeded)` before namespace lookup, payload
+serialization or upload transfer. Undeclared, cross-family, missing or stale
+namespace bindings fail `.Failed(.Invalid("Unavailable fetch binding"))`.
+Missing targets, throwing `get` calls, Promise/thenable results and malformed
+stubs fail `.Failed(.Invalid("Unavailable dispatch target"))`. `get` is
+resolved synchronously and never awaited; bad thenables are rejected without
+invoking `then`, and rejected native Promises are observed to avoid unhandled
+rejections. A remote exception or thrown limit error becomes
+`.Failed(.Network("HTTP request failed"))`; normal HTTP 4xx/5xx responses are
+`.Fetched(response)`. No failure falls back to global Fetch or another
+namespace, and raw host diagnostics are not exposed.
+
+Dispatch commands carry one optional `dispatch` object on the existing
+outbound wire. Non-dispatch Global Fetch, Service and Assets commands omit
+that field entirely, preserving their legacy wire fields and 128 KiB command
+boundary. Pre-dispatch abort and stream cancellation checks do not resolve a
+namespace or fall back.
+
+Dynamic Dispatch uses the existing `BoundFetch` continuation, not a new step
+flag, and consumes the same operation budget, state, body, metadata and stream
+limits. The [controlled adapter test](tests/dispatch.mjs) covers success,
+props, limits, bounds, missing targets, remote exceptions, closed selectors,
+concurrent invocation isolation, cancellation and no fallback. Pinned Wrangler
+4.177.0 refuses local `dispatch_namespaces` development; successful Workers for
+Platforms dispatch requires hosted verification.
+
 ## Observed host inputs
 
 The SDK adapter test (`tests/outbound.mjs`) runs real local Wrangler workers

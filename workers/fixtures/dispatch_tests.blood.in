@@ -1,0 +1,73 @@
+namespace worker
+
+// Stage as worker/src/dispatch_tests.blood in a disposable workspace.
+
+priv fn parsed(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn dispatch_options(move props: Option<std.json.Value>, cpu_ms: Option<u32>, sub_requests: Option<u32>) -> DispatchOptions {
+    DispatchOptions {
+        limits: DispatchLimits { cpu_ms, sub_requests },
+        props: move props,
+    }
+}
+
+test "dispatch calls carry a bounded target and supported options" {
+    let props = parsed("{\"tenant\":\"alpha\",\"permissions\":[\"read\",\"write\"]}")
+    let call = dispatch_call("tenant-one", dispatch_options(.Some(props), .Some(50), .Some(5)))
+    assert call.error == 0
+    assert call.target == "tenant-one"
+    assert call.cpu_ms == 50
+    assert call.sub_requests == 5
+    assert call.props == "{\"tenant\":\"alpha\",\"permissions\":[\"read\",\"write\"]}"
+    let empty = dispatch_call("_tenant_1", dispatch_options(.None, .None, .None))
+    assert empty.error == 0 && empty.target == "_tenant_1"
+    assert empty.props.is_empty() && empty.cpu_ms == 0 && empty.sub_requests == 0
+}
+
+test "dispatch targets follow worker naming and byte bounds" {
+    let longest = std.text.repeat("a", 256)
+    let call = dispatch_call(longest, DispatchOptions {})
+    assert call.error == 0 && call.target.len == 256
+    let too_long = std.text.repeat("a", 257)
+    assert dispatch_call(too_long, DispatchOptions {}).error == 8
+    for valid in ["a", "0", "_", "a0_b-c"] {
+        assert dispatch_call(valid, DispatchOptions {}).error == 0
+    }
+    for bad in ["", "-a", "A", "a.b", "a/b", "a b", "a\nb", "é", "a%20b"] {
+        let rejected = dispatch_call(bad, DispatchOptions {})
+        assert rejected.error == 8
+        assert rejected.target.is_empty() && rejected.props.is_empty()
+    }
+}
+
+test "dispatch limits reject zero overflow and invalid combinations" {
+    let valid_high = dispatch_call("tenant", dispatch_options(.None, .Some(300000), .Some(10000000)))
+    assert valid_high.error == 0 && valid_high.cpu_ms == 300000 && valid_high.sub_requests == 10000000
+    for options in [
+        dispatch_options(.None, .Some(0), .None),
+        dispatch_options(.None, .None, .Some(0)),
+        dispatch_options(.None, .Some(300001), .None),
+        dispatch_options(.None, .None, .Some(10000001)),
+    ] {
+        let rejected = dispatch_call("tenant", options)
+        assert rejected.error == 8
+        assert rejected.target.is_empty() && rejected.cpu_ms == 0 && rejected.sub_requests == 0
+    }
+}
+
+test "dispatch props must be bounded JSON objects" {
+    for text in ["[]", "\"text\"", "1", "true", "null"] {
+        let rejected = dispatch_call("tenant", dispatch_options(.Some(parsed(text)), .None, .None))
+        assert rejected.error == 8
+        assert rejected.target.is_empty() && rejected.props.is_empty()
+    }
+    let boundary = std.text.repeat("a", 16376)
+    let accepted = dispatch_call("tenant", dispatch_options(.Some(parsed("{\"p\":\"${boundary}\"}")), .None, .None))
+    assert accepted.error == 0 && accepted.props.len == 16384
+    let oversized = std.text.repeat("a", 16377)
+    let rejected = dispatch_call("tenant", dispatch_options(.Some(parsed("{\"p\":\"${oversized}\"}")), .None, .None))
+    assert rejected.error == 7
+    assert rejected.target.is_empty() && rejected.props.is_empty()
+}

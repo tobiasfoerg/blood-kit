@@ -1464,6 +1464,10 @@ function createRuntime() {
     if (op.kind === "unsupportedCache" || op.cache === "invalid") {
       return { code: cacheCode.invalid, info: encoder.encode("Unsupported request cache mode") }
     }
+    if (op.kind === "invalidDispatchLimit") return { code: cacheCode.limit }
+    if (op.kind === "invalidDispatch") {
+      return { code: cacheCode.invalid, info: encoder.encode("Invalid dispatch request") }
+    }
     const incoming = original.signal
     if (op.kind === "timeout") return { code: cacheCode.timeout }
     const signal = op.follows_request ? incoming : undefined
@@ -1516,6 +1520,62 @@ function createRuntime() {
       }
       if (op.family !== "" && !target) {
         return { code: cacheCode.invalid, info: encoder.encode("Unavailable fetch binding") }
+      }
+      if (op.family === "dispatch") {
+        // Blood validates target, props and limits before packing. The
+        // generated selector exposes only declared namespaces; resolve one
+        // synchronous stub for this invocation and fail closed on anything
+        // else before upload. Never await get(): it is synchronous by contract.
+        const dispatch = op.dispatch
+        if (
+          !dispatch ||
+          typeof dispatch !== "object" ||
+          typeof dispatch.target !== "string" ||
+          !dispatch.target
+        ) {
+          return { code: cacheCode.invalid, info: encoder.encode("Invalid dispatch request") }
+        }
+        let args = {}
+        if (dispatch.props) {
+          let props
+          try {
+            props = JSON.parse(dispatch.props)
+          } catch {
+            return { code: cacheCode.invalid, info: encoder.encode("Invalid dispatch request") }
+          }
+          if (props === null || typeof props !== "object" || Array.isArray(props)) {
+            return { code: cacheCode.invalid, info: encoder.encode("Invalid dispatch request") }
+          }
+          args = { props }
+        }
+        let options
+        if (dispatch.cpu_ms || dispatch.sub_requests) {
+          options = { limits: {} }
+          if (dispatch.cpu_ms) options.limits.cpuMs = dispatch.cpu_ms
+          if (dispatch.sub_requests) options.limits.subRequests = dispatch.sub_requests
+        }
+        let stub
+        try {
+          if (typeof target.get !== "function") {
+            return { code: cacheCode.invalid, info: encoder.encode("Unavailable dispatch target") }
+          }
+          stub = target.get(dispatch.target, args, options)
+          if (
+            stub === null ||
+            (typeof stub !== "object" && typeof stub !== "function") ||
+            typeof stub.then === "function" ||
+            typeof stub.fetch !== "function"
+          ) {
+            // A rejected Promise from a synchronous get contract must not
+            // surface as an unhandled rejection. Observe native promises only;
+            // arbitrary thenables are rejected without invoking then().
+            if (stub instanceof Promise) stub.catch(() => {})
+            return { code: cacheCode.invalid, info: encoder.encode("Unavailable dispatch target") }
+          }
+        } catch {
+          return { code: cacheCode.invalid, info: encoder.encode("Unavailable dispatch target") }
+        }
+        target = stub
       }
       const headers = new Headers(op.headers)
       // Error mode is enforced here even on compatibility dates where the

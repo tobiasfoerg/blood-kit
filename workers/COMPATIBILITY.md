@@ -52,7 +52,12 @@ Applications do not need to implement them.
 - The [correctness checks](.github/CORRECTNESS.md) build generated adapters.
   Test binding calls against local Wrangler resources using the example
   guides. Synthetic inputs can exercise failure handling but cannot confirm
-  service behavior.
+  service behavior. Dynamic Dispatch uses generated namespace accessors and a
+  closed selector; native and controlled adapter tests cover target/options
+  bounds, missing targets, remote exceptions, limits, isolated invocation
+  state and no fallback. Pinned Wrangler 4.177.0 refuses local dispatch
+  namespace development, so hosted Workers for Platforms dispatch remains
+  unverified here.
 - Keep hosted claims separate. For example, local tests cannot confirm D1
   replica consistency, email delivery or trace sampling. Record the SDK
   revision, tools, date, flags and environment with any such verification.

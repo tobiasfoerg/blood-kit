@@ -1,0 +1,148 @@
+namespace dispatch_test
+
+@derive(std.Json)
+pub struct State {
+    pub target: str,
+    pub action: str,
+    pub repeat: bool,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn request(url: str) -> Option<worker.Request> {
+    let .Ok(request) = try worker.Request.new(url, web_sys.RequestInit {
+        redirect: .Some(.Manual),
+    }) else { return .None }
+    .Some(move request)
+}
+
+priv fn options(cpu_ms: Option<u32>, sub_requests: Option<u32>, move props: Option<std.json.Value>) -> worker.DispatchOptions {
+    worker.DispatchOptions {
+        limits: worker.DispatchLimits { cpu_ms, sub_requests },
+        props: move props,
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State>
+    needs { web_sys.AbortTimer } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "url") }
+    let path = url.pathname()
+    if path == "/service" {
+        let .Some(request) = request("https://service.invalid/") else { return reply(500, "request") }
+        return env.service("API").fetch(move request,
+            State { target: "service", action: "service", repeat: false })
+    }
+    if path == "/global" {
+        let .Some(request) = request("https://global.invalid/") else { return reply(500, "request") }
+        return .Fetch(move request, State { target: "global", action: "global", repeat: false })
+    }
+    if path == "/abort" {
+        let .Ok(request) = try worker.Request.new("https://tenant.invalid/abort", web_sys.RequestInit {
+            signal: .Some(web_sys.AbortSignal.abort()),
+        }) else { return reply(500, "request") }
+        return env.TENANTS().fetch("tenant-abort", move request, options(.None, .None, .None),
+            State { target: "tenant-abort", action: "dispatch", repeat: false })
+    }
+    if path == "/options" {
+        let .Ok(props) = try std.json.Value.parse("{\"tenant\":\"alpha\",\"permissions\":[\"read\",\"write\"]}") else {
+            return reply(500, "props")
+        }
+        let .Some(request) = request("https://tenant.invalid/options") else { return reply(500, "request") }
+        return env.TENANTS().fetch("tenant-alpha", move request, options(.Some(50), .Some(5), .Some(move props)),
+            State { target: "tenant-alpha", action: "dispatch", repeat: false })
+    }
+    if path == "/plain" {
+        let .Some(request) = request("https://tenant.invalid/plain") else { return reply(500, "request") }
+        return env.TENANTS().fetch("tenant-beta", move request, options(.None, .None, .None),
+            State { target: "tenant-beta", action: "dispatch", repeat: false })
+    }
+    if path == "/post" {
+        let .Ok(bytes) = try req.bytes() else { return reply(400, "body") }
+        let .Ok(request) = try worker.Request.new("https://tenant.invalid/post", web_sys.RequestInit {
+            method: .Some("POST"), body: .Bytes(move bytes),
+        }) else { return reply(500, "request") }
+        return env.TENANTS().fetch("tenant-post", move request, options(.None, .None, .None),
+            State { target: "tenant-post", action: "dispatch", repeat: false })
+    }
+    if path == "/stream" {
+        let .Some(request) = request("https://tenant.invalid/stream") else { return reply(500, "request") }
+        request.stream_response = true
+        return env.TENANTS().fetch("tenant-stream", move request, options(.None, .None, .None),
+            State { target: "tenant-stream", action: "dispatch", repeat: false })
+    }
+    if path == "/budget" {
+        let .Some(request) = request("https://tenant.invalid/budget") else { return reply(500, "request") }
+        return env.TENANTS().fetch("tenant-alpha", move request, options(.None, .None, .None),
+            State { target: "tenant-alpha", action: "dispatch", repeat: true })
+    }
+    if path == "/undeclared" {
+        let .Some(request) = request("https://tenant.invalid/undeclared") else { return reply(500, "request") }
+        return worker.Env.dispatch_namespace(env, "OTHER").fetch("tenant-alpha", move request, options(.None, .None, .None),
+            State { target: "tenant-alpha", action: "other", repeat: false })
+    }
+    if path == "/wrong" {
+        let .Some(request) = request("https://tenant.invalid/wrong") else { return reply(500, "request") }
+        return worker.Env.dispatch_namespace(env, "API").fetch("tenant-alpha", move request, options(.None, .None, .None),
+            State { target: "tenant-alpha", action: "other", repeat: false })
+    }
+    if path.starts_with("/invalid/") || path.starts_with("/limit/") {
+        let .Some(request) = request("https://tenant.invalid/invalid") else { return reply(500, "request") }
+        let target = match path {
+            "/invalid/target/empty" => "",
+            "/invalid/target/chars" => "Tenant/Bad",
+            "/invalid/target/long" => std.text.repeat("a", 257),
+            _ => "tenant-alpha",
+        }
+        let opts = match path {
+            "/invalid/cpu-zero" => options(.Some(0), .None, .None),
+            "/invalid/sub-over" => options(.None, .Some(10000001), .None),
+            "/invalid/props-array" => {
+                let .Ok(props) = try std.json.Value.parse("[1,2]") else { return reply(500, "props") }
+                options(.None, .None, .Some(move props))
+            },
+            "/limit/props" => {
+                let big = std.text.repeat("a", 16377)
+                let .Ok(props) = try std.json.Value.parse("{\"p\":\"${big}\"}") else { return reply(500, "props") }
+                options(.None, .None, .Some(move props))
+            },
+            _ => options(.None, .None, .None),
+        }
+        return env.TENANTS().fetch(target, move request, opts,
+            State { target: target.clone(), action: "dispatch", repeat: false })
+    }
+    reply(404, "not found")
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => {
+            if state.repeat {
+                let .Some(request) = request("https://tenant.invalid/budget") else { return reply(500, "request") }
+                return ctx.env().TENANTS().fetch(state.target.clone(), move request, options(.None, .None, .None), state.clone())
+            }
+            .Reply(move response)
+        },
+        .Failed(error) => match error {
+            .Invalid(message) => {
+                if message == "Invalid dispatch request" { reply(400, "invalid:Invalid dispatch request") }
+                else if message == "Unavailable dispatch target" { reply(404, "invalid:Unavailable dispatch target") }
+                else if message == "Unavailable fetch binding" { reply(409, "invalid:Unavailable fetch binding") }
+                else { reply(422, "invalid:${message}") }
+            },
+            .LimitExceeded => reply(413, "limit"),
+            .Network(message) => reply(502, "network:${message}"),
+            .Aborted => reply(499, "aborted"),
+            .Timeout => reply(504, "timeout"),
+            .BodyUsed => reply(409, "used"),
+            .UnsupportedStream => reply(422, "stream"),
+        },
+        .Cache(_) => reply(500, "cache"),
+    }
+}

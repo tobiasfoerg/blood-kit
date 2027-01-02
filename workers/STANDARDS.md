@@ -131,9 +131,12 @@ without `Location`; `304` passes through. Default cache omits the option, and
   transfer operations on `web_sys` values. `entrypoint.mjs` constructs host Request/Response
   objects, calls native APIs, transfers streams and resumes typed steps.
   `Step`, invocation budgets, service/assets selection, scheduling and
-  `wait_until` are execution mechanisms. KV, D1, R2, Secrets Store, environment
-  data and `cf` metadata are Cloudflare bindings. Their formats and limits
-  belong in the SDK. No portable network engine is bundled.
+  `wait_until` are execution mechanisms. Dynamic Dispatch shares the outbound
+  Fetch path through the declared `BoundFetch` family and generated closed
+  namespace selector; target and option bounds live in `worker`. KV, D1, R2,
+  Secrets Store, environment data and `cf` metadata are Cloudflare bindings.
+  Their formats and limits belong in the SDK. No portable network engine is
+  bundled.
 - [Queue consumers](https://developers.cloudflare.com/queues/configuration/javascript-apis/),
   scheduled handlers, [Email Workers](https://developers.cloudflare.com/email-routing/email-workers/runtime-api/),
   Tail and test callbacks are runtime events. Email headers and raw content

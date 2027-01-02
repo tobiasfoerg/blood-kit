@@ -555,7 +555,78 @@ Use `--typed` to verify accessors. `env.service(name)` and `env.assets(name)`
 can select only declared names in their own family. The runtime checks for a
 callable `fetch`; Wrangler supplies the configured receiver. Only HTTP is
 supported; RPC and dynamic dispatch are outside this API. See the
-[local example](../examples/fetchers/README.md).
+[local example](../examples/fetchers/README.md) and
+[Dynamic Dispatch](#dynamic-dispatch).
+
+### Dynamic Dispatch
+
+`dispatch_namespaces` generates typed `worker.DispatchNamespace` accessors
+such as `env.TENANTS()`. Select a target Worker by runtime name and forward
+an HTTP request with the existing Fetch continuation:
+
+```blood
+let options = worker.DispatchOptions {
+    limits: worker.DispatchLimits { cpu_ms: .Some(50), sub_requests: .Some(5) },
+}
+env.TENANTS().fetch(target, move request, options, state)
+```
+
+Match `.Fetched(response)` or `.Failed(error)` on an HTTP-capable resume event.
+The dispatch operation uses `worker.BoundFetch` like Service, Assets and
+Durable Object stubs; no new step exists. Reacquire the namespace from
+`ctx.env()` on resume and treat the target name as untrusted input.
+
+**supported target and options.** The dynamic target is 1–256 bytes using
+lowercase letters, digits, `_` and `-`, starting with a letter, digit or `_`.
+`DispatchOptions.props` is an optional `std.json.Value` object passed as the
+target's `ctx.props`; its encoded JSON must be at most 16 KiB. Limits are
+optional positive integers: `cpu_ms` 1–300,000 and `sub_requests` 1–10,000,000.
+0 or larger values fail `.Invalid`/`.LimitExceeded` locally. Namespace names,
+outbound Worker services and outbound parameter lists stay in Wrangler
+configuration and generated source never contains them. Per-call `outbound`
+options are not supported by this SDK. In pinned Wrangler 4.177.0 the schema
+accepts an omitted `namespace` and local binding conversion defaults it to the
+binding name, while `wrangler deploy` requires an explicit `namespace`; the
+builder accepts omission without inventing a default, so set it explicitly.
+
+**closed selector and errors.** Generated code exposes only declared dispatch
+namespace binding names. An undeclared name, a binding from another family, a
+missing binding or a stale invocation handle fails
+`.Failed(.Invalid("Unavailable fetch binding"))` before lookup. Invalid target
+or option values fail `.Failed(.Invalid("Invalid dispatch request"))` before
+lookup, payload serialization or upload transfer; oversized props fail
+`.Failed(.LimitExceeded)`. A missing target, a throwing `get`, a Promise or
+thenable result, or a malformed stub fails
+`.Failed(.Invalid("Unavailable dispatch target"))`.
+
+The host resolves `namespace.get(target, args, options)` synchronously per the
+Cloudflare contract; it never awaits the result or calls `then`, so a bad
+thenable cannot hang or trigger remote work later. A rejected native Promise
+returned by a bad `get` is observed to prevent an unhandled rejection, then
+rejected as an unavailable target. A remote exception or thrown resource-limit
+error during `stub.fetch` resumes as `.Failed(.Network("HTTP request failed"))`;
+native diagnostics are not forwarded. Ordinary HTTP 4xx/5xx responses remain
+`.Fetched(response)`. No failure falls back to global Fetch or another
+namespace, and a pre-dispatch abort or stream cancellation does not resolve a
+binding or fall back.
+
+The request follows the shared [outbound HTTP rules](#http) and
+[options matrix](../pkg/web_sys/OUTBOUND.md), including credential filtering,
+redirects, signal snapshots, streaming and the 16-operation invocation budget.
+Each dispatch consumes one operation; a failed lookup does not repeat side
+effects, and concurrent invocations have separate handles, state and cleanup.
+Non-dispatch Fetch commands omit the optional dispatch wire object entirely,
+preserving the previous command shape and 128 KiB metadata boundary.
+Pinned Wrangler 4.177.0 refuses local `dispatch_namespaces` development; use
+the [controlled adapter test](../examples/dispatch/README.md) for local
+coverage and verify real Workers for Platforms dispatch on hosted resources.
+
+**Migration:** an Env binding accessor named `dispatch_namespace` now requires
+a stable alias in `bindings.aliases.jsonc`; regenerate affected accessors with
+`blood run worker_build -- types`. `Vars` and `Secrets` accessors and aliases
+named `dispatch_namespace` remain valid because the reservation applies only
+to `worker.Env`. `worker.Operation` and existing resume event types are
+unchanged.
 
 ### KV
 

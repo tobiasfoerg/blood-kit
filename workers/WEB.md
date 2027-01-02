@@ -351,6 +351,13 @@ ports 26340-26345 with local origins only:
 node --unhandled-rejections=strict pkg/web_sys/tests/outbound.mjs
 ```
 
+The [controlled dispatch test](tests/dispatch.mjs) builds a disposable Worker
+and runs the generated adapter with synthetic dispatch namespaces, covering
+successful dispatch, props and limits, invalid targets/options, missing
+targets, remote exceptions, operation limits, cancellation, concurrent
+invocation isolation and no fallback to global Fetch or another namespace. It
+does not contact hosted Workers for Platforms.
+
 The [KV JSON adapter tests](fixtures/kv_json_scan.md) run separately in a
 temporary workspace with the generated adapter templates.
 
