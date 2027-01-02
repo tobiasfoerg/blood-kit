@@ -1218,6 +1218,7 @@ function createRuntime() {
   const stepFlag = {
     rpc: 250,
     rateLimit: 251,
+    sendEmail: 252,
     cache: 32,
     fetch: 64,
     store: 96,
@@ -2449,6 +2450,73 @@ function createRuntime() {
       return { code: 9 }
     }
   }
+  // @send_email
+  async function sendEmail(scope, op) {
+    if (op.error) return { code: op.error }
+    if (scope.mailAttempted) return { code: 43 }
+    const env = scope.env
+    let target
+    let send
+    try {
+      const selected = (() => {
+        switch ("send_email:" + op.binding) {
+          /* SEND_MAIL */
+          default:
+            return { code: Object.hasOwn(env, op.binding) ? 13 : 12 }
+        }
+      })()
+      if (selected.code) return selected
+      target = selected.target
+      // Queues also expose send(). Reject an incorrectly wired Queue before
+      // handing it any message fields, and read the send method only once.
+      if (typeof target?.sendBatch === "function") return { code: 13 }
+      send = target?.send
+      if (typeof send !== "function") return { code: 13 }
+    } catch {
+      return { code: 9 }
+    }
+
+    // Reserve the only attempt before calling the host. A rejection or
+    // malformed receipt cannot tell us whether the service accepted it.
+    scope.mailAttempted = true
+    try {
+      const { from, to, subject, text } = op
+      const receipt = await send.call(target, { from, to, subject, text })
+      const id = receipt?.messageId
+      return { code: typeof id === "string" && id.length > 0 ? 0 : 42 }
+    } catch (error) {
+      // Only a closed set of codes crosses the boundary. Even reading
+      // `code` on an arbitrary rejection can throw.
+      try {
+        switch (error?.code) {
+          case "E_RECIPIENT_NOT_ALLOWED":
+          case "E_RECIPIENT_PLAN_RESTRICTED":
+          case "E_RECIPIENT_SUPPRESSED":
+            return { code: 40 }
+          case "E_SENDER_NOT_VERIFIED":
+            return { code: 41 }
+          case "E_SENDER_DOMAIN_NOT_AVAILABLE":
+          case "E_SENDER_DOMAIN_NOT_CONFIGURED":
+            return { code: 44 }
+          case "E_EMAIL_SENDING_NOT_READY":
+          case "E_INTERNAL_SERVER_ERROR":
+          case "E_ACCOUNT_SUSPENDED":
+            return { code: 9 }
+          case "E_CONTENT_TOO_LARGE":
+          case "E_RATE_LIMIT_EXCEEDED":
+          case "E_DAILY_LIMIT_EXCEEDED":
+            return { code: 7 }
+          case "E_VALIDATION_ERROR":
+          case "E_FIELD_MISSING":
+            return { code: 8 }
+        }
+      } catch {
+        return { code: 42 }
+      }
+      return { code: 42 }
+    }
+  }
+  // @steps
   async function operation(scope, op, bytes, request, family) {
     switch (family) {
       // @rpc_client
@@ -2457,6 +2525,9 @@ function createRuntime() {
       // @forward
       case stepFlag.email:
         return forwardEmail(scope, op)
+      // @send_email
+      case stepFlag.sendEmail:
+        return sendEmail(scope, op)
       // @producers
       case stepFlag.queue:
         return enqueue(scope.env, op)
@@ -2488,14 +2559,16 @@ function createRuntime() {
       const command = packet.subarray(4 + n)
       const family = reply.flags
       const admission = callWasm(wasm.worker_admit, family, turn, reads)
-      // Blood bounds queue bodies and rate keys before JSON escaping. A
-      // 64 KiB key can expand sixfold, plus the binding and command fields.
+      // Blood bounds queue bodies, mail and rate keys before JSON escaping.
+      // Each UTF-8 byte can expand to six bytes in a JSON string.
       const limit =
-        family === stepFlag.queue
-          ? 2 * 1024 * 1024
-          : family === stepFlag.rateLimit
-            ? 6 * 65536 + 2048
-            : metadataLimit
+        family === stepFlag.sendEmail
+          ? 6 * (65536 + 4 * 256) + 256
+          : family === stepFlag.queue
+            ? 2 * 1024 * 1024
+            : family === stepFlag.rateLimit
+              ? 6 * 65536 + 2048
+              : metadataLimit
       const op = command.length > limit ? null : JSON.parse(decoder.decode(command))
       // State cannot retain a stream. Release an ignored GET before starting
       // another resource operation, so idle bodies cannot exhaust connections.

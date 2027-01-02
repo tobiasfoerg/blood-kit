@@ -17,6 +17,8 @@ try {
     "queue_tests",
     "transport_tests",
     "email_tests",
+    "send_email_tests",
+    "bindings_send_email_tests",
     "bindings_env_tests",
     "bindings_service_assets_tests",
     "bindings_queue_tests",

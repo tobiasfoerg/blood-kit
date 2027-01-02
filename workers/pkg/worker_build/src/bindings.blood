@@ -1,13 +1,16 @@
 namespace worker_build.bundle
 
-// Normalized, value-free binding view of one selected Wrangler configuration
-// target. Only binding names, families and Blood method aliases are retained;
-// variable values, resource IDs, bucket/database names and paths are discarded.
+// The selected target retains names, families, aliases and outbound email
+// policy. Variable values, resource IDs, bucket/database names and paths
+// are discarded. Mailbox restrictions stay out of typed Blood source.
 
 priv struct Binding {
     priv name: str,
     priv family: str,
     priv alias: str,
+    priv mail_destination: str = "",
+    priv mail_destinations: Vec<str> = [],
+    priv mail_senders: Vec<str> = [],
 }
 
 priv struct Alias {
@@ -109,7 +112,8 @@ priv fn valid_class_name(name: str) -> bool {
 
 priv fn usable_name(name: str) -> bool {
     for member in ["vars", "secrets", "text", "json", "with_secret", "kv", "r2", "d1", "service", "assets",
-        "secret_store", "queue", "durable_object", "version_metadata", "rate_limit", "analytics_engine", "env"] {
+        "secret_store", "queue", "durable_object", "version_metadata", "rate_limit", "analytics_engine",
+        "env"] {
         if name == member { return false }
     }
     valid_identifier(name) && !reserved_word(name)
@@ -280,7 +284,8 @@ priv fn method_collision(bindings: Vec<Binding>, scope: str, method: str) -> boo
     false
 }
 
-priv fn add_binding(mut state: ParseState, name: str, family: str) {
+priv fn add_binding(mut state: ParseState, name: str, family: str,
+    mail_destination: str = "", mail_destinations: Vec<str> = [], mail_senders: Vec<str> = []) {
     if !state.error.is_empty() { return }
     if name.is_empty() || name.len > 256 {
         state.error = "binding name must be 1 to 256 UTF-8 bytes"
@@ -291,20 +296,31 @@ priv fn add_binding(mut state: ParseState, name: str, family: str) {
         return
     }
     let method = ""
+    let scope = family_scope(family)
     let alias = alias_lookup(state.aliases, name)
     if alias is .Some(value) {
+        if scope == "env" && value == "send_email" {
+            state.error = "invalid alias for binding ${safe_label(name)}"
+            return
+        }
         method = value
     } else {
-        if !usable_name(name) {
+        if !usable_name(name) || (scope == "env" && name == "send_email") {
             state.type_error = "binding ${safe_label(name)} requires an explicit stable alias"
         }
         method = name.clone()
     }
-    let scope = family_scope(family)
     if method_collision(state.bindings, scope, method) {
         state.type_error = "binding method collision in $scope: ${safe_label(method)}"
     }
-    state.bindings.push(Binding { name: name.clone(), family: family.clone(), alias: move method })
+    state.bindings.push(Binding {
+        name: name.clone(),
+        family: family.clone(),
+        alias: move method,
+        mail_destination: mail_destination.clone(),
+        mail_destinations: mail_destinations.clone(),
+        mail_senders: mail_senders.clone(),
+    })
 }
 
 priv fn add_aliases_from_object(node: std.json.DocNode, mut aliases: Vec<Alias>) -> str {
@@ -937,6 +953,185 @@ priv fn parse_analytics_engine_datasets(node: std.json.DocNode, mut state: Parse
     }
 }
 
+// Conservative ASCII mailbox matching the Worker wire grammar: at most 254
+// bytes, local 1..64 bytes of alnum and ._%+- without leading, trailing or
+// consecutive dots, then at least two domain labels of 1..63 alnum/hyphen
+// bytes without leading or trailing hyphens.
+priv fn send_email_alnum(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+priv fn send_email_address(value: str) -> bool {
+    if value.is_empty() || value.len > 254 { return false }
+    let seen_at = false
+    let at_pos: u64 = 0
+    for i in 0..value.len {
+        if value.byte(i) == '@' {
+            if seen_at { return false }
+            seen_at = true
+            at_pos = i
+        }
+    }
+    if !seen_at || at_pos == 0 || at_pos > 64 { return false }
+    for i in 0..at_pos {
+        let b = value.byte(i)
+        if b == '.' {
+            if i == 0 || i + 1 == at_pos || value.byte(i - 1) == '.' { return false }
+        } else if !(send_email_alnum(b) || b == '_' || b == '%' || b == '+' || b == '-') {
+            return false
+        }
+    }
+    let domain_start = at_pos + 1
+    if domain_start >= value.len { return false }
+    let labels: u64 = 0
+    let label_len: u64 = 0
+    let i: u64 = domain_start
+    while i < value.len {
+        let b = value.byte(i)
+        if b == '.' {
+            if label_len == 0 || label_len > 63 { return false }
+            if value.byte(i - 1) == '-' { return false }
+            labels += 1
+            label_len = 0
+        } else {
+            if !(send_email_alnum(b) || b == '-') { return false }
+            if b == '-' && label_len == 0 { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+        i += 1
+    }
+    if label_len == 0 || value.byte(value.len - 1) == '-' { return false }
+    labels += 1
+    labels >= 2
+}
+
+priv fn parse_send_email_addresses(node: std.json.DocNode, field: str,
+    mut out: Vec<str>, mut state: ParseState) {
+    if !state.error.is_empty() { return }
+    if !node.is_array() {
+        state.error = "send_email $field must be an array"
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        let value = elem.as_str()
+        let .Some(address) = value else {
+            state.error = "send_email $field must contain strings"
+            return
+        }
+        if !send_email_address(address) {
+            state.error = "send_email $field must contain valid ASCII email addresses"
+            return
+        }
+        if out.contains(address) {
+            state.error = "send_email $field must not contain duplicate addresses"
+            return
+        }
+        out.push(address.clone())
+    }
+    if out.is_empty() {
+        state.error = "send_email $field must not be empty"
+    }
+}
+
+priv fn parse_send_email(node: std.json.DocNode, mut state: ParseState) {
+    if !node.is_array() {
+        if state.error.is_empty() { state.error = "send_email must be an array" }
+        return
+    }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !state.error.is_empty() { return }
+        if !elem.is_object() {
+            state.error = "send_email entries must be objects"
+            return
+        }
+        let name: Option<str> = .None
+        let destination: Option<str> = .None
+        let destinations: Vec<str> = []
+        let senders: Vec<str> = []
+        let seen_name = false
+        let seen_destination = false
+        let seen_destinations = false
+        let seen_senders = false
+        let seen_remote = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(f) {
+            if !state.error.is_empty() { return }
+            let key = f.key_str()
+            if key == "name" {
+                if seen_name {
+                    state.error = "send_email entry has duplicate name fields"
+                    return
+                }
+                seen_name = true
+                let value = f.value.as_str()
+                let .Some(binding_name) = value else {
+                    state.error = "send_email name must be a string"
+                    return
+                }
+                name = .Some(move binding_name)
+            } else if key == "destination_address" {
+                if seen_destination {
+                    state.error = "send_email entry has duplicate destination_address fields"
+                    return
+                }
+                seen_destination = true
+                let value = f.value.as_str()
+                let .Some(address) = value else {
+                    state.error = "send_email destination_address must be a string"
+                    return
+                }
+                if !send_email_address(address) {
+                    state.error = "send_email destination_address must be a valid ASCII email address"
+                    return
+                }
+                destination = .Some(move address)
+            } else if key == "allowed_destination_addresses" {
+                if seen_destinations {
+                    state.error = "send_email entry has duplicate allowed_destination_addresses fields"
+                    return
+                }
+                seen_destinations = true
+                parse_send_email_addresses(f.value, "allowed_destination_addresses", mut destinations, mut state)
+            } else if key == "allowed_sender_addresses" {
+                if seen_senders {
+                    state.error = "send_email entry has duplicate allowed_sender_addresses fields"
+                    return
+                }
+                seen_senders = true
+                parse_send_email_addresses(f.value, "allowed_sender_addresses", mut senders, mut state)
+            } else if key == "remote" {
+                if seen_remote {
+                    state.error = "send_email entry has duplicate remote fields"
+                    return
+                }
+                seen_remote = true
+                if !f.value.is_bool() {
+                    state.error = "send_email remote must be a boolean"
+                    return
+                }
+            } else {
+                state.error = "unsupported send_email field"
+                return
+            }
+        }
+        if !state.error.is_empty() { return }
+        let .Some(binding_name) = name else {
+            state.error = "send_email entry requires a string name"
+            return
+        }
+        if seen_destination && seen_destinations {
+            state.error = "send_email entry cannot set both destination_address and allowed_destination_addresses"
+            return
+        }
+        let single = destination ?? ""
+        add_binding(mut state, binding_name, "send_email", single, destinations, senders)
+    }
+}
+
 priv fn warn_family(mut state: ParseState, kind: str, name: Option<str>) {
     if name is .Some(value) {
         state.warnings.push("unsupported binding family $kind (${safe_label(value)})")
@@ -989,8 +1184,6 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
         warn_nested_array(mut state, key, node, "bindings", "name")
     } else if key == "ai" || key == "browser" {
         warn_family(mut state, key, first_field_string(node, "binding"))
-    } else if key == "send_email" {
-        warn_named_array(mut state, key, node, "name")
     } else if key == "unsafe_bindings" {
         warn_named_array(mut state, key, node, "name")
     } else if node.is_array() {
@@ -1002,7 +1195,7 @@ priv fn report_unsupported(key: str, node: std.json.DocNode, mut state: ParseSta
 
 priv fn is_unsupported_key(key: str) -> bool {
     for name in ["ai", "vectorize", "hyperdrive", "browser",
-        "mtls_certificates", "send_email", "dispatch_namespaces", "workflows",
+        "mtls_certificates", "dispatch_namespaces", "workflows",
         "pipelines", "unsafe", "unsafe_bindings", "flagship",
         "logfwdr", "worker_loaders", "agent_memory", "images", "ai_search",
         "k2", "artifacts", "vpc_services", "vpc_networks", "realtimekit", "otlp"] {
@@ -1085,7 +1278,7 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             key == "kv_namespaces" || key == "r2_buckets" || key == "d1_databases" ||
             key == "queues" || key == "services" || key == "assets" || key == "durable_objects" ||
             key == "version_metadata" || key == "ratelimits" || key == "analytics_engine_datasets" ||
-            is_unsupported_key(key)
+            key == "send_email" || is_unsupported_key(key)
         if binding_key {
             if seen.contains(key) {
                 state.error = "duplicate configuration key ${safe_label(key)}"
@@ -1119,6 +1312,8 @@ priv fn parse_selected(selected: std.json.DocNode, root: std.json.DocNode, targe
             parse_ratelimits(f.value, mut state)
         } else if key == "analytics_engine_datasets" {
             parse_analytics_engine_datasets(f.value, mut state)
+        } else if key == "send_email" {
+            parse_send_email(f.value, mut state)
         } else if is_unsupported_key(key) {
             report_unsupported(key, f.value, mut state)
         }
@@ -1276,11 +1471,45 @@ pub fn selectors(m: Manifest, family: str) -> str {
     else if family == "version_metadata" || family == "version" { want = "version_metadata" }
     else if family == "ratelimit" || family == "ratelimits" { want = "ratelimit" }
     else if family == "analytics" || family == "analytics_engine" || family == "analytics_engine_datasets" { want = "analytics" }
+    else if family == "send_email" { want = "send_email" }
     else { return "" }
     let cases = ""
     for binding in m.bindings {
         if binding.family != want { continue }
-        let name = std.json.encode(binding.name).replace("/", "\\/")
+        let name = js_string(binding.name)
+        if want == "send_email" {
+            let line = "case \"send_email:\" + $name: {\n"
+            if !binding.mail_destination.is_empty() {
+                let destination = js_string(binding.mail_destination)
+                line.push("if (op.to !== $destination) return { code: 40 };\n")
+            } else if !binding.mail_destinations.is_empty() {
+                let allowed = ""
+                for i in 0..binding.mail_destinations.len() {
+                    if i > 0 { allowed.push(" || ") }
+                    let destination = js_string(binding.mail_destinations[i])
+                    allowed.push("op.to === $destination")
+                }
+                line.push("if (!($allowed)) return { code: 40 };\n")
+            }
+            if !binding.mail_senders.is_empty() {
+                if binding.mail_senders.len() == 1 {
+                    let sender = js_string(binding.mail_senders[0])
+                    line.push("if (op.from !== $sender) return { code: 41 };\n")
+                } else {
+                    let allowed = ""
+                    for i in 0..binding.mail_senders.len() {
+                        if i > 0 { allowed.push(" || ") }
+                        let sender = js_string(binding.mail_senders[i])
+                        allowed.push("op.from === $sender")
+                    }
+                    line.push("if (!($allowed)) return { code: 41 };\n")
+                }
+            }
+            line.push("if (!Object.hasOwn(env, $name)) return { code: 12 };\n")
+            line.push("return { target: env[$name] };\n}\n")
+            cases.push(line)
+            continue
+        }
         if want == "version_metadata" {
             cases.push("case \"version_metadata:\" + $name: return env[$name] && typeof env[$name] === \"object\" && !Array.isArray(env[$name]) && typeof env[$name].id === \"string\" && typeof env[$name].tag === \"string\" && typeof env[$name].timestamp === \"string\" ? env[$name] : undefined;\n")
             continue
@@ -1304,7 +1533,7 @@ priv fn secret_guards(m: Manifest) -> str {
     if !m.valid { return "" }
     let guards = ""
     for binding in m.bindings {
-        let name = std.json.encode(binding.name).replace("/", "\\/")
+        let name = js_string(binding.name)
         if binding.family == "secret_value" {
             guards.push("if (name === $name && kind !== 2) return -2;\n")
         } else if binding.family == "secret" {
@@ -1326,6 +1555,7 @@ priv fn family_type(family: str) -> str {
     if family == "version_metadata" { return "worker.VersionMetadata" }
     if family == "ratelimit" { return "worker.RateLimit" }
     if family == "analytics" { return "worker.AnalyticsEngine" }
+    if family == "send_email" { return "worker.SendEmail" }
     ""
 }
 
@@ -1341,6 +1571,7 @@ priv fn family_call(family: str) -> str {
     if family == "version_metadata" { return "version_metadata" }
     if family == "ratelimit" { return "rate_limit" }
     if family == "analytics" { return "analytics_engine" }
+    if family == "send_email" { return "send_email" }
     ""
 }
 

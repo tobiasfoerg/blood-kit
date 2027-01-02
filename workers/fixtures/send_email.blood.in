@@ -1,0 +1,72 @@
+namespace send_email_demo
+
+@derive(Copy, std.Json)
+pub struct State {
+    pub repeat: bool,
+    pub marker: u32,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn message() -> worker.EmailMessage {
+    worker.EmailMessage {
+        from: "private-from@example.invalid",
+        to: "private-to@example.invalid",
+        subject: "private-subject",
+        text: "private-text\r\nSecond line.",
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "url") }
+    let path = url.pathname()
+    let mail = message()
+    if path == "/bad-subject" { mail.subject = "private-subject\r\nBcc: extra@example.invalid" }
+    if path == "/bad-to" { mail.to = "private-to@example.invalid,extra@example.invalid" }
+    if path == "/bad-from" { mail.from = "private-from@example.invalid\n" }
+    if path == "/bad-body" { mail.text = "private-text\u{0000}" }
+    if path == "/large" { mail.text = std.text.repeat("é", 32769) }
+    if path == "/boundary" { mail.text = std.text.repeat("\t", 65536) }
+    if path == "/denied" || path == "/list-denied" { mail.to = "other@example.invalid" }
+    if path == "/sender-denied" { mail.from = "other@example.invalid" }
+    let state = State { repeat: path == "/repeat", marker: 123 }
+    let binding = match path {
+        "/list" | "/list-denied" => env.TEAM(),
+        "/sender" | "/sender-denied" => env.SENDER(),
+        "/wrong" => worker.Env.send_email(env, "JOBS"),
+        "/undeclared" => worker.Env.send_email(env, "UNKNOWN"),
+        "/open" => env.OPEN(),
+        _ => env.NOTIFY(),
+    }
+    .SendEmail(binding.send(move mail), move state)
+}
+
+pub fn fetch_resume(move event: worker.SendEmailEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    if state.marker != 123 { return plain(500, "state") }
+    let .SendEmail(result) = move event else { return plain(500, "event") }
+    if state.repeat {
+        return .SendEmail(ctx.env().OPEN().send(message()), State { repeat: false, marker: 123 })
+    }
+    match result {
+        .Accepted => plain(202, "accepted"),
+        .Error(err) => match err {
+            .Invalid => plain(400, "invalid"),
+            .LimitExceeded => plain(413, "limit"),
+            .MissingBinding => plain(404, "missing"),
+            .WrongBinding => plain(409, "wrong"),
+            .Unavailable => plain(503, "unavailable"),
+            .Scope => plain(409, "scope"),
+            .RecipientDenied => plain(403, "recipient"),
+            .SenderDenied => plain(403, "sender"),
+            .Configuration => plain(503, "configuration"),
+            .DeliveryFailed => plain(502, "delivery"),
+            .AlreadySent => plain(409, "duplicate"),
+        },
+    }
+}

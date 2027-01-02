@@ -74,6 +74,7 @@ resume signature to select host calls.
 | `worker.SecretEvent`    | Secrets Store `get` | [Environment](../examples/environment/README.md) |
 | `worker.QueueEvent`     | `.Queue`, `.Email`  | [Events](../examples/events/README.md)           |
 | `worker.RateLimitEvent` | `.RateLimit`        | [Telemetry](../examples/telemetry/README.md)     |
+| `worker.SendEmailEvent` | `.SendEmail`        | [Send Email](../examples/send-email/README.md)   |
 
 For [non-HTTP callbacks](EVENTS.md) return `.Done` or `.Fail` after the last
 operation. The same module can serve Fetch and receive other events.
@@ -337,6 +338,22 @@ without these bindings can fail both operations with `.MissingBinding`.
 Exhaustive matches on `worker.Operation` must handle `.RateLimit`; existing
 resume event types are unchanged. Regenerate typed accessors with
 `blood run worker_build -- types` in each affected app and rebuild the Worker.
+
+### Outbound Send Email
+
+Construct a `worker.EmailMessage { from, to, subject, text }` and return
+`.SendEmail(env.NOTIFY().send(move message), state)`. Match `.SendEmail(result)`
+in `fetch_resume` with `worker.SendEmailEvent`. Only one outbound send attempt
+is permitted per invocation, including retries after a rejection. See the
+[offline example, limits and error mapping](../examples/send-email/README.md).
+Inbound `.Email` forwarding continues to use the incoming message.
+
+**Migration:** exhaustive matches on `worker.Operation` must add
+`.SendEmail(action)`. Existing resume event types are unchanged. If a generated
+`Env` accessor already uses `send_email`, give it a stable alias in
+`bindings.aliases.jsonc` and update its callers. `Vars` and `Secrets` can
+still use that name. Regenerate affected accessors with
+`blood run worker_build -- types` and rebuild with the same configuration.
 
 ### Durable Object namespaces
 

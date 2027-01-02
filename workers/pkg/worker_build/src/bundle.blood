@@ -348,7 +348,7 @@ priv fn fetch_hooks(app: str, fetch: str) -> Vec<str>
         let name = line[at + 3..end]
         names.push(name.clone())
         if name == "$app.${fetch}_resume" {
-            for input in ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent", "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent"] {
+            for input in ["worker.ResourceEvent", "worker.R2Event", "worker.D1Event", "worker.SecretEvent", "worker.QueueEvent", "worker.RpcEvent", "worker.RateLimitEvent", "worker.SendEmailEvent"] {
                 if line.contains(": $input,") { names.push(input.clone()) }
             }
         }
@@ -394,6 +394,7 @@ priv fn select_sections(source: str, resources: bool, kv: bool, buckets: bool, d
         else if line == "// @consumer" { emit = enabled.contains("queue") }
         else if line == "// @email" { emit = enabled.contains("email") }
         else if line == "// @forward" { emit = steps && enabled.contains("email") }
+        else if line == "// @send_email" { emit = enabled.contains("send_email") }
         else if line == "// @scheduled" { emit = enabled.contains("scheduled") }
         else if line == "// @tail" { emit = enabled.contains("tail") || enabled.contains("trace") }
         else if line == "// @tail_stream" { emit = enabled.contains("tail_stream") }
@@ -476,7 +477,9 @@ Workspace {
     let auto_pull = hooks.contains("$app.${fetch}_pull")
     let has_wait = hooks.contains("$app.${fetch}_wait_until")
     let has_resume = hooks.contains("$app.${fetch}_resume")
-    let rate_limits = hooks.contains("worker.RateLimitEvent")
+    let send_mail = hooks.contains("worker.SendEmailEvent")
+    if send_mail { enabled.push("send_email") }
+    let rate_limits = send_mail || hooks.contains("worker.RateLimitEvent")
     let producers = rate_limits || hooks.contains("worker.QueueEvent")
     let secrets = producers || hooks.contains("worker.SecretEvent")
     let d1 = secrets || hooks.contains("worker.D1Event")
@@ -692,7 +695,7 @@ Package {
             std.Malformed { .. } => fail std.sys.io(.Invalid, "resume.blood.in"),
             _ => ?,
         }
-        let event_type = if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
+        let event_type = if send_mail { "worker.SendEmailEvent" } else if rate_limits { "worker.RateLimitEvent" } else if producers { "worker.QueueEvent" } else if secrets { "worker.SecretEvent" } else if d1 { "worker.D1Event" } else if r2 { "worker.R2Event" } else if resources { "worker.ResourceEvent" } else { "worker.Event" }
         if resources {
             let layer = std.sys.Fs.read_text("$tools/ports.blood.in") catch {
                 std.Malformed { .. } => fail std.sys.io(.Invalid, "ports.blood.in"),
@@ -774,6 +777,14 @@ Package {
                     finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
 """ }
         let rate_limit_event = if rate_limits { "if family == 251 { return .RateLimit(worker.rate_limit_result(code)) }" } else { "" }
+        let send_mail_step = if send_mail { """
+                    flags = 252
+                    pack_operation(json, worker.send_email_packet(move action, invocation), .None, mut length, mut init_length)
+""" } else { """
+                    let error = worker.Response.new(.Text("Send Email requires worker.SendEmailEvent"), web_sys.ResponseInit { status: 500 }) ?? worker.Response.error()
+                    finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
+""" }
+        let send_mail_event = if send_mail { "if family == 252 { return .SendEmail(worker.send_email_result(code)) }" } else { "" }
         let rpc_step = if rpc { """
                     flags = 250
                     pack_operation(json, worker.rpc_packet(move action, invocation), .None, mut length, mut init_length)
@@ -787,6 +798,7 @@ Package {
             .replace("EMAIL_STEP", email_step).replace("EMAIL_EVENT", email_event)
             .replace("QUEUE_STEP", queue_step).replace("QUEUE_EVENT", queue_event)
             .replace("RATE_LIMIT_EVENT", rate_limit_event)
+            .replace("SEND_MAIL_STEP", send_mail_step).replace("SEND_MAIL_EVENT", send_mail_event)
             .replace("KV_EVENT", kv_event).replace("KV_STEP", kv_step)
     } else { "" }
     let body = if !has_body { "" } else {
@@ -905,7 +917,8 @@ pub fn stream(head: [u8], cf: [u8], invocation: u64) -> i32 {
         .replace("/* FETCHERS */", fetchers)
         .replace("/* QUEUES */", queues).replace("/* EVENTS */", exports)
         .replace("/* BINDINGS */", "$kv$buckets$databases$stores")
-        .replace("/* OBJECT_EXPORT */", if durable { "export { BloodObject as $class_name };" } else { "" }))?
+        .replace("/* OBJECT_EXPORT */", if durable { "export { BloodObject as $class_name };" } else { "" })
+        .replace("/* SEND_MAIL */", if send_mail { selectors(selected, "send_email") } else { "" }))?
     if web {
         std.sys.Fs.make_dir_all("$output/web_sys")?
         for name in ["index.mjs", "generated.mjs"] {

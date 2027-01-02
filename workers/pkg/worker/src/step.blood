@@ -18,6 +18,7 @@ pub struct Pending<S> {
 
 pub enum Operation {
     Rpc(RpcOperation),
+    SendEmail(SendEmailOperation),
     RateLimit(RateLimitOperation),
     Email(EmailOperation),
     Queue(QueueOperation),
@@ -27,6 +28,10 @@ pub enum Operation {
     /// Opaque storage envelope. The resume event identifies the family.
     Kv(KvOperation),
     Stream(StreamOperation),
+}
+
+pub fn Step.SendEmail<S>(move op: SendEmailOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .SendEmail(move op), state: move state })
 }
 
 pub fn Step.Email<S>(move op: EmailOperation, move state: S) -> Step<S> {

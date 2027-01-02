@@ -89,6 +89,12 @@ accessor. Set `run_worker_first` when matching files should reach your handler.
 The generated selector pairs each name with its family and exposes only
 `fetch(request)` through the existing HTTP continuation.
 
+[`send_email`](../examples/send-email/README.md) generates `worker.SendEmail`
+accessors. Declare the bindings separately for each named environment. The
+adapter for `worker.SendEmailEvent` includes the selected address restrictions
+in its generated JavaScript. Treat build artifacts as sensitive. Rebuild after
+editing an address, even when the generated Blood accessor is unchanged.
+
 `version_metadata`, `ratelimits` and `analytics_engine_datasets` generate
 `worker.VersionMetadata`, `worker.RateLimit` and `worker.AnalyticsEngine`
 accessors, subject to the same aliases, collision checks and named-environment
