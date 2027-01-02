@@ -1,0 +1,109 @@
+name: Workers PR benchmarks
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+concurrency:
+  group: workers-benchmark-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    if: github.event.pull_request.head.repo.id == github.event.repository.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      BENCH_BASE: ${{ github.event.pull_request.base.sha }}
+      BENCH_HEAD: ${{ github.event.pull_request.head.sha }}
+      CI_BLOOD_VERSION: "0.0.30"
+      CI_BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BENCH_BASE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify the pre-migration base
+        id: bootstrap
+        run: |
+          test "$(git rev-parse HEAD)" = "$BENCH_BASE"
+          if [[ "$BENCH_BASE" == e771ef73be1bd21f41006431857fc04dca7814f5 && ! -e workers/bench/ci/measure.mjs ]]; then
+            echo 'No trusted Workers driver on this bootstrap base. Required self smoke runs separately.'
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          else
+            test -f workers/bench/ci/measure.mjs
+          fi
+      - id: plan
+        if: steps.bootstrap.outputs.skip != 'true'
+        working-directory: workers
+        run: node bench/ci/measure.mjs plan
+      - uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
+        if: steps.plan.outputs.cases
+        with:
+          version: "1.12.0"
+          node-version: "24.24.0"
+          run-install: false
+          cache: false
+          cache-toolchain: false
+      - name: Install the pinned benchmark compiler
+        if: steps.plan.outputs.cases
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${CI_BLOOD_VERSION}/blood-${CI_BLOOD_VERSION}-linux-x86_64.tar.gz" -o blood.tar.gz
+          echo "$CI_BLOOD_SHA256  blood.tar.gz" | sha256sum -c -
+          toolchain="$HOME/.blood/toolchains/v$CI_BLOOD_VERSION"
+          install -d "$toolchain"
+          tar xzf blood.tar.gz -C "$toolchain"
+          test -x "$toolchain/blood"
+          test -s "$toolchain/std-store/sysroot.k2"
+          echo "$toolchain" >> "$GITHUB_PATH"
+      - name: Select the same compiler for both revisions
+        if: steps.plan.outputs.cases
+        run: |
+          # The trusted base driver reads its working copy to choose a compiler.
+          # Keep both Git archives intact so versions.json retains original pins.
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from "node:fs"
+          for (const file of ["workspace.blood", "workers/pkg/worker_build/src/bundle.blood"]) {
+            const source = readFileSync(file, "utf8")
+            const pin = /^([ \t]*toolchain:\s*")(\d+\.\d+\.\d+)"/gm
+            const matches = [...source.matchAll(pin)]
+            if (matches.length !== 1) throw Error(`Expected one toolchain pin in ${file}`)
+            const version = process.env.CI_BLOOD_VERSION
+            console.log(`${file}: base driver ${matches[0][2]} → ${version}`)
+            writeFileSync(file, source.replace(pin, (_, prefix) => `${prefix}${version}"`))
+          }
+          JS
+          test "$(blood --version | awk '{print $2}')" = "$CI_BLOOD_VERSION"
+          test "$(pnpm --version)" = 12.5.1
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Compare SDK revisions with pinned Deltick
+        working-directory: workers
+        if: steps.plan.outputs.cases
+        env:
+          BENCH_CASES: ${{ steps.plan.outputs.cases }}
+          BENCH_CASE_TIMEOUT_MS: "90000"
+          BENCH_PAIRS: ${{ steps.plan.outputs.pairs }}
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          unset DELTICK_DIR
+          timeout --verbose --kill-after=15s 10m node bench/run.mjs pr || {
+            status=$?
+            echo "::error::Benchmark exited $status (124 = 10 minute timeout). Check the last stage or case above."
+            exit "$status"
+          }
+          node bench/ci/measure.mjs collect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outcome == 'success'
+        with:
+          name: benchmark-${{ github.run_attempt }}
+          path: workers/benchmark.json
+          if-no-files-found: error
+          retention-days: 3
