@@ -1,0 +1,276 @@
+namespace kv_demo
+
+priv const TEXT_KEY: str = "demo:text"
+priv const BINARY_KEY: str = "demo:binary"
+priv const JSON_KEY: str = "demo:json"
+priv const TTL_KEY: str = "demo:ttl"
+priv const STREAM_KEY: str = "demo:stream"
+priv const JSON_METADATA: str = r#"{"kind":"example","version":1}"#
+priv const STREAM_METADATA: str = r#"{"kind":"stream","version":1}"#
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct RecordReply {
+    value: std.json.Value,
+    metadata: Option<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct ManyReply {
+    entries: Vec<worker.KvEntry>,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+/// Select live request input only for the streaming upload route.
+pub fn fetch_stream(req: worker.Request) -> bool {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return false }
+    url.pathname() == "/kv/stream" && req.inner.method == "PUT"
+}
+
+priv fn plain(status: u16, message: str) -> worker.Response {
+    worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn empty(status: u16) -> worker.Response {
+    worker.Response.new(.Empty, web_sys.ResponseInit { status: status }) ?? plain(500, "Response error")
+}
+
+priv fn method_not_allowed() -> worker.Response {
+    plain(405, "Method not allowed")
+}
+
+priv fn json_reply<T: std.Json>(value: T) -> worker.Response {
+    worker.Response.json(value) ?? plain(500, "Response error")
+}
+
+priv fn bytes_reply(move bytes: Vec<u8>) -> worker.Response {
+    let init = web_sys.ResponseInit {}
+    let .Ok(_) = try init.headers.set("Content-Type", "application/octet-stream") else {
+        return plain(500, "Response error")
+    }
+    worker.Response.new(.Bytes(move bytes), move init) ?? plain(500, "Response error")
+}
+
+priv fn kv_error(err: worker.KvError) -> worker.Response {
+    match err {
+        .Invalid => plain(400, "Invalid KV key, value or options"),
+        .InvalidJson => plain(400, "Invalid JSON"),
+        .LimitExceeded => plain(413, "KV value or option too large"),
+        .Throttled => plain(429, "KV throttled"),
+        .Unavailable => plain(503, "KV unavailable"),
+        .MissingBinding | .WrongBinding | .Scope => plain(500, "KV binding unavailable"),
+    }
+}
+
+priv fn parse_json_bytes(move bytes: Vec<u8>) -> Option<std.json.Value> {
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    let .Ok(value) = try std.json.decode<std.json.Value>(text) else { return .None }
+    .Some(value)
+}
+
+priv fn stream_reply(move body: worker.KvBody) -> worker.Response {
+    let worker.KvBody { metadata, stream, .. } = move body
+    let init = web_sys.ResponseInit {}
+    let .Ok(_) = try init.headers.set("Content-Type", "application/octet-stream") else {
+        return plain(500, "Response error")
+    }
+    if metadata is .Some(meta) {
+        let .Ok(_) = try init.headers.set("X-KV-Metadata", meta) else {
+            return plain(500, "Response error")
+        }
+    }
+    worker.Response.new(.Stream(move stream), move init) ?? plain(500, "Response error")
+}
+
+priv fn metadata_reply(move value: worker.KvValue) -> worker.Response {
+    let .Ok(parsed) = try value.json<std.json.Value>() else {
+        return plain(502, "Stored JSON is invalid")
+    }
+    let .Ok(meta) = try value.metadata_json<std.json.Value>() else {
+        return plain(500, "Stored metadata is invalid JSON")
+    }
+    json_reply(RecordReply { value: parsed, metadata: meta })
+}
+
+priv fn found(action: str, move value: worker.KvValue) -> worker.Response {
+    if action == "text" {
+        let .Ok(text) = try std.text.from_utf8(value.bytes) else {
+            return plain(500, "Stored text is not UTF-8")
+        }
+        return worker.Response.new(.Text(move text)) ?? worker.Response.error()
+    }
+    if action == "binary" { return bytes_reply(move value.bytes) }
+    if action == "json" {
+        let .Some(parsed) = parse_json_bytes(move value.bytes) else {
+            return plain(502, "Stored JSON is invalid")
+        }
+        return json_reply(parsed)
+    }
+    if action == "metadata" { return metadata_reply(move value) }
+    plain(500, "Unexpected KV result")
+}
+
+priv fn read_body_text(req: worker.Request) -> Option<str> {
+    let .Ok(text) = try req.text() else { return .None }
+    .Some(text)
+}
+
+priv fn read_body_bytes(req: worker.Request) -> Option<Vec<u8>> {
+    let .Ok(bytes) = try req.bytes() else { return .None }
+    .Some(bytes)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return .Reply(plain(400, "Invalid URL"))
+    }
+    let method = req.inner.method.clone()
+    let kv = env.STORE()
+    let path = url.pathname()
+    match path {
+        "/kv/text" => {
+            if method == "GET" {
+                return .Kv(kv.get(TEXT_KEY), State { action: "text" })
+            }
+            if method == "PUT" {
+                let .Some(text) = read_body_text(req) else {
+                    return .Reply(plain(400, "Invalid request body"))
+                }
+                return .Kv(kv.put_text(TEXT_KEY, text), State { action: "text" })
+            }
+            if method == "DELETE" {
+                return .Kv(kv.delete(TEXT_KEY), State { action: "text" })
+            }
+            .Reply(method_not_allowed())
+        },
+        "/kv/binary" => {
+            if method == "GET" {
+                return .Kv(kv.get(BINARY_KEY, worker.KvRead { format: .Bytes }), State { action: "binary" })
+            }
+            if method == "PUT" {
+                let .Some(bytes) = read_body_bytes(req) else {
+                    return .Reply(plain(400, "Invalid request body"))
+                }
+                return .Kv(kv.put_bytes(BINARY_KEY, move bytes), State { action: "binary" })
+            }
+            if method == "DELETE" {
+                return .Kv(kv.delete(BINARY_KEY), State { action: "binary" })
+            }
+            .Reply(method_not_allowed())
+        },
+        "/kv/json" => {
+            if method == "GET" {
+                return .Kv(kv.get(JSON_KEY, worker.KvRead { format: .Json }), State { action: "json" })
+            }
+            if method == "PUT" {
+                let .Some(raw) = read_body_text(req) else {
+                    return .Reply(plain(400, "Invalid request body"))
+                }
+                return .Kv(kv.put(JSON_KEY, .Json(raw), worker.KvPut {
+                    metadata: .Some(JSON_METADATA.clone()),
+                }), State { action: "json" })
+            }
+            if method == "DELETE" {
+                return .Kv(kv.delete(JSON_KEY), State { action: "json" })
+            }
+            .Reply(method_not_allowed())
+        },
+        "/kv/metadata" => {
+            if method != "GET" { return .Reply(method_not_allowed()) }
+            .Kv(kv.get_with_metadata(JSON_KEY, worker.KvRead { format: .Json }), State { action: "metadata" })
+        },
+        "/kv/stream" => {
+            if method == "GET" {
+                if url.params.get("metadata").is_some() {
+                    return .Kv(kv.stream_with_metadata(STREAM_KEY), State { action: "stream" })
+                }
+                return .Kv(kv.stream(STREAM_KEY), State { action: "stream" })
+            }
+            if method == "PUT" {
+                let options = worker.KvPut { metadata: .Some(STREAM_METADATA.clone()) }
+                if req.body().is_null() {
+                    return .Kv(kv.put_bytes(STREAM_KEY, [], options), State { action: "stream" })
+                }
+                let .Ok(source) = try req.stream() else {
+                    return .Reply(plain(400, "Invalid request body"))
+                }
+                return .Kv(kv.put_stream(STREAM_KEY, move source, options), State { action: "stream" })
+            }
+            if method == "DELETE" {
+                return .Kv(kv.delete(STREAM_KEY), State { action: "stream" })
+            }
+            .Reply(method_not_allowed())
+        },
+        "/kv/many" => {
+            if method != "GET" { return .Reply(method_not_allowed()) }
+            let keys: Vec<str> = [TEXT_KEY.clone(), JSON_KEY.clone()]
+            .Kv(kv.get_many(keys), State { action: "many" })
+        },
+        "/kv/ttl" => {
+            if method == "GET" {
+                return .Kv(kv.get(TTL_KEY), State { action: "text" })
+            }
+            if method == "PUT" {
+                let .Some(text) = read_body_text(req) else {
+                    return .Reply(plain(400, "Invalid request body"))
+                }
+                let seconds: u64 = match url.params.get("seconds") {
+                    .None => 60,
+                    .Some(raw) => std.num.parse_u64(raw) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => return .Reply(plain(400, "Invalid seconds")),
+                    },
+                }
+                return .Kv(kv.put(TTL_KEY, .Text(text), worker.KvPut {
+                    expiration_ttl: .Some(seconds),
+                }), State { action: "ttl" })
+            }
+            .Reply(method_not_allowed())
+        },
+        "/kv/list" => {
+            if method != "GET" { return .Reply(method_not_allowed()) }
+            let prefix: str = url.params.get("prefix") ?? "demo:"
+            let limit: Option<u32> = match url.params.get("limit") {
+                .None => .None,
+                .Some(raw) => {
+                    let n = std.num.parse_u64(raw) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => return .Reply(plain(400, "Invalid limit")),
+                    }
+                    if n < 1 || n > 1000 { return .Reply(plain(400, "Limit must be 1..1000")) }
+                    .Some(n.to_u32())
+                },
+            }
+            let cursor: Option<str> = match url.params.get("cursor") {
+                .None => .None,
+                .Some(raw) => if raw.is_empty() { .None } else { .Some(raw) },
+            }
+            .Kv(kv.list(worker.KvList { prefix: .Some(prefix), limit: limit, cursor: cursor }), State { action: "list" })
+        },
+        _ => .Reply(plain(404, "Not found")),
+    }
+}
+
+pub fn fetch_resume(
+    move event: worker.ResourceEvent,
+    state: State,
+    ctx: worker.Context,
+) -> worker.Step<State> {
+    match move event {
+        .Kv(result) => match move result {
+            .Found(value) => .Reply(found(state.action, move value)),
+            .Body(body) => .Reply(stream_reply(move body)),
+            .Missing => .Reply(plain(404, "Not found")),
+            .Stored | .Deleted => .Reply(empty(204)),
+            .Page(page) => .Reply(json_reply(page)),
+            .Many(entries) => .Reply(json_reply(ManyReply { entries: move entries })),
+            .Error(err) => .Reply(kv_error(err)),
+        },
+        _ => .Reply(plain(500, "Unexpected KV result")),
+    }
+}

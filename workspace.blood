@@ -4,6 +4,7 @@ Workspace {
         "pkg/*", "apps/*", "tests/*",
         "updater/pkg/updater", "updater/pkg/updatehelper",
         "updater/pkg/macarchive", "updater/pkg/macidentity", "updater/pkg/macprocess",
-        "updater/apps/update-helper", "updater/tests/updater_consumer"
+        "updater/apps/update-helper", "updater/tests/updater_consumer",
+        "workers/pkg/worker", "workers/pkg/worker_build", "workers/examples/*"
     ]
 }

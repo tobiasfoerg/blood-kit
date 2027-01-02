@@ -1,0 +1,87 @@
+namespace worker
+
+/// A reference to a returned RpcTarget in this invocation's host table.
+/// Carry it through continuation state only. Explicit disposal invalidates
+/// every copy; the host drops any remaining targets at invocation cleanup.
+@derive(std.Json)
+pub struct RpcCapability {
+    priv token: str,
+}
+
+@derive(Copy)
+pub enum RpcError { Remote, Invalid, Expired, MissingBinding, LimitExceeded }
+
+pub enum RpcEvent {
+    Text(str),
+    Int(i32),
+    Bool(bool),
+    Capability(RpcCapability),
+    Disposed,
+    Error(RpcError),
+    Other,
+}
+
+@derive(std.Json)
+pub struct RpcOperation {
+    priv kind: str,
+    priv binding: str,
+    priv method: str,
+    priv token: str,
+    priv argument: str,
+    priv invocation: u64,
+}
+
+priv fn rpc_step<S>(move op: RpcOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Rpc(move op), state: move state })
+}
+
+/// For generated bindings. The adapter dispatches only declared pairs
+/// and checks both wire types before exposing a result.
+pub fn rpc_call<S>(env: Env, binding: str, method: str, move argument: str, move state: S) -> Step<S> {
+    rpc_step(RpcOperation {
+        kind: "invoke", binding: binding.clone(), method: method.clone(),
+        token: "", argument: move argument, invocation: env.invocation,
+    }, move state)
+}
+
+pub fn RpcCapability.call<S>(cap: RpcCapability, arg: str, move state: S) -> Step<S> {
+    rpc_step(RpcOperation {
+        kind: "call", binding: "", method: "", token: cap.token.clone(),
+        argument: std.json.encode(arg), invocation: 0,
+    }, move state)
+}
+
+pub fn RpcCapability.dispose<S>(cap: RpcCapability, move state: S) -> Step<S> {
+    rpc_step(RpcOperation {
+        kind: "dispose", binding: "", method: "", token: cap.token.clone(),
+        argument: "", invocation: 0,
+    }, move state)
+}
+
+pub fn rpc_packet(move op: RpcOperation, invocation: u64) -> str {
+    if op.kind == "invoke" && op.invocation != invocation { return "{\"kind\":\"expired\"}" }
+    if op.argument.len() > 65536 { return "{\"kind\":\"limit\"}" }
+    std.json.encode(op)
+}
+
+pub fn rpc_result(code: u32, info: [u8], family: u32) -> RpcEvent {
+    if family != 250 { return .Other }
+    match code {
+        1 => .Text(std.text.from_utf8_slice(info) ?? ""),
+        2 => {
+            let .Ok(value) = try std.json.decode_bytes<i32>(info) else { return .Error(.Invalid) }
+            .Int(value)
+        },
+        3 => {
+            let .Ok(value) = try std.json.decode_bytes<bool>(info) else { return .Error(.Invalid) }
+            .Bool(value)
+        },
+        4 => .Capability(RpcCapability { token: std.text.from_utf8_slice(info) ?? "" }),
+        5 => .Disposed,
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        12 => .Error(.MissingBinding),
+        15 => .Error(.Expired),
+        _ => .Error(.Remote),
+    }
+}

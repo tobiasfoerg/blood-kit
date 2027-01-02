@@ -1,0 +1,44 @@
+namespace hyperdrive_demo
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Response {
+    worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn failure(err: worker.HyperdriveError) -> worker.Response {
+    match err {
+        .MissingBinding => plain(404, "missing_binding"),
+        .WrongBinding => plain(409, "wrong_binding"),
+        .Invalid => plain(422, "invalid"),
+        .LimitExceeded => plain(413, "limit_exceeded"),
+        .Unavailable => plain(503, "unavailable"),
+    }
+}
+
+priv fn check(drive: worker.Hyperdrive, success: str) -> worker.Response needs { worker.Environment } {
+    let result = try drive.with_connection_string<bool>() { connection =>
+        let redacted = "${connection}" == "<REDACTED>" && std.json.encode(connection) == "\"<REDACTED>\""
+        let usable = !connection.expose().is_empty()
+        redacted && usable
+    }
+    match result {
+        .Ok(ok) => if ok { plain(200, success) } else { plain(500, "redaction_failed") },
+        .Err(err) => failure(err),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context)
+    -> worker.Response needs { worker.Environment } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "invalid_url") }
+    if req.inner.method != "GET" { return plain(405, "method_not_allowed") }
+    match url.pathname() {
+        "/" => check(env.HYPERDRIVE(), "configured"),
+        "/redacted" => check(env.HYPERDRIVE(), "redacted"),
+        "/wrong" => check(worker.Env.hyperdrive(env, "NOT_HYPERDRIVE"), "configured"),
+        "/missing" => check(worker.Env.hyperdrive(env, "NOT_DECLARED"), "configured"),
+        _ => plain(404, "not_found"),
+    }
+}

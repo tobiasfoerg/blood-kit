@@ -1,0 +1,548 @@
+namespace worker
+
+priv const D1_NATIVE_LIMIT: u64 = 4194304
+priv const D1_NATIVE_SAFE_I64: i64 = 9007199254740991
+priv const D1_NATIVE_SAFE_U64: u64 = 9007199254740991
+
+@derive(std.Json)
+priv struct NativeOutcome {
+    success: bool,
+    error: str = "",
+}
+
+@derive(Copy)
+priv enum NativeErrorKind {
+    MissingColumn,
+    Constraint,
+    Sql,
+    Limit,
+    Invalid,
+    Host,
+}
+
+priv fn is_ascii_ws(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0b || byte == 0x0c
+}
+
+priv fn ascii_lower(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte }
+}
+
+priv fn is_word_byte(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
+    (byte >= '0' && byte <= '9') || byte == '_'
+}
+
+priv fn contains_ci(text: str, needle: str) -> bool {
+    let width = needle.len()
+    if width == 0 { return true }
+    if text.len() < width { return false }
+    let last = text.len() - width
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let same = true
+        while j < width && same {
+            if ascii_lower(text.byte(i + j)) != ascii_lower(needle.byte(j)) { same = false }
+            j += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn contains_constraint_failed(text: str) -> bool {
+    let needle = "constraint failed:"
+    let width = needle.len()
+    if text.len() < width { return false }
+    let last = text.len() - width
+    let i: u64 = 0
+    while i <= last {
+        if i == 0 || !is_word_byte(text.byte(i - 1)) {
+            let j: u64 = 0
+            let same = true
+            while j < width && same {
+                if ascii_lower(text.byte(i + j)) != ascii_lower(needle.byte(j)) { same = false }
+                j += 1
+            }
+            if same { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+// The old classifier accepted a SQLITE_* token only at the end of the message,
+// anchored at the start or after a colon and optional whitespace.
+priv fn sqlite_suffix(message: str) -> Option<str> {
+    let end = message.len()
+    while end > 0 && is_ascii_ws(message.byte(end - 1)) { end -= 1 }
+    let at = end
+    while at > 0 {
+        let byte = message.byte(at - 1)
+        if (byte >= 'A' && byte <= 'Z') || byte == '_' {
+            at -= 1
+        } else {
+            break
+        }
+    }
+    if at == end { return .None }
+    let token = message[at..end]
+    if !token.starts_with("SQLITE_") { return .None }
+    if at > 0 {
+        let before = at
+        while before > 0 {
+            let byte = message.byte(before - 1)
+            if is_ascii_ws(byte) {
+                before -= 1
+            } else {
+                break
+            }
+        }
+        if before == 0 || message.byte(before - 1) != ':' { return .None }
+    }
+    .Some(token.clone())
+}
+
+priv fn classify_text(message: str) -> NativeErrorKind {
+    if message.starts_with("D1_COLUMN_NOTFOUND:") { return .MissingColumn }
+    if sqlite_suffix(message) is .Some(token) {
+        if token == "SQLITE_ERROR" || token == "SQLITE_MISMATCH" { return .Sql }
+        if token.starts_with("SQLITE_CONSTRAINT") { return .Constraint }
+    }
+    if contains_constraint_failed(message) { return .Constraint }
+    if contains_ci(message, "SQLITE_TOOBIG") ||
+        contains_ci(message, "too many SQL variables") ||
+        contains_ci(message, "statement too long") { return .Limit }
+    if contains_ci(message, "D1_TYPE_ERROR") ||
+        contains_ci(message, "D1_SESSION_ERROR") ||
+        contains_ci(message, "SQLITE_RANGE") ||
+        contains_ci(message, "parameter count") ||
+        contains_ci(message, "wrong number of bindings") ||
+        contains_ci(message, "wrong number of parameter bindings") ||
+        contains_ci(message, "invalid bookmark") ||
+        contains_ci(message, "invalid session bookmark") { return .Invalid }
+    if contains_ci(message, "syntax error") { return .Sql }
+    .Host
+}
+
+priv fn error_from(kind: NativeErrorKind) -> D1Error {
+    match kind {
+        .MissingColumn => .MissingColumn,
+        .Constraint => .Constraint,
+        .Sql => .Sql,
+        .Limit => .LimitExceeded,
+        .Invalid => .Invalid,
+        .Host => .Unavailable,
+    }
+}
+
+priv fn check_outcomes(facts: NativeFacts) -> Option<D1Result> {
+    if facts.tag != "all" && facts.tag != "run" && facts.tag != "batch" { return .None }
+    if facts.outcomes.is_empty() { return .None }
+    let .Ok(items) = try std.json.decode<Vec<NativeOutcome>>(facts.outcomes) else { return .None }
+    for item in items {
+        if !item.success {
+            match classify_text(item.error) {
+                .Host => return .Some(.Error(.OutcomeUnknown)),
+                kind => return .Some(.Error(error_from(kind))),
+            }
+        }
+    }
+    .None
+}
+
+priv fn valid_meta(meta: D1Meta) -> bool {
+    if !std.f64.is_finite(meta.duration) { return false }
+    if meta.last_row_id < -D1_NATIVE_SAFE_I64 || meta.last_row_id > D1_NATIVE_SAFE_I64 { return false }
+    if meta.size_after > D1_NATIVE_SAFE_U64 ||
+        meta.rows_read > D1_NATIVE_SAFE_U64 ||
+        meta.rows_written > D1_NATIVE_SAFE_U64 ||
+        meta.changes > D1_NATIVE_SAFE_U64 { return false }
+    if meta.timings is .Some(timings) {
+        if !std.f64.is_finite(timings.sql_duration_ms) { return false }
+    }
+    if meta.total_attempts is .Some(total) {
+        if total > D1_NATIVE_SAFE_U64 { return false }
+    }
+    true
+}
+
+priv fn decode_meta_node(node: std.json.DocNode) -> Option<D1Meta> {
+    if !node.is_object() { return .None }
+    let .Ok(meta) = try std.json.decode_bytes<D1Meta>(node.raw_bytes()) else { return .None }
+    if !valid_meta(meta) { return .None }
+    .Some(move meta)
+}
+
+priv fn detail_metadata(detail: str) -> Vec<D1Meta> {
+    let metadata: Vec<D1Meta> = []
+    if detail.is_empty() { return metadata }
+    let raw = std.bytes.of_str(detail)
+    let .Ok(doc) = try std.json.Doc.parse_bytes(raw) else { return metadata }
+    let root = doc.root()
+    if !root.is_array() { return metadata }
+    let it = root.elems()
+    while it.next(root) is .Some(node) {
+        match decode_meta_node(node) {
+            .Some(meta) => metadata.push(move meta),
+            .None => break,
+        }
+    }
+    metadata
+}
+
+priv fn bookmark_wire_len(bookmark: Option<str>) -> u64 {
+    match bookmark {
+        .None => 4,
+        .Some(text) => std.json.encode(text).len(),
+    }
+}
+
+priv fn partial_result(move metadata: Vec<D1Meta>, bookmark: Option<str>) -> D1Result {
+    let partial = D1Partial { metadata, bookmark: bookmark.clone() }
+    if std.json.encode(partial).len() <= D1_NATIVE_LIMIT {
+        return .Error(.ResultUnavailable(partial))
+    }
+    let empty: Vec<D1Meta> = []
+    .Error(.ResultUnavailable(D1Partial { metadata: move empty, bookmark: bookmark.clone() }))
+}
+
+priv fn partial_from_detail(facts: NativeFacts) -> D1Result {
+    let metadata = detail_metadata(facts.detail)
+    partial_result(move metadata, facts.bookmark)
+}
+
+priv fn finish_response(move response: D1Response, move metadata: Vec<D1Meta>, bookmark: Option<str>, wire_size: u64) -> D1Result {
+    if wire_size > D1_NATIVE_LIMIT {
+        return partial_result(move metadata, bookmark)
+    }
+    .Success(move response)
+}
+
+priv fn decode_row_node(node: std.json.DocNode) -> Option<D1Row> {
+    if !node.is_object() { return .None }
+    let .Ok(row) = try std.json.decode_bytes<D1Row>(node.raw_bytes()) else { return .None }
+    .Some(move row)
+}
+
+priv struct NativeRows {
+    rows: Vec<D1Row>,
+    wire_len: u64,
+}
+
+priv fn decode_output_row(node: std.json.DocNode) -> Option<D1Row> {
+    if !node.is_object() { return .None }
+    // The tape has already decoded the keys and counted the columns.
+    let columns = Map.with_capacity<str, D1Value>(node.len())
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let .Ok(value) = try std.json.decode_bytes<D1Value>(field.value.raw_bytes()) else { return .None }
+        columns.insert(field.key_str(), move value)
+    }
+    .Some(D1Row { columns: move columns })
+}
+
+priv fn decode_output_rows(node: std.json.DocNode) -> Option<NativeRows> {
+    let .Some(field) = node.get("results") else {
+        let rows: Vec<D1Row> = []
+        return .Some(NativeRows { rows: move rows, wire_len: 2 })
+    }
+    if field.is_null() {
+        let rows: Vec<D1Row> = []
+        return .Some(NativeRows { rows: move rows, wire_len: 2 })
+    }
+    if !field.is_array() { return .None }
+    let rows: Vec<D1Row> = []
+    let it = field.elems()
+    while it.next(field) is .Some(item) {
+        let .Some(row) = decode_output_row(item) else { return .None }
+        rows.push(move row)
+    }
+    .Some(NativeRows { rows: move rows, wire_len: field.raw_bytes().len() })
+}
+
+priv fn decode_outputs(root: std.json.DocNode, batch: bool, facts: NativeFacts) -> D1Result {
+    if batch {
+        if !root.is_array() { return partial_from_detail(facts) }
+    } else {
+        if !root.is_object() { return partial_from_detail(facts) }
+    }
+    let metadata: Vec<D1Meta> = []
+    let outputs: Vec<D1Output> = []
+    let rows_valid = true
+    let wire_results: u64 = 2
+    let wire_count: u64 = 0
+    if batch {
+        let it = root.elems()
+        while it.next(root) is .Some(node) {
+            if !node.is_object() {
+                return partial_result(move metadata, facts.bookmark)
+            }
+            let .Some(meta_node) = node.get("meta") else {
+                return partial_result(move metadata, facts.bookmark)
+            }
+            let meta_len = meta_node.raw_bytes().len()
+            let .Some(meta) = decode_meta_node(meta_node) else {
+                return partial_result(move metadata, facts.bookmark)
+            }
+            if rows_valid && !facts.r#unsafe {
+                match decode_output_rows(node) {
+                    .Some(rows) => {
+                        if wire_count > 0 { wire_results += 1 }
+                        wire_results += 17 + meta_len + rows.wire_len
+                        wire_count += 1
+                        outputs.push(D1Output { rows: move rows.rows, meta: meta.clone() })
+                    },
+                    .None => rows_valid = false,
+                }
+            }
+            metadata.push(move meta)
+        }
+    } else {
+        let .Some(meta_node) = root.get("meta") else {
+            return partial_result(move metadata, facts.bookmark)
+        }
+        let meta_len = meta_node.raw_bytes().len()
+        let .Some(meta) = decode_meta_node(meta_node) else {
+            return partial_result(move metadata, facts.bookmark)
+        }
+        if !facts.r#unsafe {
+            match decode_output_rows(root) {
+                .Some(rows) => {
+                    wire_results += 17 + meta_len + rows.wire_len
+                    wire_count += 1
+                    outputs.push(D1Output { rows: move rows.rows, meta: meta.clone() })
+                },
+                .None => rows_valid = false,
+            }
+        }
+        metadata.push(move meta)
+    }
+    if !rows_valid || facts.r#unsafe {
+        return partial_result(move metadata, facts.bookmark)
+    }
+    let wire_size = 24 + wire_results + bookmark_wire_len(facts.bookmark)
+    let response = D1Response {
+        results: move outputs,
+        bookmark: facts.bookmark.clone(),
+        raw: .None,
+        exec: .None,
+        first: .None,
+    }
+    finish_response(move response, move metadata, facts.bookmark, wire_size)
+}
+
+priv fn decode_raw_result(bytes: [u8], columns: bool, facts: NativeFacts) -> D1Result {
+    if facts.r#unsafe {
+        // Unsafe results still distinguish a valid array from malformed host data.
+        let .Ok(doc) = try std.json.Doc.parse_bytes(bytes) else { return partial_from_detail(facts) }
+        if !doc.root().is_array() { return partial_from_detail(facts) }
+        return partial_result([], facts.bookmark)
+    }
+    let start = std.json.skip_ws(bytes, 0)
+    if start >= bytes.len || bytes[start] != '[' { return partial_from_detail(facts) }
+    let at = std.json.skip_ws(bytes, start + 1)
+    let names: Option<Vec<str>> = .None
+    let width: u64 = 0
+    let header_len: u64 = 0
+    let rows: Vec<Vec<D1Value>> = []
+    let wire_rows: u64 = 2
+
+    // Only the outer array is framed here. Decode each header or row directly
+    // so the JSON tape never indexes the individual bytes of a BLOB.
+    if at < bytes.len && bytes[at] != ']' {
+        while true {
+            if at >= bytes.len || bytes[at] != '[' { return partial_from_detail(facts) }
+            let item_start = at
+            if columns && names.is_none() {
+                let .Ok(header) = try std.Json.from_json_at<Vec<str>>(bytes, mut at, 1) else {
+                    return partial_from_detail(facts)
+                }
+                header_len = at - item_start
+                width = header.len()
+                names = .Some(move header)
+            } else {
+                let .Ok(row) = try std.Json.from_json_at<Vec<D1Value>>(bytes, mut at, 1) else {
+                    return partial_from_detail(facts)
+                }
+                if columns && row.len() != width { return partial_from_detail(facts) }
+                if !rows.is_empty() { wire_rows += 1 }
+                wire_rows += at - item_start
+                rows.push(move row)
+            }
+            at = std.json.skip_ws(bytes, at)
+            if at >= bytes.len || bytes[at] != ',' { break }
+            at = std.json.skip_ws(bytes, at + 1)
+        }
+    }
+    if at >= bytes.len || bytes[at] != ']' || std.json.skip_ws(bytes, at + 1) != bytes.len {
+        return partial_from_detail(facts)
+    }
+
+    // Named raw emits a separate header and rows array; plain raw accounts for
+    // the original outer array including any whitespace between rows.
+    let raw_len = if !columns { 24 + at + 1 - start }
+        else if names.is_none() { 26 }
+        else { 20 + header_len + wire_rows }
+    let wire_size = 33 + bookmark_wire_len(facts.bookmark) + raw_len
+    let raw = D1Raw { columns: move names, rows: move rows }
+    let response = D1Response {
+        results: [],
+        bookmark: facts.bookmark.clone(),
+        raw: .Some(move raw),
+        exec: .None,
+        first: .None,
+    }
+    finish_response(move response, [], facts.bookmark, wire_size)
+}
+
+priv fn decode_first_row(root: std.json.DocNode, facts: NativeFacts) -> D1Result {
+    if facts.r#unsafe {
+        let metadata: Vec<D1Meta> = []
+        return partial_result(move metadata, facts.bookmark)
+    }
+    let first = if root.is_null() {
+        D1First { row: .None, value: .None }
+    } else {
+        let .Some(row) = decode_row_node(root) else { return partial_from_detail(facts) }
+        D1First { row: .Some(move row), value: .None }
+    }
+    finish_first_result(move first, facts.bookmark, 43 + root.raw_bytes().len())
+}
+
+priv fn decode_first_column(bytes: [u8], facts: NativeFacts) -> D1Result {
+    // The D1Value decoder validates the whole value. Keep its exact source
+    // length for the response limit without building a tape for a BLOB array.
+    let start = std.json.skip_ws(bytes, 0)
+    let at = start
+    let .Ok(value) = try std.Json.from_json<D1Value>(bytes, mut at) else {
+        return partial_from_detail(facts)
+    }
+    if std.json.skip_ws(bytes, at) < bytes.len { return partial_from_detail(facts) }
+    let first = match move value {
+        .Null => D1First { row: .None, value: .None },
+        value => D1First { row: .None, value: .Some(move value) },
+    }
+    finish_first_result(move first, facts.bookmark, 45 + (at - start))
+}
+
+priv fn finish_first_result(move first: D1First, bookmark: Option<str>, wire_len: u64) -> D1Result {
+    let wire_size = wire_len + bookmark_wire_len(bookmark)
+    let response = D1Response {
+        results: [],
+        bookmark: bookmark.clone(),
+        raw: .None,
+        exec: .None,
+        first: .Some(move first),
+    }
+    let metadata: Vec<D1Meta> = []
+    finish_response(move response, move metadata, bookmark, wire_size)
+}
+
+priv fn decode_exec_result(root: std.json.DocNode, facts: NativeFacts) -> D1Result {
+    if facts.r#unsafe {
+        let metadata: Vec<D1Meta> = []
+        return partial_result(move metadata, facts.bookmark)
+    }
+    if !root.is_object() { return partial_from_detail(facts) }
+    let .Ok(exec) = try std.json.decode_bytes<D1Exec>(root.raw_bytes()) else {
+        return partial_from_detail(facts)
+    }
+    if exec.count > D1_NATIVE_SAFE_U64 || !std.f64.is_finite(exec.duration) {
+        let metadata: Vec<D1Meta> = []
+        return partial_result(move metadata, facts.bookmark)
+    }
+    let wire_size = 34 + bookmark_wire_len(facts.bookmark) + root.raw_bytes().len()
+    let response = D1Response {
+        results: [],
+        bookmark: facts.bookmark.clone(),
+        raw: .None,
+        exec: .Some(exec),
+        first: .None,
+    }
+    let metadata: Vec<D1Meta> = []
+    finish_response(move response, move metadata, facts.bookmark, wire_size)
+}
+
+priv fn exception_result(facts: NativeFacts) -> D1Result {
+    match check_outcomes(facts) {
+        .Some(result) => return result,
+        .None => (),
+    }
+    if facts.completed { return partial_from_detail(facts) }
+    match classify_text(facts.message) {
+        .Host => {
+            if facts.dispatched { .Error(.OutcomeUnknown) } else { .Error(.Unavailable) }
+        },
+        kind => {
+            if facts.dispatched && facts.tag == "exec" {
+                .Error(.OutcomeUnknown)
+            } else {
+                .Error(error_from(kind))
+            }
+        },
+    }
+}
+
+priv fn completed_result(facts: NativeFacts, bytes: [u8]) -> D1Result {
+    match check_outcomes(facts) {
+        .Some(result) => return result,
+        .None => (),
+    }
+    if !facts.overflow && (facts.tag == "raw" || facts.tag == "rawColumns") {
+        return decode_raw_result(bytes, facts.tag == "rawColumns", facts)
+    }
+    if facts.overflow { return partial_from_detail(facts) }
+    if facts.tag == "firstColumn" && !facts.r#unsafe {
+        return decode_first_column(bytes, facts)
+    }
+    let .Ok(doc) = try std.json.Doc.parse_bytes(bytes) else {
+        return partial_from_detail(facts)
+    }
+    let root = doc.root()
+    if facts.tag == "all" || facts.tag == "run" {
+        return decode_outputs(root, false, facts)
+    }
+    if facts.tag == "batch" {
+        return decode_outputs(root, true, facts)
+    }
+    if facts.tag == "first" {
+        return decode_first_row(root, facts)
+    }
+    if facts.tag == "firstColumn" {
+        let metadata: Vec<D1Meta> = []
+        return partial_result(move metadata, facts.bookmark)
+    }
+    if facts.tag == "exec" {
+        return decode_exec_result(root, facts)
+    }
+    partial_from_detail(facts)
+}
+
+/// Decode a native D1 outcome (code 0), classify a host exception (code 9), or
+/// translate the host's preflight codes. Only sanitized categories leave this
+/// boundary; error text and SQL never cross it.
+pub fn native_d1(code: u32, info: [u8], bytes: [u8]) -> D1Result {
+    if code == 0 || code == 9 {
+        let .Ok(facts) = try std.json.decode_bytes<NativeFacts>(info) else {
+            return .Error(.Unavailable)
+        }
+        if code == 9 { return exception_result(facts) }
+        return completed_result(facts, bytes)
+    }
+    match code {
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        16 => .Error(.Constraint),
+        17 => .Error(.Sql),
+        18 => .Error(.ResultUnavailable(D1Partial { metadata: [], bookmark: .None })),
+        19 => .Error(.OutcomeUnknown),
+        20 => .Error(.MissingColumn),
+        _ => .Error(.Unavailable),
+    }
+}

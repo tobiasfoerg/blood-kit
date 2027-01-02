@@ -1,0 +1,301 @@
+namespace d1_demo
+
+priv const CREATE_ITEMS: str = "CREATE TABLE IF NOT EXISTS demo_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, qty INTEGER NOT NULL, score REAL, note TEXT, payload BLOB)"
+priv const CREATE_QTY_INDEX: str = "CREATE INDEX IF NOT EXISTS demo_items_qty ON demo_items (qty)"
+priv const SELECT_ITEMS: str = "SELECT id, name, qty, score, note, payload FROM demo_items ORDER BY id LIMIT 100"
+priv const SELECT_ITEM: str = "SELECT id, name, qty, score, note, payload FROM demo_items WHERE name = ?1 LIMIT 1"
+priv const INSERT_ITEM: str = "INSERT INTO demo_items (name, qty, score, note, payload) VALUES (?1, ?2, ?3, ?4, ?5)"
+priv const UPSERT_ITEM: str = "INSERT INTO demo_items (name, qty, score, note, payload) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(name) DO UPDATE SET qty = excluded.qty, score = excluded.score, note = excluded.note, payload = excluded.payload"
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct ItemInput {
+    name: str,
+    qty: i64,
+    score: Option<f64> = .None,
+    note: Option<str> = .None,
+    payload: Option<Vec<u8>> = .None,
+}
+
+@derive(std.Json)
+priv struct ItemView {
+    id: i64,
+    name: str,
+    qty: i64,
+    score: Option<f64>,
+    note: Option<str>,
+    payload: Option<Vec<u8>>,
+}
+
+@derive(std.Json)
+priv struct StatementReply {
+    items: Vec<ItemView>,
+    metadata: Vec<worker.D1Meta>,
+    bookmark: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Completed {
+    executed: bool,
+    results_available: bool,
+    partial: worker.D1Partial,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn sample_blob() -> Vec<u8> {
+    [0, 255, 16, 65, 66]
+}
+
+priv fn step_reply(status: u16, text: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn json_reply<T: std.Json>(status: u16, value: T) -> worker.Step<State> {
+    let response = worker.Response.json(value) ?? worker.Response.error()
+    response.inner.status = status
+    .Reply(move response)
+}
+
+priv fn item_view(row: worker.D1Row) -> ItemView {
+    ItemView {
+        id: row.int("id") ?? 0,
+        name: row.text("name") ?? "",
+        qty: row.int("qty") ?? 0,
+        score: row.real("score"),
+        note: row.text("note"),
+        payload: row.blob("payload"),
+    }
+}
+
+priv fn reply_from(move response: worker.D1Response) -> StatementReply {
+    let worker.D1Response { results, bookmark, .. } = move response
+    let items: Vec<ItemView> = []
+    let metadata: Vec<worker.D1Meta> = []
+    for output in results {
+        let worker.D1Output { rows, meta, .. } = output.clone()
+        metadata.push(move meta)
+        for row in rows {
+            items.push(item_view(row))
+        }
+    }
+    StatementReply { items, metadata, bookmark }
+}
+
+priv fn insert_statement(
+    db: worker.D1,
+    move name: str,
+    qty: i64,
+    move score: Option<f64>,
+    move note: Option<str>,
+    move payload: Option<Vec<u8>>,
+) -> worker.D1Statement {
+    let score_value: worker.D1Value = match move score {
+        .Some(value) => .Real(value),
+        .None => .Null,
+    }
+    let note_value: worker.D1Value = match move note {
+        .Some(value) => .Text(value),
+        .None => .Null,
+    }
+    let payload_value: worker.D1Value = match move payload {
+        .Some(bytes) => .Blob(bytes),
+        .None => .Null,
+    }
+    let params: Vec<worker.D1Value> = [
+        .Text(move name),
+        .Int(qty),
+        score_value,
+        note_value,
+        payload_value,
+    ]
+    db.prepare(INSERT_ITEM).bind(params)
+}
+
+priv fn d1_error(error: worker.D1Error) -> worker.Step<State> {
+    match error {
+        .Constraint => step_reply(409, "Constraint violation"),
+        .Sql => step_reply(400, "SQL error"),
+        .Invalid => step_reply(400, "Invalid D1 input"),
+        .LimitExceeded => step_reply(413, "D1 request exceeds a limit"),
+        .ResultUnavailable(partial) => json_reply(500, Completed {
+            executed: true, results_available: false, partial: partial.clone(),
+        }),
+        .OutcomeUnknown => step_reply(500, "D1 outcome unknown; do not retry automatically"),
+        .MissingColumn => step_reply(500, "D1 column missing after execution"),
+        .MissingBinding | .WrongBinding | .Scope => step_reply(500, "D1 binding unavailable"),
+        .Unavailable => step_reply(503, "D1 unavailable"),
+    }
+}
+
+priv fn success_reply(action: str, move response: worker.D1Response) -> worker.Step<State> {
+    if action == "raw" || action == "first" || action == "exec" { return json_reply(200, response) }
+    if action == "rollback" {
+        return step_reply(500, "Rollback batch unexpectedly succeeded")
+    }
+    let data = reply_from(move response)
+    if (action == "item" || action == "session_read") && data.items.is_empty() {
+        return step_reply(404, "Not found")
+    }
+    json_reply(200, data)
+}
+
+priv fn error_reply(action: str, error: worker.D1Error) -> worker.Step<State> {
+    if action == "rollback" && error is .Constraint {
+        return step_reply(409, "Constraint failed; batch rolled back")
+    }
+    d1_error(error)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return step_reply(400, "Invalid URL")
+    }
+    let method = req.inner.method.clone()
+    let db = env.DB()
+    let path = url.pathname()
+    match path {
+        "/d1/raw" => {
+            if method != "GET" { return step_reply(405, "Method not allowed") }
+            .D1(db.prepare("SELECT name AS item, qty AS item FROM demo_items ORDER BY id LIMIT 10").raw_with_column_names(), State { action: "raw" })
+        },
+        "/d1/first" => {
+            if method != "GET" { return step_reply(405, "Method not allowed") }
+            .D1(db.prepare(SELECT_ITEMS).first_column("name"), State { action: "first" })
+        },
+        "/d1/index" => {
+            if method != "POST" { return step_reply(405, "Method not allowed") }
+            .D1(db.exec(CREATE_QTY_INDEX), State { action: "exec" })
+        },
+        "/d1/init" => {
+            if method != "POST" { return step_reply(405, "Method not allowed") }
+            let statements: Vec<worker.D1Statement> = [
+                db.prepare(CREATE_ITEMS),
+                db.prepare(CREATE_QTY_INDEX),
+            ]
+            .D1(db.batch(statements), State { action: "init" })
+        },
+        "/d1/items" => {
+            if method == "GET" {
+                let stmt = db.prepare(SELECT_ITEMS)
+                return .D1(stmt.all(), State { action: "list" })
+            }
+            if method == "POST" || method == "PUT" {
+                let .Ok(raw) = try req.text() else {
+                    return step_reply(400, "Invalid request body")
+                }
+                let .Ok(input) = try std.json.decode<ItemInput>(raw) else {
+                    return step_reply(400, "Invalid item JSON")
+                }
+                let ItemInput { name, qty, score, note, payload } = move input
+                if name.is_empty() || name.len() > 256 {
+                    return step_reply(400, "Name must be 1..256 bytes")
+                }
+                let stmt = insert_statement(db, move name, qty, move score, move note, move payload)
+                return .D1(stmt.run(), State { action: "insert" })
+            }
+            step_reply(405, "Method not allowed")
+        },
+        "/d1/item" => {
+            if method != "GET" { return step_reply(405, "Method not allowed") }
+            let name: str = url.params.get("name") ?? "alpha"
+            if name.is_empty() || name.len() > 256 {
+                return step_reply(400, "Name must be 1..256 bytes")
+            }
+            let params: Vec<worker.D1Value> = [.Text(move name)]
+            let stmt = db.prepare(SELECT_ITEM).bind(params)
+            .D1(stmt.all(), State { action: "item" })
+        },
+        "/d1/batch" => {
+            if method != "POST" { return step_reply(405, "Method not allowed") }
+            let statements: Vec<worker.D1Statement> = [
+                insert_statement(
+                    db,
+                    "batch-a",
+                    10,
+                    .Some(2.5),
+                    .Some("first in batch"),
+                    .None,
+                ),
+                insert_statement(
+                    db,
+                    "batch-b",
+                    20,
+                    .None,
+                    .None,
+                    .Some(sample_blob()),
+                ),
+            ]
+            .D1(db.batch(statements), State { action: "batch" })
+        },
+        "/d1/rollback" => {
+            if method != "POST" { return step_reply(405, "Method not allowed") }
+            let statements: Vec<worker.D1Statement> = [
+                insert_statement(
+                    db,
+                    "rollback-temp",
+                    99,
+                    .None,
+                    .Some("must roll back"),
+                    .None,
+                ),
+                insert_statement(
+                    db,
+                    "rollback-temp",
+                    100,
+                    .None,
+                    .None,
+                    .None,
+                ),
+            ]
+            .D1(db.batch(statements), State { action: "rollback" })
+        },
+        "/d1/session" => {
+            if method == "POST" || method == "PUT" {
+                let session_db = db.with_session(.FirstPrimary)
+                let params: Vec<worker.D1Value> = [
+                    .Text("session-demo"),
+                    .Int(42),
+                    .Real(3.25),
+                    .Text("session write"),
+                    .Blob(sample_blob()),
+                ]
+                let stmt = session_db.prepare(UPSERT_ITEM).bind(params)
+                return .D1(stmt.run(), State { action: "session_write" })
+            }
+            if method == "GET" {
+                let .Some(bookmark) = url.params.get("bookmark") else {
+                    return step_reply(400, "Provide bookmark")
+                }
+                if bookmark.is_empty() { return step_reply(400, "Provide bookmark") }
+                let session_db = db.with_session(.Bookmark(move bookmark))
+                let params: Vec<worker.D1Value> = [.Text("session-demo")]
+                let stmt = session_db.prepare(SELECT_ITEM).bind(params)
+                return .D1(stmt.all(), State { action: "session_read" })
+            }
+            step_reply(405, "Method not allowed")
+        },
+        _ => step_reply(404, "Not found"),
+    }
+}
+
+pub fn fetch_resume(
+    move event: worker.D1Event,
+    state: State,
+    ctx: worker.Context,
+) -> worker.Step<State> {
+    match move event {
+        .D1(result) => match move result {
+            .Success(response) => success_reply(state.action, move response),
+            .Error(error) => error_reply(state.action, error),
+        },
+        _ => step_reply(500, "Unexpected D1 result"),
+    }
+}

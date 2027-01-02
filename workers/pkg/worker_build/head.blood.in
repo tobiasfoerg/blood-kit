@@ -1,0 +1,66 @@
+// Body decision flags 17/18/19 are disjoint from stream bits and HTTP steps.
+priv fn body_error(message: str, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status: 500 }) ?? worker.Response.error()
+    finish_response(move response, invocation, head_only, mut length, mut init_length, mut flags)
+}
+
+priv fn body_state(state: APP.State, limit: u32, kind: u32, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let encoded = std.json.encode(state)
+    if encoded.len() > 65536 {
+        return body_error("Body state exceeds 64 KiB", invocation, head_only, mut length, mut init_length, mut flags)
+    }
+    let packet = std.bytes.Bytes.new()
+    packet.push_u32_le(limit)
+    packet.push_str(encoded)
+    length = 0
+    flags = kind
+    init_length = packet.len().to_u32()
+    std.hot.box_new(Reply { body: .None, init: std.bytes.Bytes.into_vec(move packet) })
+}
+
+priv fn finish_plan(move plan: worker.BodyPlan<APP.State>, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    match move plan {
+        .Reply(response) => finish_response(move response, invocation, head_only, mut length, mut init_length, mut flags),
+        .Buffer(read) => body_state(read.0, read.1, 17, invocation, head_only, mut length, mut init_length, mut flags),
+        .Read(read) => body_state(read.0, read.1, 18, invocation, head_only, mut length, mut init_length, mut flags),
+    }
+}
+
+priv fn body_event(kind: u32, head: [u8], bytes: [u8], cf: [u8]) -> worker.BodyEvent needs { web_sys.AbortTimer } {
+    match kind {
+        0 => {
+            let .Some(inner) = worker.incoming(head, bytes, 0) else { return .Cancelled }
+            .Buffered(worker.Request { inner: move inner, cf: worker.Cf.from_json(cf) })
+        },
+        1 => .Chunk(bytes.to_vec()),
+        2 => .End,
+        _ => .Cancelled,
+    }
+}
+
+@export("worker_body")
+pub fn body_turn(state: [u8], bytes: [u8], cf: [u8], metadata: [u8], head: [u8], kind: u32,
+    invocation: u64, head_only: bool, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    let .Ok(value) = try std.json.decode_bytes<APP.State>(state) else {
+        return body_error("Invalid body state", invocation, head_only, mut length, mut init_length, mut flags)
+    }
+    let step = provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer } {
+        worker.with_invocation<worker.BodyStep<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            BODY_CALLBACK(body_event(kind, head, bytes, cf), value, env, ctx)
+        }
+    }
+    match move step {
+        .Continue(updated) => {
+            if kind != 1 {
+                return body_error("Continue requires a chunk", invocation, head_only, mut length, mut init_length, mut flags)
+            }
+            body_state(updated, 0, 19, invocation, head_only, mut length, mut init_length, mut flags)
+        },
+        .Reply(response) => finish_response(move response, invocation, head_only, mut length, mut init_length, mut flags),
+        .Async(next) => ASYNC_STEP,
+    }
+}

@@ -1,0 +1,105 @@
+namespace worker
+
+// Stage alongside the generated D1 adapter; see d1_positional.md.
+test "D1 raw keeps positional values and allows different row widths" {
+    let info = b"{\"tag\":\"raw\",\"binding\":\"DB\"}"
+    let data = b" \t[[3,\"x\",[0,255],null,1.25],[],[4]]\n"
+    let .Success(response) = native_d1(0, info, data) else { assert false; return }
+    let .Some(raw) = response.raw else { assert false; return }
+    assert raw.columns.is_none()
+    assert raw.rows.len() == 3 && raw.rows[0].len() == 5 && raw.rows[1].is_empty()
+    assert raw.rows[0][0] is .Int(3)
+    assert raw.rows[0][1] is .Text("x")
+    let .Blob(blob) = raw.rows[0][2] else { assert false; return }
+    assert blob.len() == 2 && blob[0] == 0 && blob[1] == 255
+    assert raw.rows[0][3] is .Null
+    let .Real(number) = raw.rows[0][4] else { assert false; return }
+    assert number == 1.25 && raw.rows[2][0] is .Int(4)
+}
+
+test "D1 named raw keeps column order, duplicate names and empty headers" {
+    let info = b"{\"tag\":\"rawColumns\",\"binding\":\"DB\"}"
+    let data = b"[[\"x\",\"\\u0078\",\"\\u96ea\"],[5,4,3],[2,1,0]]"
+    let .Success(response) = native_d1(0, info, data) else { assert false; return }
+    let .Some(raw) = response.raw else { assert false; return }
+    let .Some(header) = raw.columns else { assert false; return }
+    assert header.len() == 3 && header[0] == "x" && header[1] == "x" && header[2] == "雪"
+    assert raw.rows.len() == 2 && raw.rows[0][0] is .Int(5) && raw.rows[1][2] is .Int(0)
+
+    let .Success(empty) = native_d1(0, info, b"[  ]") else { assert false; return }
+    let .Some(empty_raw) = empty.raw else { assert false; return }
+    assert empty_raw.columns.is_none() && empty_raw.rows.is_empty()
+
+    let .Success(with_header) = native_d1(0, info, b"[[],[]]") else { assert false; return }
+    let .Some(header_raw) = with_header.raw else { assert false; return }
+    let .Some(empty_header) = header_raw.columns else { assert false; return }
+    assert empty_header.is_empty() && header_raw.rows.len() == 1 && header_raw.rows[0].is_empty()
+}
+
+test "D1 positional rejects wrong shapes, malformed typed values and trailing input" {
+    let info = b"{\"tag\":\"rawColumns\",\"binding\":\"DB\",\"bookmark\":\"resume\"}"
+    for data in ["", "null", "{}", "[null]", "[[1]]", "[[\"x\"],null]", "[[\"x\"],[]]",
+        "[[\"x\"],[1,2]]", "[[\"x\"],[true]]", "[[\"x\"],[[256]]]",
+        "[[\"x\"],[9007199254740992]]", "[[\"x\"],[1e309]]", "[[\"x\"],[01]]",
+        "[[\"x\"],[\"\\q\"]]", "[[\"x\"],[1,]]", "[[\"x\"],[1],]", "[[\"x\"],[1]] []"] {
+        let .Error(.ResultUnavailable(partial)) = native_d1(0, info, std.bytes.of_str(data)) else {
+            assert false
+            return
+        }
+        assert partial.bookmark == .Some("resume")
+    }
+
+    let malformed = std.bytes.Bytes.new()
+    malformed.push_bytes(b"[[\"x\"],[\"")
+    malformed.push_byte(0xff)
+    malformed.push_bytes(b"\"]]")
+    assert native_d1(0, info, malformed.view_of()) is .Error(.ResultUnavailable(_))
+    let plain = b"{\"tag\":\"raw\",\"binding\":\"DB\"}"
+    assert native_d1(0, plain, b"[[1],null]") is .Error(.ResultUnavailable(_))
+}
+
+test "D1 positional recovery preserves metadata precedence" {
+    let detail = "[{\"duration\":0,\"size_after\":0,\"rows_read\":7,\"rows_written\":0,\"last_row_id\":0,\"changed_db\":false,\"changes\":0}]"
+    for tag in ["raw", "rawColumns"] {
+        let common = "\"tag\":\"$tag\",\"binding\":\"DB\",\"bookmark\":\"resume\",\"detail\":${std.json.encode(detail)}"
+        let normal = std.bytes.of_str("{$common}")
+        let unsafe_info = std.bytes.of_str("{$common,\"unsafe\":true}")
+        let overflow_info = std.bytes.of_str("{$common,\"unsafe\":true,\"overflow\":true}")
+        let .Error(.ResultUnavailable(typed_bad)) = native_d1(0, normal, b"[[true]]") else { assert false; return }
+        let .Error(.ResultUnavailable(unsafe_bad)) = native_d1(0, unsafe_info, b"[[true]]") else { assert false; return }
+        let .Error(.ResultUnavailable(unsafe_shape)) = native_d1(0, unsafe_info, b"{}") else { assert false; return }
+        let .Error(.ResultUnavailable(unsafe_syntax)) = native_d1(0, unsafe_info, b"[[true],]") else { assert false; return }
+        let .Error(.ResultUnavailable(overflow)) = native_d1(0, overflow_info, b"[[true]]") else { assert false; return }
+        assert unsafe_bad.metadata.is_empty() && unsafe_bad.bookmark == .Some("resume")
+        for partial in [move typed_bad, move unsafe_shape, move unsafe_syntax, move overflow] {
+            assert partial.bookmark == .Some("resume")
+            assert partial.metadata.len() == 1 && partial.metadata[0].rows_read == 7
+        }
+    }
+}
+
+test "D1 positional counts exact source spans and the escaped bookmark against the response budget" {
+    for named in [false, true] {
+        let tag = if named { "rawColumns" } else { "raw" }
+        let bookmark = "a\"\\\n"
+        let info = std.bytes.of_str("{\"tag\":\"$tag\",\"binding\":\"DB\",\"bookmark\":${std.json.encode(bookmark)}}")
+        let data = std.bytes.Bytes.with_capacity(4194336)
+        // Named raw counts the header and individual rows plus normalized
+        // separators. Plain raw counts its entire array, including inner spaces.
+        data.push_str(if named { " \t[  [\"x\"] ,\n[null]  , [ " } else { " \t[[ " })
+        let padding = if named { 4194224 } else { 4194232 }
+        let spaces: Vec<u8> = Vec.filled(padding, ' ')
+        data.push_bytes(spaces)
+        let end = if named { "0] \n]  " } else { "0]] \r\n" }
+        let prefix_len = data.len()
+        data.push_str(end)
+        let .Success(response) = native_d1(0, info, data.view_of()) else { assert false; return }
+        assert response.bookmark == .Some(bookmark.clone())
+        let one_over = std.bytes.Bytes.with_capacity(data.len() + 1)
+        one_over.push_bytes(data.view_of()[0..prefix_len])
+        one_over.push_byte(' ')
+        one_over.push_str(end)
+        let .Error(.ResultUnavailable(partial)) = native_d1(0, info, one_over.view_of()) else { assert false; return }
+        assert partial.bookmark == .Some(bookmark) && partial.metadata.is_empty()
+    }
+}

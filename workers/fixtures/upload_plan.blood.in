@@ -1,0 +1,27 @@
+namespace app
+
+@derive(Copy, std.Json)
+pub struct State {
+    size: u64 = 0,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request) -> worker.BodyPlan<State> {
+    if req.inner.url.ends_with("/read") { return worker.BodyPlan.read(State {}) }
+    worker.BodyPlan.buffer(State {}, 4194304)
+}
+
+pub fn fetch_body(move event: worker.BodyEvent, state: State, env: worker.Env, ctx: worker.Context) -> worker.BodyStep<State> {
+    match move event {
+        .Buffered(req) => {
+            let .Ok(data) = try req.bytes() else { return .Reply(worker.Response.error()) }
+            .Reply(worker.Response.new(.Text("${data.len()}")) ?? worker.Response.error())
+        },
+        .Chunk(bytes) => .Continue(State { size: state.size + bytes.len() }),
+        .End => .Reply(worker.Response.new(.Text("${state.size}")) ?? worker.Response.error()),
+        .Cancelled => .Reply(worker.Response.error()),
+    }
+}

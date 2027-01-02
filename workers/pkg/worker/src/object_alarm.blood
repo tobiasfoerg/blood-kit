@@ -1,0 +1,34 @@
+namespace worker
+
+/// Why one Durable Object turn could not stage an alarm change.
+///
+/// Staging is synchronous and accepts at most one intent per object turn.
+/// The host still applies that intent asynchronously before the response or
+/// alarm turn completes. A host rejection fails the turn without committing
+/// the object state snapshot.
+@derive(Copy)
+pub enum ObjectAlarmError {
+    /// The timestamp was not representable as a millisecond Unix time.
+    InvalidTime,
+    /// This turn already staged a set or cancel operation.
+    AlreadyStaged,
+    /// No object turn owns this context.
+    Unavailable,
+}
+
+/// Stage one Durable Object alarm change for the current synchronous turn.
+///
+/// `set` replaces any existing alarm; `cancel` clears it. Calling either
+/// method twice in the same Fetch or alarm callback fails with
+/// `AlreadyStaged`. After the callback returns, the runtime awaits the real
+/// host `setAlarm`/`deleteAlarm` operation before committing the state
+/// snapshot and returning. A host failure therefore discards the snapshot.
+///
+/// `fetch_object_alarm` returns `true` to acknowledge the alarm and commit
+/// state, or `false` to reject the turn without applying a staged change.
+/// A retry may run on a new instance. Persistent writes can already have
+/// committed, so make the callback idempotent.
+pub service ObjectAlarms {
+    fn set(ctx: Context, at_ms: i64) fails { ObjectAlarmError }
+    fn cancel(ctx: Context) fails { ObjectAlarmError }
+}

@@ -1,0 +1,77 @@
+namespace worker
+
+/// SMTP envelope addresses are independent of the MIME From and To fields.
+pub struct EmailEvent {
+    pub from: str,
+    pub to: str,
+    pub headers: web_sys.Headers,
+    pub raw_size: u64,
+    pub raw: web_sys.ReadableStream,
+    /// Older runtimes may omit the capability flag.
+    pub can_be_forwarded: Option<bool>,
+}
+
+@derive(Copy)
+pub enum EmailError { WrongEvent, Invalid, AlreadyHandled, Failed }
+
+@derive(Copy)
+pub enum EmailResult { Forwarded, Error(EmailError) }
+
+pub service EmailDelivery {
+    fn reject(ctx: Context, reason: str) fails { EmailError }
+}
+
+/// Permanent SMTP rejection. Use a fixed public message; fail the step for transient errors.
+pub fn Context.set_reject(ctx: Context, reason: str) needs { EmailDelivery } fails { EmailError } {
+    if reason.len() > 256 || reason.trim().is_empty() { fail .Invalid }
+    for i in 0..reason.len() {
+        if reason.byte(i) < 32 || reason.byte(i) > 126 { fail .Invalid }
+    }
+    EmailDelivery.reject(ctx, reason)?
+}
+
+pub struct EmailOperation {
+    priv invocation: u64,
+    priv to: str,
+}
+
+/// Return Step.Email with this operation and owned continuation state.
+/// Choose a verified destination from trusted configuration.
+pub fn Context.forward_email(ctx: Context, to: str) -> EmailOperation {
+    EmailOperation { invocation: ctx.env.invocation, to: to.clone() }
+}
+
+@derive(std.Json)
+priv struct EmailCommand {
+    priv to: str,
+    priv error: u32,
+}
+
+/// Do not send stale operations or address lists to the host.
+pub fn email_packet(move op: EmailOperation, invocation: u64) -> str {
+    let error: u32 = if op.invocation != invocation { 15 }
+        else if op.to.len() > 254 || !email_destination(op.to) { 8 }
+        else { 0 }
+    std.json.encode(EmailCommand { to: if error == 0 { move op.to } else { "" }, error })
+}
+
+// Only a single bare ASCII mailbox. Workers verifies the destination.
+priv fn email_destination(to: str) -> bool {
+    let parts = to.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for i in 0..to.len() {
+        let b = to.byte(i)
+        if b <= 32 || b > 126 || b == ',' || b == ';' || b == '<' || b == '>' { return false }
+    }
+    true
+}
+
+pub fn email_result(code: u32) -> EmailResult {
+    match code {
+        0 => .Forwarded,
+        8 => .Error(.Invalid),
+        15 => .Error(.WrongEvent),
+        16 => .Error(.AlreadyHandled),
+        _ => .Error(.Failed),
+    }
+}

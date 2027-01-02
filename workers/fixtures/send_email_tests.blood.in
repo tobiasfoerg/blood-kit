@@ -1,0 +1,151 @@
+namespace worker
+
+// Stage as worker/src/send_email_tests.blood in a disposable workspace.
+priv fn test_send_email() -> SendEmail {
+    SendEmail { target: BindingRef { invocation: 42, name: "MAIL" } }
+}
+
+priv fn test_email(from: str, to: str, subject: str, text: str) -> EmailMessage {
+    EmailMessage {
+        from: from.clone(),
+        to: to.clone(),
+        subject: subject.clone(),
+        text: text.clone(),
+    }
+}
+
+test "send email packets serialize only the structured message" {
+    let binding = test_send_email()
+    let op = binding.send(test_email(
+        "sender@example.invalid",
+        "team@example.test",
+        "Hello",
+        "Body",
+    ))
+    assert send_email_packet(move op, 42) == "{\"binding\":\"MAIL\",\"from\":\"sender@example.invalid\",\"to\":\"team@example.test\",\"subject\":\"Hello\",\"text\":\"Body\",\"error\":0}"
+}
+
+test "send email packets reject stale operations without leaking fields" {
+    let binding = test_send_email()
+    let stale = binding.send(test_email(
+        "sender@example.invalid",
+        "team@example.test",
+        "Private subject",
+        "Private body",
+    ))
+    let packet = send_email_packet(move stale, 43)
+    assert packet == "{\"binding\":\"\",\"from\":\"\",\"to\":\"\",\"subject\":\"\",\"text\":\"\",\"error\":15}"
+    assert !packet.contains("private") && !packet.contains("Private") && !packet.contains("MAIL")
+}
+
+test "send email mailboxes follow the conservative ASCII grammar" {
+    let binding = test_send_email()
+    for bad in [
+        "",
+        "not-mail",
+        "a@b@c",
+        "a@b,c@d",
+        "a@b;c@d",
+        "a@b\r\nBcc:x@y",
+        "a@",
+        "@b",
+        "a@b",
+        "a@b.c.",
+        ".a@b.c",
+        "a.@b.c",
+        "a..b@c.d",
+        "a b@c.d",
+        "a@b..c",
+        "a@-b.c",
+        "a@b-.c",
+        "a@b_c.d",
+        "a@b.c-",
+        "é@b.c",
+        "a@b.é",
+        "a@b\u{0}.c",
+    ] {
+        let from_packet = send_email_packet(binding.send(test_email(bad, "ok@example.test", "s", "t")), 42)
+        assert from_packet.contains("\"error\":8") && from_packet.contains("\"binding\":\"\"")
+        let to_packet = send_email_packet(binding.send(test_email("ok@example.test", bad, "s", "t")), 42)
+        assert to_packet.contains("\"error\":8") && to_packet.contains("\"from\":\"\"")
+    }
+    let local = std.text.join(Vec.filled(65, "a"), "")
+    assert send_email_packet(binding.send(test_email("${local}@example.test", "ok@example.test", "s", "t")), 42).contains("\"error\":8")
+    let label = std.text.join(Vec.filled(64, "a"), "")
+    assert send_email_packet(binding.send(test_email("ok@example.test", "a@${label}.test", "s", "t")), 42).contains("\"error\":8")
+    let local64 = std.text.join(Vec.filled(64, "a"), "")
+    let label63 = std.text.join(Vec.filled(63, "b"), "")
+    let label61 = std.text.join(Vec.filled(61, "d"), "")
+    let domain = "${label63}.${label63}.${label61}"
+    let full = "${local64}@${domain}"
+    assert full.len == 254
+    assert send_email_packet(binding.send(test_email(full, full, "s", "t")), 42).contains("\"error\":0")
+    let too_long = "${full}e"
+    assert send_email_packet(binding.send(test_email(too_long, "ok@example.test", "s", "t")), 42).contains("\"error\":8")
+    assert send_email_packet(binding.send(test_email("A_Z+%-.x@sub-1.example.test", "ok@example.test", "s", "t")), 42).contains("\"error\":0")
+    assert send_email_packet(binding.send(test_email("ok@example.test", "a.b@c.d", "s", "t")), 42).contains("\"error\":0")
+}
+
+test "send email rejects invalid and oversized content without leaking it" {
+    let binding = test_send_email()
+    assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "", "t")), 42).contains("\"error\":8")
+    assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "s", "")), 42).contains("\"error\":8")
+    for bad in ["a\u{0}b", "line\rnext"] {
+        let subject_packet = send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", bad, "t")), 42)
+        assert subject_packet.contains("\"error\":8") && !subject_packet.contains("line")
+        let text_packet = send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "s", bad)), 42)
+        assert text_packet.contains("\"error\":8") && !text_packet.contains("line")
+    }
+    for subject in ["line\nBcc: other", "line\r\nBcc: other", "a\tb", "a\u{7f}b"] {
+        assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", subject, "t")), 42).contains("\"error\":8")
+    }
+    for valid in ["line1\nline2", "line1\r\nline2"] {
+        assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "s", valid)), 42).contains("\"error\":0")
+    }
+    let subject256 = std.text.join(Vec.filled(128, "é"), "")
+    assert subject256.len == 256
+    assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", subject256, "t")), 42).contains("\"error\":0")
+    let subject258 = std.text.join(Vec.filled(129, "é"), "")
+    assert subject258.len == 258
+    let long_subject = send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", subject258, "t")), 42)
+    assert long_subject == "{\"binding\":\"\",\"from\":\"\",\"to\":\"\",\"subject\":\"\",\"text\":\"\",\"error\":7}"
+    let text65536 = std.text.join(Vec.filled(32768, "é"), "")
+    assert text65536.len == 65536
+    assert send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "s", text65536)), 42).contains("\"error\":0")
+    let text65538 = std.text.join(Vec.filled(32769, "é"), "")
+    assert text65538.len == 65538
+    let long_text = send_email_packet(binding.send(test_email("sender@example.invalid", "team@example.test", "s", text65538)), 42)
+    assert long_text == "{\"binding\":\"\",\"from\":\"\",\"to\":\"\",\"subject\":\"\",\"text\":\"\",\"error\":7}"
+}
+
+test "send email rejects invalid binding names" {
+    let empty = SendEmail { target: BindingRef { invocation: 42, name: "" } }
+    assert send_email_packet(empty.send(test_email("a@b.c", "d@e.f", "s", "t")), 42).contains("\"error\":8")
+    let too_long = std.text.join(Vec.filled(257, "A"), "")
+    let over = SendEmail { target: BindingRef { invocation: 42, name: too_long } }
+    let packet = send_email_packet(over.send(test_email("a@b.c", "d@e.f", "s", "t")), 42)
+    assert packet == "{\"binding\":\"\",\"from\":\"\",\"to\":\"\",\"subject\":\"\",\"text\":\"\",\"error\":8}"
+    let valid = SendEmail { target: BindingRef { invocation: 42, name: std.text.join(Vec.filled(256, "A"), "") } }
+    assert send_email_packet(valid.send(test_email("a@b.c", "d@e.f", "s", "t")), 42).contains("\"error\":0")
+}
+
+test "send email result maps every service error code" {
+    assert send_email_result(0) is .Accepted
+    assert send_email_result(7) is .Error(.LimitExceeded)
+    assert send_email_result(8) is .Error(.Invalid)
+    assert send_email_result(9) is .Error(.Unavailable)
+    assert send_email_result(12) is .Error(.MissingBinding)
+    assert send_email_result(13) is .Error(.WrongBinding)
+    assert send_email_result(15) is .Error(.Scope)
+    assert send_email_result(40) is .Error(.RecipientDenied)
+    assert send_email_result(41) is .Error(.SenderDenied)
+    assert send_email_result(42) is .Error(.DeliveryFailed)
+    assert send_email_result(43) is .Error(.AlreadySent)
+    assert send_email_result(44) is .Error(.Configuration)
+    assert send_email_result(99) is .Error(.Unavailable)
+    let event: SendEmailEvent = .SendEmail(send_email_result(40))
+    match move event {
+        .SendEmail(result) => assert result is .Error(.RecipientDenied),
+        _ => assert false,
+    }
+}

@@ -1,0 +1,6 @@
+[
+  { "binding": "$self", "method": "echo", "input": "str", "output": "str" },
+  { "binding": "$self", "method": "double", "input": "i32", "output": "i32" },
+  { "binding": "$self", "method": "reject", "input": "str", "output": "str" },
+  { "binding": "$self", "method": "open", "input": "str", "output": "capability" }
+]

@@ -1,0 +1,9 @@
+Package {
+    name: "worker"
+    deps: [
+        Dep { name: "web_sys", caps: [] }
+        Dep { name: "router", caps: [] }
+    ]
+    caps: []
+    src: "src"
+}

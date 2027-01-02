@@ -1,0 +1,116 @@
+namespace environment_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct FixtureConfig {
+    label: str,
+    enabled: bool,
+}
+
+@derive(std.Json)
+priv struct WrongConfig {
+    enabled: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn step_reply(status: u16, category: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(category.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn env_failure(err: worker.EnvError) -> worker.Step<State> {
+    match err {
+        .Missing => step_reply(404, "missing"),
+        .WrongType => step_reply(409, "wrong_type"),
+        .InvalidJson => step_reply(422, "invalid_json"),
+        .LimitExceeded => step_reply(413, "limit_exceeded"),
+        .Unavailable => step_reply(503, "unavailable"),
+    }
+}
+
+priv fn secret_failure(err: worker.SecretError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => step_reply(404, "missing_binding"),
+        .WrongBinding => step_reply(409, "wrong_binding"),
+        .Unavailable => step_reply(503, "unavailable"),
+        .Invalid => step_reply(400, "invalid"),
+        .LimitExceeded => step_reply(413, "limit_exceeded"),
+        .Scope => step_reply(409, "scope"),
+    }
+}
+
+priv fn is_redacted(value: std.Redacted<str>) -> bool {
+    "${value}" == "<REDACTED>" && std.json.encode(value) == "\"<REDACTED>\""
+}
+
+@derive(worker.Fetch)
+pub fn fetch(
+    req: worker.Request,
+    env: worker.Env,
+    ctx: worker.Context,
+) -> worker.Step<State> needs { worker.Environment } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return step_reply(400, "invalid_url")
+    }
+    if req.inner.method != "GET" { return step_reply(405, "method_not_allowed") }
+    match url.pathname() {
+        "/vars/string" => match try env.vars().BLOOD_FIXTURE_GREETING() {
+            .Ok(_) => step_reply(200, "ok"),
+            .Err(err) => env_failure(err),
+        },
+        "/vars/json" => match try env.vars().BLOOD_FIXTURE_CONFIG<FixtureConfig>() {
+            .Ok(_) => step_reply(200, "ok"),
+            .Err(err) => env_failure(err),
+        },
+        "/vars/missing" => match try worker.Env.text(env, "BLOOD_FIXTURE_MISSING") {
+            .Ok(_) => step_reply(200, "present"),
+            .Err(err) => env_failure(err),
+        },
+        "/vars/wrong-type" => match try worker.Env.json<FixtureConfig>(env, "BLOOD_FIXTURE_GREETING") {
+            .Ok(_) => step_reply(200, "present"),
+            .Err(err) => env_failure(err),
+        },
+        "/vars/invalid-json" => match try env.vars().BLOOD_FIXTURE_CONFIG<WrongConfig>() {
+            .Ok(_) => step_reply(200, "present"),
+            .Err(err) => env_failure(err),
+        },
+        "/secrets/token" => {
+            let result = try env.secrets().BLOOD_FIXTURE_TOKEN<bool>() { secret => is_redacted(secret) }
+            match result {
+                .Ok(ok) => if ok { step_reply(200, "redacted") } else { step_reply(500, "redaction_failed") },
+                .Err(err) => env_failure(err),
+            }
+        },
+        "/secrets/plain" => match try env.text("BLOOD_FIXTURE_TOKEN") {
+            .Ok(_) => step_reply(500, "expected_guard"),
+            .Err(err) => env_failure(err),
+        },
+        "/stored/wrong" => env.secret_store("BLOOD_FIXTURE_CONFIG").get(State { action: "stored" }),
+        "/stored" => {
+            let state = State { action: "stored" }
+            env.STORED().get(move state)
+        },
+        _ => step_reply(404, "not_found"),
+    }
+}
+
+pub fn fetch_resume(
+    move event: worker.SecretEvent,
+    state: State,
+    ctx: worker.Context,
+) -> worker.Step<State> {
+    if state.action != "stored" { return step_reply(500, "unexpected_state") }
+    match move event {
+        .Secret(result) => match move result {
+            .Value(value) => if is_redacted(value) { step_reply(200, "redacted") } else { step_reply(500, "redaction_failed") },
+            .Error(err) => secret_failure(err),
+        },
+        _ => step_reply(500, "unexpected_event"),
+    }
+}

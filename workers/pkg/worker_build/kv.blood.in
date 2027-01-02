@@ -1,0 +1,920 @@
+namespace worker
+
+// A KV request is validated and normalized in Blood before the generic host
+// touches a binding. The host only performs the closed native call and reports
+// its result through NativeFacts.
+
+priv const KV_BODY_LIMIT: u64 = 4194304
+
+priv fn kv_floor_seconds(now_ms: i64) -> i64 {
+    let quotient = now_ms / 1000
+    if now_ms % 1000 < 0 { quotient - 1 } else { quotient }
+}
+
+priv fn kv_valid_key(key: str) -> bool {
+    if key.is_empty() || key == "." || key == ".." { return false }
+    key.len <= 512
+}
+
+priv fn kv_utf16_len(text: str) -> u64 {
+    let bytes: [u8] = text
+    let units: u64 = 0
+    for i in 0..bytes.len {
+        let byte = bytes[i]
+        if (byte & 0xc0) != 0x80 {
+            units += if byte >= 0xf0 { 2 } else { 1 }
+        }
+    }
+    units
+}
+
+priv fn kv_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+// Number(token) checks matching the old JS metadata scanner: finite, and any
+// integer must be safe; a non-zero literal that rounds to zero is rejected.
+priv fn kv_metadata_number(token: str) -> bool {
+    let bytes: [u8] = token
+    let has_nonzero = false
+    let i: u64 = 0
+    while i < bytes.len {
+        let byte = bytes[i]
+        if byte == 'e' || byte == 'E' { break }
+        if byte >= '1' && byte <= '9' { has_nonzero = true }
+        i += 1
+    }
+    if !has_nonzero { return true }
+    let .Ok(number) = try std.num.parse_f64(token) else { return false }
+    if !std.f64.is_finite(number) { return false }
+    if std.f64.fract(number) == 0.0 && std.f64.abs(number) > 9007199254740991.0 {
+        return false
+    }
+    if number == 0.0 { return false }
+    true
+}
+
+// Check numeric tokens outside JSON strings before JSON.parse can round them,
+// including nested values and duplicate object properties.
+priv fn kv_metadata_scan(text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if c == '"' {
+            i += 1
+            let closed = false
+            while i < n {
+                let s = bytes[i]
+                if s == '\\' {
+                    if i + 1 >= n { return false }
+                    i += 2
+                } else if s == '"' {
+                    i += 1
+                    closed = true
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            if !closed { return false }
+        } else if c == '-' || kv_digit(c) {
+            let start = i
+            if c == '-' {
+                i += 1
+                if i >= n || !kv_digit(bytes[i]) { return false }
+            }
+            while i < n && kv_digit(bytes[i]) { i += 1 }
+            if i + 1 < n && bytes[i] == '.' && kv_digit(bytes[i + 1]) {
+                i += 1
+                while i < n && kv_digit(bytes[i]) { i += 1 }
+            }
+            if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+                let save = i
+                i += 1
+                if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+                if i < n && kv_digit(bytes[i]) {
+                    while i < n && kv_digit(bytes[i]) { i += 1 }
+                } else {
+                    i = save
+                }
+            }
+            if !kv_metadata_number(text[start..i]) { return false }
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+// Numeric scan first; then the shared portable encoder validates and compacts
+// the JSON with ECMAScript property and number rules.
+priv fn kv_parse_metadata(text: str) -> Option<str> {
+    if !kv_metadata_scan(text) { return .None }
+    let result = try web_sys.native_json(text)
+    let .Ok(compact) = result else { return .None }
+    .Some(move compact)
+}
+
+priv fn kv_metadata_value(move value: std.json.Value) -> Option<str> {
+    let text = std.json.encode(value)
+    let result = try web_sys.native_json(text)
+    let .Ok(compact) = result else { return .None }
+    .Some(move compact)
+}
+
+priv fn kv_hex(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+priv fn kv_json_string_end(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len
+    let i = start + 1
+    while i < n {
+        let c = bytes[i]
+        if c == '"' { return .Some(i + 1) }
+        if c == '\\' {
+            i += 1
+            if i >= n { return .None }
+            let escaped = bytes[i]
+            if escaped == '"' || escaped == '\\' || escaped == '/' || escaped == 'b' ||
+                escaped == 'f' || escaped == 'n' || escaped == 'r' || escaped == 't' {
+                i += 1
+            } else if escaped == 'u' {
+                if i + 4 >= n { return .None }
+                for j in 1..5 {
+                    if !kv_hex(bytes[i + j]) { return .None }
+                }
+                i += 5
+            } else {
+                return .None
+            }
+        } else if c < 0x20 {
+            return .None
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn kv_json_number_end(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len
+    let i = start
+    if bytes[i] == '-' {
+        i += 1
+        if i >= n { return .None }
+    }
+    if bytes[i] == '0' {
+        i += 1
+    } else if bytes[i] >= '1' && bytes[i] <= '9' {
+        i += 1
+        while i < n && kv_digit(bytes[i]) { i += 1 }
+    } else {
+        return .None
+    }
+    if i < n && bytes[i] == '.' {
+        i += 1
+        if i >= n || !kv_digit(bytes[i]) { return .None }
+        while i < n && kv_digit(bytes[i]) { i += 1 }
+    }
+    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+        i += 1
+        if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+        if i >= n || !kv_digit(bytes[i]) { return .None }
+        while i < n && kv_digit(bytes[i]) { i += 1 }
+    }
+    .Some(i)
+}
+
+priv fn kv_json_ws(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    let n = bytes.len
+    while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+// Strict RFC 8259 grammar without a nesting cap or DOM allocation.
+priv fn kv_valid_json_raw(bytes: [u8], utf8: bool) -> bool {
+    if utf8 && !std.bytes.is_valid_utf8(bytes) { return false }
+    let n = bytes.len
+    let stack: Vec<u8> = []
+    let i: u64 = 0
+    let state: u8 = 0
+    while true {
+        if state == 0 {
+            i = kv_json_ws(bytes, i)
+            if i >= n { return false }
+            let c = bytes[i]
+            if c == '[' {
+                i += 1
+                stack.push(1)
+                i = kv_json_ws(bytes, i)
+                if i < n && bytes[i] == ']' {
+                    i += 1
+                    let _ = stack.try_pop()
+                    if stack.len() == 0 { state = 6 }
+                    else if stack[stack.len() - 1] == 1 { state = 1 }
+                    else { state = 5 }
+                }
+            } else if c == '{' {
+                i += 1
+                stack.push(2)
+                i = kv_json_ws(bytes, i)
+                if i < n && bytes[i] == '}' {
+                    i += 1
+                    let _ = stack.try_pop()
+                    if stack.len() == 0 { state = 6 }
+                    else if stack[stack.len() - 1] == 1 { state = 1 }
+                    else { state = 5 }
+                } else {
+                    state = 2
+                }
+            } else {
+                if c == '"' {
+                    let .Some(next) = kv_json_string_end(bytes, i) else { return false }
+                    i = next
+                } else if c == '-' || kv_digit(c) {
+                    let .Some(next) = kv_json_number_end(bytes, i) else { return false }
+                    i = next
+                } else if c == 't' {
+                    if i + 4 > n || !std.bytes.eq(bytes[i..i + 4], b"true") { return false }
+                    i += 4
+                } else if c == 'f' {
+                    if i + 5 > n || !std.bytes.eq(bytes[i..i + 5], b"false") { return false }
+                    i += 5
+                } else if c == 'n' {
+                    if i + 4 > n || !std.bytes.eq(bytes[i..i + 4], b"null") { return false }
+                    i += 4
+                } else {
+                    return false
+                }
+                if stack.len() == 0 { state = 6 }
+                else if stack[stack.len() - 1] == 1 { state = 1 }
+                else { state = 5 }
+            }
+        } else if state == 1 {
+            i = kv_json_ws(bytes, i)
+            if i >= n { return false }
+            let c = bytes[i]
+            if c == ',' {
+                i += 1
+                state = 0
+            } else if c == ']' {
+                i += 1
+                let _ = stack.try_pop()
+                if stack.len() == 0 { state = 6 }
+                else if stack[stack.len() - 1] == 1 { state = 1 }
+                else { state = 5 }
+            } else {
+                return false
+            }
+        } else if state == 2 {
+            i = kv_json_ws(bytes, i)
+            if i >= n { return false }
+            let c = bytes[i]
+            if c == '}' {
+                i += 1
+                let _ = stack.try_pop()
+                if stack.len() == 0 { state = 6 }
+                else if stack[stack.len() - 1] == 1 { state = 1 }
+                else { state = 5 }
+            } else if c == '"' {
+                let .Some(next) = kv_json_string_end(bytes, i) else { return false }
+                i = next
+                state = 4
+            } else {
+                return false
+            }
+        } else if state == 3 {
+            i = kv_json_ws(bytes, i)
+            if i >= n || bytes[i] != '"' { return false }
+            let .Some(next) = kv_json_string_end(bytes, i) else { return false }
+            i = next
+            state = 4
+        } else if state == 4 {
+            i = kv_json_ws(bytes, i)
+            if i >= n || bytes[i] != ':' { return false }
+            i += 1
+            state = 0
+        } else if state == 5 {
+            i = kv_json_ws(bytes, i)
+            if i >= n { return false }
+            let c = bytes[i]
+            if c == ',' {
+                i += 1
+                state = 3
+            } else if c == '}' {
+                i += 1
+                let _ = stack.try_pop()
+                if stack.len() == 0 { state = 6 }
+                else if stack[stack.len() - 1] == 1 { state = 1 }
+                else { state = 5 }
+            } else {
+                return false
+            }
+        } else {
+            i = kv_json_ws(bytes, i)
+            return i == n
+        }
+    }
+    false
+}
+
+priv fn kv_valid_json_text(text: str) -> bool {
+    let bytes: [u8] = text
+    kv_valid_json_raw(bytes, false)
+}
+
+priv fn kv_valid_json_bytes(bytes: [u8]) -> bool {
+    kv_valid_json_raw(bytes, true)
+}
+
+priv fn kv_integer_in_range(value: view std.json.Value, low: i64, high: i64) -> bool {
+    if value.as_i64() is .Some(number) { return number >= low && number <= high }
+    let .Some(real) = value.as_f64() else { return false }
+    if !std.f64.is_finite(real) || std.f64.fract(real) != 0.0 { return false }
+    real >= low.to_f64() && real <= high.to_f64()
+}
+
+priv fn kv_packet(move op: NamespaceRequest, current: u64, now_ms: i64) -> (NativePlan, Option<Vec<u8>>) {
+    let NamespaceRequest { target, kind, key, options, bytes, stream } = move op
+    let mode: u32 = 0
+    let exact_length: Option<u64> = .None
+    if target.invocation != current {
+        kind = "scope"
+    } else if move stream is .Some(source) {
+        exact_length = source.length()
+        let (payload, flags) = reader_source(move source, current)
+        bytes = move payload
+        mode = flags
+    }
+    let plan = NativePlan { binding: move target.name }
+    if kind == "scope" || mode == 16 {
+        plan.reject = 15
+        return (move plan, .None)
+    }
+    if kind == "limit" {
+        plan.reject = 7
+        return (move plan, .None)
+    }
+    if bytes is .Some(data) && data.len() > KV_BODY_LIMIT {
+        plan.reject = 7
+        return (move plan, .None)
+    }
+    if plan.binding.is_empty() || plan.binding.len > 256 {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    let .Ok(options_value) = try std.json.Value.parse(options) else {
+        plan.reject = 14
+        return (move plan, .None)
+    }
+    if !options_value.is_object() {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+
+    if kind == "list" {
+        if options_value.get_view("prefix") is .Some(prefix) && !prefix.is_null() {
+            if prefix.is_str() {
+                let .Some(text) = prefix.as_str() else { return (move plan, .None) }
+                if text.len > 512 {
+                    plan.reject = 8
+                    return (move plan, .None)
+                }
+            }
+        }
+        if options_value.get_view("limit") is .Some(limit) && !limit.is_null() {
+            if !kv_integer_in_range(limit, 1, 1000) {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+        }
+        plan.call = "kv.list"
+        plan.tag = "list"
+        plan.options = options.clone()
+        return (move plan, .None)
+    }
+
+    let many = kind == "getMany" || kind == "getManyWithMetadata"
+    if many {
+        let .Ok(keys_value) = try std.json.Value.parse(key) else {
+            plan.reject = 14
+            return (move plan, .None)
+        }
+        let valid = false
+        match move keys_value {
+            .List { items } => {
+                if items.len() > 0 && items.len() <= 100 {
+                    valid = true
+                    for i in 0..items.len() {
+                        let item = items[i].clone()
+                        match move item {
+                            .Str { value } => if !kv_valid_key(value) { valid = false; break },
+                            _ => { valid = false; break },
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        if !valid {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+    } else if !kv_valid_key(key) {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+
+    if kind == "delete" {
+        plan.call = "kv.delete"
+        plan.tag = "delete"
+        plan.key = key
+        plan.options = "{}"
+        return (move plan, .None)
+    }
+
+    if kind == "put" || kind == "putJson" {
+        let expiration: Option<u64> = .None
+        let expiration_ttl: Option<u64> = .None
+        let metadata_text: Option<str> = .None
+        if options_value.get_view("expiration") is .Some(expiration_value) && !expiration_value.is_null() {
+            let .Some(number) = expiration_value.as_u64() else {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            expiration = .Some(number)
+        }
+        if options_value.get_view("expirationTtl") is .Some(ttl_value) && !ttl_value.is_null() {
+            let .Some(number) = ttl_value.as_u64() else {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            expiration_ttl = .Some(number)
+        }
+        if options_value.get_view("metadata") is .Some(metadata_value) && !metadata_value.is_null() {
+            let .Some(text) = metadata_value.as_str() else {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            metadata_text = .Some(text)
+        }
+        if (bytes is .None && mode == 0) ||
+            (expiration is .Some(_) && expiration_ttl is .Some(_)) {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        if expiration is .Some(value) {
+            let minimum = kv_floor_seconds(now_ms) + 60
+            if value > 2147483647 || value.to_i64() < minimum {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+        }
+        if expiration_ttl is .Some(value) {
+            if value > 2147483647 || value < 60 {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+        }
+        let metadata_json: Option<str> = .None
+        if metadata_text is .Some(text) {
+            let .Some(encoded) = kv_parse_metadata(text) else {
+                plan.reject = 14
+                return (move plan, .None)
+            }
+            if encoded.len > 1024 {
+                plan.reject = 7
+                return (move plan, .None)
+            }
+            metadata_json = .Some(move encoded)
+        }
+        if kind == "putJson" {
+            let valid = false
+            if bytes is .Some(data) { valid = kv_valid_json_bytes(data) }
+            if !valid {
+                plan.reject = 14
+                return (move plan, .None)
+            }
+        }
+        let native_options = "{"
+        let first = true
+        if expiration is .Some(value) {
+            native_options.push("\"expiration\":${value}")
+            first = false
+        }
+        if expiration_ttl is .Some(value) {
+            if !first { native_options.push(",") }
+            native_options.push("\"expirationTtl\":${value}")
+            first = false
+        }
+        if metadata_json is .Some(value) {
+            if !first { native_options.push(",") }
+            native_options.push("\"metadata\":${value}")
+        }
+        native_options.push("}")
+        plan.call = "kv.put"
+        plan.tag = kind.clone()
+        plan.key = key
+        plan.options = move native_options
+        plan.mode = mode
+        plan.exact_length = exact_length
+        plan.upload = true
+        return (move plan, move bytes)
+    }
+
+    let live = kind == "stream" || kind == "streamWithMetadata"
+    if !many && !live && kind != "get" && kind != "getWithMetadata" {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    let cache_ttl: Option<u64> = .None
+    if options_value.get_view("cacheTtl") is .Some(ttl_value) && !ttl_value.is_null() {
+        let .Some(number) = ttl_value.as_u64() else {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        if number > 2147483647 || number < 30 {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        cache_ttl = .Some(number)
+    }
+    let type = "text"
+    if options_value.get_view("type") is .Some(type_value) {
+        if type_value.is_str() {
+            let .Some(text) = type_value.as_str() else {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            type = move text
+        } else {
+            type = ""
+        }
+    }
+
+    if many {
+        if type != "text" && type != "json" {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        let native_options = "{\"type\":\"text\""
+        if cache_ttl is .Some(ttl) {
+            native_options.push(",\"cacheTtl\":${ttl}")
+        }
+        native_options.push("}")
+        let meta = kind == "getManyWithMetadata"
+        plan.call = if meta { "kv.getWithMetadata" } else { "kv.get" }
+        plan.tag = if meta { "getManyWithMetadata:${type}" } else { "getMany:${type}" }
+        plan.key = key
+        plan.key_json = true
+        plan.options = move native_options
+        return (move plan, .None)
+    }
+
+    let native_options = "{\"type\":\"stream\""
+    if cache_ttl is .Some(ttl) {
+        native_options.push(",\"cacheTtl\":${ttl}")
+    }
+    native_options.push("}")
+    let meta = kind == "getWithMetadata" || kind == "streamWithMetadata"
+    plan.call = if meta { "kv.getWithMetadata" } else { "kv.get" }
+    if live {
+        plan.tag = if meta { "streamWithMetadata" } else { "stream" }
+    } else {
+        let format = if type == "json" { "json" } else if type == "arrayBuffer" { "bytes" } else { "text" }
+        plan.tag = if meta { "getWithMetadata:${format}" } else { "get:${format}" }
+    }
+    plan.key = key
+    plan.options = move native_options
+    plan.live = live
+    plan.read_body = true
+    plan.wrapped = meta
+    (move plan, .None)
+}
+
+@derive(std.Json)
+priv struct KvWireKey {
+    name: str,
+    expiration: Option<u64> = .None,
+    metadata: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct KvWirePage {
+    keys: Vec<KvWireKey>,
+    cursor: Option<str> = .None,
+    list_complete: bool = false,
+    @std.Json(rename: "cacheStatus", alias: "cache_status") cache_status: Option<str> = .None,
+}
+
+priv struct KvDetail {
+    priv metadata: Option<str>,
+    priv cache_status: Option<str>,
+}
+
+priv fn kv_detail_parse(text: str) -> Option<KvDetail> {
+    let .Ok(value) = try std.json.Value.parse(text) else { return .None }
+    if !value.is_object() { return .None }
+    let metadata: Option<str> = .None
+    if value.get_view("metadata") is .Some(metadata_value) && !metadata_value.is_null() {
+        let .Some(text) = kv_metadata_value(metadata_value.to_owned()) else { return .None }
+        metadata = .Some(move text)
+    }
+    let cache_status: Option<str> = .None
+    if value.get_view("cacheStatus") is .Some(cache_value) {
+        cache_status = cache_value.as_str()
+    } else if value.get_view("cache_status") is .Some(cache_value) {
+        cache_status = cache_value.as_str()
+    }
+    .Some(KvDetail { metadata, cache_status })
+}
+
+priv fn kv_json_size<T: std.Json>(value: T) -> u64 {
+    // The derived writers advance the byte cursor even when no bytes can be written.
+    let scratch = std.bytes.Bytes.new()
+    let empty = scratch.slice_mut(0, 0)
+    let size: u64 = 0
+    std.Json.to_json(value, mut empty, mut size)
+    size
+}
+
+priv fn kv_page_result(bytes: [u8], unsafe: bool, overflow: bool) -> KvResult {
+    if unsafe { return .Error(.InvalidJson) }
+    let result = try std.json.decode_bytes<KvWirePage>(bytes)
+    let .Ok(page) = result else {
+        return if overflow { .Error(.LimitExceeded) } else { .Error(.InvalidJson) }
+    }
+    let keys: Vec<KvKey> = []
+    for i in 0..page.keys.len() {
+        let item = page.keys[i].clone()
+        let metadata: Option<str> = .None
+        if item.metadata is .Some(value) && !value.is_null() {
+            let .Some(text) = kv_metadata_value(move value) else { return .Error(.InvalidJson) }
+            metadata = .Some(move text)
+        }
+        keys.push(KvKey { name: item.name, expiration: item.expiration, metadata })
+    }
+    if overflow { return .Error(.LimitExceeded) }
+    let output = KvPage {
+        keys: move keys,
+        cursor: page.cursor,
+        list_complete: page.list_complete,
+        cache_status: page.cache_status,
+    }
+    if kv_json_size<KvPage>(output) > KV_BODY_LIMIT {
+        return .Error(.LimitExceeded)
+    }
+    .Page(move output)
+}
+
+priv struct KvRawEntry {
+    priv value: Option<str>,
+    priv metadata: Option<std.json.Value>,
+    priv cache_status: Option<str>,
+}
+
+priv fn kv_raw_entry(move entry: std.json.Value) -> Option<KvRawEntry> {
+    match move entry {
+        .Null => .Some(KvRawEntry { value: .None, metadata: .None, cache_status: .None }),
+        .Object { keys, values } => {
+            let out = KvRawEntry { value: .None, metadata: .None, cache_status: .None }
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if key == "value" {
+                    let field = values[i].clone()
+                    match move field {
+                        .Null => out.value = .None,
+                        .Str { value } => out.value = .Some(move value),
+                        _ => return .None,
+                    }
+                } else if key == "metadata" {
+                    let field = values[i].clone()
+                    match move field {
+                        .Null => out.metadata = .None,
+                        other => out.metadata = .Some(move other),
+                    }
+                } else if key == "cacheStatus" || key == "cache_status" {
+                    let field = values[i].clone()
+                    match move field {
+                        .Null => out.cache_status = .None,
+                        .Str { value } => out.cache_status = .Some(move value),
+                        _ => out.cache_status = .None,
+                    }
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn kv_many_result(bytes: [u8], meta: bool, json_values: bool, unsafe: bool, overflow: bool) -> KvResult {
+    if meta && unsafe { return .Error(.InvalidJson) }
+    let .Ok(root) = try std.json.Value.parse_bytes(bytes) else {
+        return if overflow { .Error(.LimitExceeded) } else { .Error(.InvalidJson) }
+    }
+    let items = match move root {
+        .List { items } => move items,
+        _ => return if overflow { .Error(.LimitExceeded) } else { .Error(.InvalidJson) },
+    }
+    let entries: Vec<KvEntry> = []
+    let size: u64 = 0
+    for i in 0..items.len() {
+        let pair_value = items[i].clone()
+        let pair = match move pair_value {
+            .List { items } => move items,
+            _ => return .Error(.InvalidJson),
+        }
+        if pair.len() != 2 { return .Error(.InvalidJson) }
+        let name_value = pair[0].clone()
+        let name = match move name_value {
+            .Str { value } => move value,
+            _ => return .Error(.InvalidJson),
+        }
+        let entry_value = pair[1].clone()
+        let value: Option<str> = .None
+        let metadata: Option<std.json.Value> = .None
+        let cache_status: Option<str> = .None
+        if meta {
+            let raw = match kv_raw_entry(move entry_value) {
+                .Some(raw) => raw,
+                .None => return .Error(.InvalidJson),
+            }
+            let KvRawEntry { value: raw_value, metadata: raw_metadata, cache_status: raw_cache } = raw
+            value = move raw_value
+            metadata = move raw_metadata
+            cache_status = move raw_cache
+        } else {
+            match move entry_value {
+                .Null => (),
+                .Str { value: text } => value = .Some(move text),
+                _ => return .Error(.InvalidJson),
+            }
+        }
+        if value is .Some(text) {
+            size += kv_utf16_len(text)
+            if size > KV_BODY_LIMIT { return .Error(.LimitExceeded) }
+        }
+        if json_values && value is .Some(text) {
+            if !kv_valid_json_text(text) { return .Error(.InvalidJson) }
+        }
+        let metadata_text: Option<str> = .None
+        if metadata is .Some(raw) {
+            let .Some(text) = kv_metadata_value(move raw) else { return .Error(.InvalidJson) }
+            metadata_text = .Some(move text)
+        }
+        entries.push(KvEntry {
+            key: move name,
+            value,
+            metadata: move metadata_text,
+            cache_status: if meta { cache_status } else { .None },
+        })
+    }
+    if overflow { return .Error(.LimitExceeded) }
+    if kv_json_size<Vec<KvEntry>>(entries) > KV_BODY_LIMIT {
+        return .Error(.LimitExceeded)
+    }
+    .Many(move entries)
+}
+
+priv fn kv_failure_status(message: str) -> u32 {
+    let bytes: [u8] = message
+    if bytes.len < 3 || bytes[0] != 'K' || bytes[1] != 'V' || bytes[2] != ' ' { return 0 }
+    let i: u64 = 3
+    let letters: u64 = 0
+    while i < bytes.len && ((bytes[i] >= 'A' && bytes[i] <= 'Z') || bytes[i] == '_') {
+        i += 1
+        letters += 1
+    }
+    if letters == 0 || i + 9 > bytes.len { return 0 }
+    if message[i..i + 9] != " failed: " { return 0 }
+    let at = i + 9
+    let code: u32 = 0
+    let width: u64 = 0
+    if at + 3 <= bytes.len {
+        let a = bytes[at]
+        let b = bytes[at + 1]
+        let c = bytes[at + 2]
+        if a == '4' && b == '2' && c == '9' { code = 429; width = 3 }
+        else if a == '4' && b == '1' && c == '3' { code = 413; width = 3 }
+        else if a == '4' && b == '0' && c == '0' { code = 400; width = 3 }
+        else if a == '4' && b == '1' && c == '4' { code = 414; width = 3 }
+    }
+    if width == 0 { return 0 }
+    let end = at + width
+    if end < bytes.len {
+        let next = bytes[end]
+        let word = (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') ||
+            (next >= '0' && next <= '9') || next == '_'
+        if word { return 0 }
+    }
+    code
+}
+
+priv fn kv_exception(facts: NativeFacts) -> KvError {
+    if facts.error_name == "SyntaxError" { return .InvalidJson }
+    match kv_failure_status(facts.message) {
+        429 => return .Throttled,
+        413 => return .LimitExceeded,
+        400 | 414 => return .Invalid,
+        _ => (),
+    }
+    if facts.error_name == "TypeError" || facts.error_name == "RangeError" { return .Invalid }
+    if facts.error_name.is_empty() {
+        if facts.r#unsafe { return .InvalidJson }
+        if facts.overflow { return .LimitExceeded }
+    }
+    .Unavailable
+}
+
+pub fn native_kv(code: u32, info: [u8], bytes: [u8], invocation: u64) -> KvResult {
+    if code != 0 {
+        if code == 9 {
+            let .Ok(facts) = try std.json.decode_bytes<NativeFacts>(info) else {
+                return .Error(.Unavailable)
+            }
+            return .Error(kv_exception(facts))
+        }
+        return match code {
+            7 => .Error(.LimitExceeded),
+            8 => .Error(.Invalid),
+            12 => .Error(.MissingBinding),
+            13 => .Error(.WrongBinding),
+            14 => .Error(.InvalidJson),
+            15 => .Error(.Scope),
+            16 => .Error(.Throttled),
+            _ => .Error(.Unavailable),
+        }
+    }
+    let .Ok(facts) = try std.json.decode_bytes<NativeFacts>(info) else {
+        return .Error(.Unavailable)
+    }
+    let tag = facts.tag.clone()
+    if tag == "list" {
+        return kv_page_result(bytes, facts.r#unsafe, facts.overflow)
+    }
+    if tag == "put" || tag == "putJson" { return .Stored }
+    if tag == "delete" { return .Deleted }
+    if tag == "stream" || tag == "streamWithMetadata" {
+        if !facts.present { return .Missing }
+        let meta = tag == "streamWithMetadata"
+        let metadata: Option<str> = .None
+        let cache_status: Option<str> = .None
+        if meta {
+            if facts.r#unsafe { return .Error(.InvalidJson) }
+            let .Some(detail) = kv_detail_parse(facts.detail.clone()) else {
+                return .Error(.InvalidJson)
+            }
+            metadata = detail.metadata
+            cache_status = detail.cache_status
+        }
+        return .Body(KvBody {
+            metadata,
+            cache_status,
+            stream: object_source(invocation, facts.source),
+        })
+    }
+    if tag.starts_with("getMany:") || tag.starts_with("getManyWithMetadata:") {
+        let meta = tag.starts_with("getManyWithMetadata:")
+        let json_values = tag.ends_with(":json")
+        return kv_many_result(bytes, meta, json_values, facts.r#unsafe, facts.overflow)
+    }
+    if tag.starts_with("get:") || tag.starts_with("getWithMetadata:") {
+        if !facts.present { return .Missing }
+        let meta = tag.starts_with("getWithMetadata:")
+        let metadata: Option<str> = .None
+        let cache_status: Option<str> = .None
+        if meta {
+            if facts.r#unsafe { return .Error(.InvalidJson) }
+            let .Some(detail) = kv_detail_parse(facts.detail.clone()) else {
+                return .Error(.InvalidJson)
+            }
+            metadata = detail.metadata
+            cache_status = detail.cache_status
+        }
+        if facts.overflow || bytes.len > KV_BODY_LIMIT { return .Error(.LimitExceeded) }
+        if tag.ends_with(":json") {
+            if !kv_valid_json_bytes(bytes) { return .Error(.InvalidJson) }
+            return .Found(KvValue { bytes: bytes.to_vec(), metadata, cache_status })
+        }
+        if tag.ends_with(":bytes") {
+            return .Found(KvValue { bytes: bytes.to_vec(), metadata, cache_status })
+        }
+        let start: u64 = if bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+            3
+        } else {
+            0
+        }
+        let text = std.text.from_utf8_lossy(bytes[start..])
+        let data = std.bytes.of_str(text)
+        if data.len() > KV_BODY_LIMIT { return .Error(.LimitExceeded) }
+        return .Found(KvValue { bytes: move data, metadata, cache_status })
+    }
+    .Error(.Unavailable)
+}

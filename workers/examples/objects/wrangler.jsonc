@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-objects",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "traces": {
+      "enabled": true,
+    },
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COUNTERS",
+        "class_name": "Counter",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Counter"],
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": [
+      "src",
+      "../../pkg/worker/src",
+      "../../../pkg/web_sys/src",
+      "../../../pkg/router/src",
+      "../../pkg/worker_build",
+    ],
+  },
+}

@@ -1,0 +1,67 @@
+namespace dispatch_test
+
+@derive(std.Json)
+pub struct State {
+    repeat: bool,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> needs { web_sys.AbortTimer } {
+    let url = req.inner.url
+    let signal = if url.ends_with("/abort") { web_sys.AbortSignal.abort() }
+        else if url.ends_with("/timeout") || url.contains("/body-timeout/") || url.contains("/stream-timeout/") {
+            web_sys.AbortSignal.timeout(10)
+        } else { req.inner.signal.clone() }
+    let cache: Option<web_sys.RequestCache> = if url.contains("/cache/reload/") { .Some(.Reload) }
+        else if url.contains("/cache/force/") { .Some(.ForceCache) }
+        else if url.contains("/cache/only/") { .Some(.OnlyIfCached) } else { .None }
+    let options = url.contains("/options/")
+    let .Ok(request) = try worker.Request.new(req, web_sys.RequestInit {
+        signal: .Some(move signal), redirect: .Some(.Manual), cache: if options { .Some(.NoStore) } else { cache },
+        credentials: if options { .Some(.Include) } else { .None },
+        referrer: if options { .Some("https://ref.example/") } else { .None },
+        referrer_policy: if options { .Some(.Origin) } else { .None },
+        mode: if options { .Some(.SameOrigin) } else { .None },
+        keepalive: if options { .Some(true) } else { .None },
+        priority: if options { .Some(.High) } else { .None },
+        duplex: if options { .Some(.Half) } else { .None },
+        integrity: if url.contains("/integrity/") { .Some("sha256-fixture") }
+            else if url.contains("/empty/") { .Some("") }
+            else if url.contains("/space/") { .Some(" ") } else { .None },
+    }) else { return .Reply(worker.Response.new(.Text("bad request")) ?? worker.Response.error()) }
+    request.stream_response = url.ends_with("/stream") || url.contains("/stream-timeout/") || url.contains("/disconnect/")
+    let state = State { repeat: url.ends_with("/budget") }
+    if url.ends_with("/clone") {
+        let .Ok(copy) = try request.try_clone() else { return .Reply(worker.Response.error()) }
+        let .Ok(next) = try worker.Request.new(copy.inner) else { return .Reply(worker.Response.error()) }
+        return .Fetch(move next, move state)
+    }
+    if url.ends_with("/assets") { return env.assets("FILES").fetch(move request, move state) }
+    if url.ends_with("/wrong") { return env.assets("API").fetch(move request, move state) }
+    if url.ends_with("/undeclared") { return env.service("OTHER").fetch(move request, move state) }
+    if url.ends_with("/global") { return .Fetch(move request, move state) }
+    env.service("API").fetch(move request, move state)
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => {
+            if !state.repeat { return .Reply(move response) }
+            let .Ok(next) = try worker.Request.new("https://test.invalid/repeat") else {
+                return .Reply(worker.Response.error())
+            }
+            ctx.env().assets("FILES").fetch(move next, state.clone())
+        },
+        .Failed(error) => .Reply(worker.Response.new(.Text(match error {
+            .Invalid(message) => if message == "Unsupported request integrity" { "integrity" }
+                else if message == "Unsupported request cache mode" { "cache" } else { "invalid" },
+            .Network(message) => message.clone(),
+            .LimitExceeded => "limit", .Timeout => "timeout", .Aborted => "aborted",
+            _ => "unexpected failure",
+        })) ?? worker.Response.error()),
+        .Cache(_) => .Reply(worker.Response.error()),
+    }
+}

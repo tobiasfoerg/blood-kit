@@ -1,0 +1,100 @@
+namespace worker
+
+pub struct Request {
+    pub inner: web_sys.Request,
+    pub cf: Option<Cf> = .None,
+    pub stream_response: bool = false,
+}
+
+impl web_sys.Body for Request {
+    fn body(value: Self) -> view web_sys.BufferedBody { value.inner.body }
+    fn headers(value: Self) -> view web_sys.Headers { value.inner.headers }
+}
+
+/// Clones the body and keeps the original header guard.
+pub fn Request.try_clone(req: Request) -> Request fails { web_sys.BodyError } {
+    Request { inner: req.inner.try_clone()?, cf: req.cf.clone(), stream_response: req.stream_response }
+}
+
+@sealed
+pub trait RequestInfo {
+    fn request(input: Self, move init: web_sys.RequestInit) -> Request fails { web_sys.RequestError }
+}
+
+impl RequestInfo for str {
+    fn request(input: Self, move init: web_sys.RequestInit) -> Request fails { web_sys.RequestError } {
+        Request { inner: web_sys.Request.new_server(input, move init)? }
+    }
+}
+
+impl RequestInfo for web_sys.URL {
+    fn request(input: Self, move init: web_sys.RequestInit) -> Request fails { web_sys.RequestError } {
+        Request { inner: web_sys.Request.new_server(input, move init)? }
+    }
+}
+
+impl RequestInfo for web_sys.Request {
+    fn request(input: Self, move init: web_sys.RequestInit) -> Request fails { web_sys.RequestError } {
+        Request { inner: web_sys.Request.new_server(input, move init)? }
+    }
+}
+
+impl RequestInfo for Request {
+    fn request(input: Self, move init: web_sys.RequestInit) -> Request fails { web_sys.RequestError } {
+        Request { inner: web_sys.Request.new_server(input.inner, move init)?, cf: input.cf.clone() }
+    }
+}
+
+/// Creates editable Workers headers. When copying a request, omitted headers
+/// inherit its list; explicitly provided headers replace it.
+/// Browser policy fields do not enforce CORS. Outbound Fetch rejects URL
+/// credentials and removes host, framing, upgrade and proxy authorization headers.
+pub fn Request.new<T: RequestInfo>(input: T, move init: web_sys.RequestInit = web_sys.RequestInit {}) -> Request fails { web_sys.RequestError } {
+    input.request(move init)?
+}
+
+pub struct Response {
+    pub inner: web_sys.Response,
+    pub manual_encoding: bool = false,
+    /// Informational response metadata for Workers consumers. Never sent as HTTP headers.
+    pub cf: Option<Map<str, std.json.Value>> = .None,
+}
+
+impl web_sys.Body for Response {
+    fn body(value: Self) -> view web_sys.BufferedBody { value.inner.body }
+    fn headers(value: Self) -> view web_sys.Headers { value.inner.headers }
+}
+
+priv fn empty_headers() -> web_sys.Headers {
+    let init = web_sys.ResponseInit {}
+    init.headers
+}
+
+pub fn Response.is_ok(r: Response) -> bool { r.inner.is_ok() }
+
+pub fn Response.try_clone(r: Response) -> Response fails { web_sys.BodyError } {
+    Response { inner: r.inner.try_clone()?, cf: r.cf.clone(), manual_encoding: r.manual_encoding }
+}
+
+pub fn Response.error() -> Response {
+    Response { inner: web_sys.Response.error() }
+}
+
+pub fn Response.new(
+    move body: web_sys.BodyInit = .Empty,
+    move init: web_sys.ResponseInit = web_sys.ResponseInit {},
+) -> Response fails { web_sys.ResponseError } {
+    let inner = web_sys.Response.new_server(move body, move init)?
+    Response { inner: move inner }
+}
+
+/// Preserve validated `std.Json` bytes, including 64-bit integers and integral
+/// float spelling. Worker headers allow separate Set-Cookie lines.
+pub fn Response.json<T: std.Json>(value: T, move init: web_sys.ResponseInit = web_sys.ResponseInit {}) -> Response fails { web_sys.ResponseError } {
+    let inner = web_sys.Response.json_server(value, move init)?
+    Response { inner: move inner }
+}
+
+pub fn Response.redirect(url: str, status: u16 = 302) -> Response fails { web_sys.ResponseError } {
+    Response { inner: web_sys.Response.redirect(url, status)? }
+}

@@ -1,0 +1,230 @@
+namespace events_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+    pub remaining: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Job {
+    action: str,
+}
+
+@derive(Copy, std.Json)
+priv struct MetricsReply {
+    backlog_count: u64,
+    backlog_bytes: u64,
+    oldest_message_timestamp_ms: Option<i64>,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn queue_error(err: worker.QueueError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => reply(404, "missing_binding"),
+        .WrongBinding => reply(409, "wrong_binding"),
+        .Invalid => reply(400, "invalid"),
+        .LimitExceeded => reply(413, "limit_exceeded"),
+        .Scope => reply(409, "scope"),
+        .Failed => reply(503, "unavailable"),
+    }
+}
+
+priv fn metrics_resume(result: worker.QueueMetricsResult) -> worker.Step<State> {
+    match result {
+        .Metrics(m) => {
+            let response = worker.Response.json(MetricsReply {
+                backlog_count: m.backlog_count,
+                backlog_bytes: m.backlog_bytes,
+                oldest_message_timestamp_ms: m.oldest_message_timestamp_ms,
+            }) ?? worker.Response.error()
+            .Reply(response)
+        },
+        .Error(err) => queue_error(err),
+    }
+}
+
+priv fn payload_bytes() -> Vec<u8> {
+    [0u8, 1, 2, 127, 128, 255, 254, 65, 0].to_vec()
+}
+
+priv fn ascii_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "Invalid URL") }
+    let path = url.pathname()
+    let jobs = env.JOBS()
+    if req.inner.method == "GET" {
+        if path == "/metrics" { return .QueueMetrics(jobs.metrics(), State { action: "metrics" }) }
+        if path == "/metrics/backlog" { return .QueueMetrics(env.BACKLOG().metrics(), State { action: "metrics" }) }
+        if path == "/metrics/missing" {
+            return .QueueMetrics(worker.Env.queue(env, "MISSING").metrics(), State { action: "metrics" })
+        }
+        if path == "/metrics/wrong" {
+            return .QueueMetrics(worker.Env.queue(env, "NOT_A_QUEUE").metrics(), State { action: "metrics" })
+        }
+        return reply(404, "Unknown job")
+    }
+    if req.inner.method != "POST" { return reply(405, "POST only") }
+    let op = match path {
+        "/send" => jobs.send(worker.QueueSend.json(Job { action: "send" })),
+        "/batch" => jobs.send_batch([
+            worker.QueueSend.text("batch-text"),
+            worker.QueueSend.json(Job { action: "batch-json" }),
+        ]),
+        "/bytes" => jobs.send(worker.QueueSend.bytes(payload_bytes())),
+        "/bytes/empty" => jobs.send(worker.QueueSend.bytes(Vec.filled(0, 0))),
+        "/mixed" => jobs.send_batch([
+            worker.QueueSend.text("mixed-text"),
+            worker.QueueSend.json(Job { action: "mixed-json" }),
+            worker.QueueSend.bytes(Vec.filled(0, 0)),
+            worker.QueueSend.bytes([0u8, 255, 128, 1].to_vec()),
+        ], .Some(0)),
+        "/bytes/decisions" => jobs.send_batch([
+            worker.QueueSend.bytes(ascii_bytes("ack-bytes")),
+            worker.QueueSend.bytes(ascii_bytes("retry-bytes")),
+            worker.QueueSend.bytes(ascii_bytes("done-bytes")),
+        ]),
+        "/bytes/fail" => jobs.send(worker.QueueSend.bytes(ascii_bytes("fail-bytes"))),
+        "/bytes/oversize" => env.BACKLOG().send(worker.QueueSend.bytes(Vec.filled(128001, 0))),
+        "/bytes/batch-oversize" => env.BACKLOG().send_batch([
+            worker.QueueSend.bytes(Vec.filled(128000, 0)),
+            worker.QueueSend.bytes(Vec.filled(128000, 0)),
+            worker.QueueSend.bytes(Vec.filled(1, 0)),
+        ]),
+        "/bytes/batch-empty" => env.BACKLOG().send_batch([]),
+        "/bytes/invalid-delay" => env.BACKLOG().send(worker.QueueSend.bytes(Vec.filled(1, 0)).delay_seconds(86401)),
+        "/backlog/send" => env.BACKLOG().send(worker.QueueSend.bytes([0xdeu8, 0xad, 0xbe, 0xef].to_vec())),
+        "/backlog/send-empty" => env.BACKLOG().send(worker.QueueSend.bytes(Vec.filled(0, 0))),
+        "/ack-all" => jobs.send_batch([worker.QueueSend.text("ack-all"), worker.QueueSend.text("ack-all")]),
+        "/retry-all" => jobs.send_batch([worker.QueueSend.text("retry-all"), worker.QueueSend.text("retry-all")]),
+        "/retry" => jobs.send(worker.QueueSend.text("retry")),
+        "/delay" => jobs.send(worker.QueueSend.text("delay")),
+        "/fail" => jobs.send(worker.QueueSend.text("fail")),
+        _ => return reply(404, "Unknown job"),
+    }
+    .Queue(move op, State { action: "http" })
+}
+
+pub fn fetch_scheduled(event: worker.ScheduledEvent, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    let .Ok(_) = try ctx.no_retry() else { return .Fail }
+    std.Log.info("events scheduled no-retry cron=${event.cron} time=${event.scheduled_time}")
+    .Queue(env.JOBS().send(worker.QueueSend.text("cron")), State { action: "scheduled" })
+}
+
+pub fn fetch_resume(move event: worker.QueueMetricsEvent, state: State, ctx: worker.Context)
+    -> worker.Step<State> needs { std.Log } {
+    let result = match move event {
+        .Stream(result) => return read_mail(move result, state),
+        .Email(result) => return email_resume(result, state),
+        .QueueMetrics(result) => return metrics_resume(result),
+        .Queue(result) => result,
+        _ => return .Fail,
+    }
+    match move result {
+        .Sent => (),
+        .Error(err) => {
+            if state.action == "scheduled" { return .Fail }
+            return queue_error(err)
+        },
+    }
+    if state.action == "scheduled" {
+        std.Log.info("events scheduled sent")
+        return .Done
+    }
+    reply(202, "queued")
+}
+
+pub fn fetch_queue(batch: worker.MessageBatch, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    deliver(batch, ctx) ?? .Fail
+}
+
+priv fn binary_is(msg: worker.Message, text: str) -> bool {
+    if msg.bytes.len() != text.len() { return false }
+    for i in 0..msg.bytes.len() {
+        if msg.bytes[i] != text.byte(i) { return false }
+    }
+    true
+}
+
+priv fn known_binary_hex(msg: worker.Message) -> Option<str> {
+    if msg.bytes.len() > 11 { return .None }
+    let hex = std.enc.hex_str(msg.bytes)
+    if hex.is_empty() || hex == "0001027f80fffe4100" || hex == "00ff8001" || hex == "deadbeef"
+        || hex == "61636b2d6279746573" || hex == "72657472792d6279746573"
+        || hex == "646f6e652d6279746573" || hex == "6661696c2d6279746573" {
+        return .Some(move hex)
+    }
+    .None
+}
+
+priv fn deliver(batch: worker.MessageBatch, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } fails { worker.DeliveryError, std.json.Bad } {
+    // A producer batch can arrive split up or alongside unrelated jobs.
+    let ack_all = true
+    let retry_all = true
+    for msg in batch.messages {
+        if !msg.is_text || msg.body != "ack-all" { ack_all = false }
+        if !msg.is_text || msg.body != "retry-all" || msg.attempts != 1 { retry_all = false }
+    }
+    if ack_all {
+        ctx.ack_all()?
+        std.Log.info("events ack-all count=${batch.messages.len()}")
+        return .Done
+    }
+    if retry_all {
+        ctx.retry_all(.Some(1))?
+        std.Log.info("events retry-all count=${batch.messages.len()}")
+        return .Done
+    }
+    let failed = false
+    for i in 0..batch.messages.len() {
+        let msg = batch.messages[i]
+        let detail = if msg.is_binary {
+            if known_binary_hex(msg) is .Some(hex) {
+                " len=${msg.bytes.len()} hex=$hex"
+            } else {
+                " len=${msg.bytes.len()}"
+            }
+        } else { "" }
+        let action = if msg.is_binary {
+            if binary_is(msg, "ack-bytes") { "ack-bytes" }
+            else if binary_is(msg, "retry-bytes") { "retry-bytes" }
+            else if binary_is(msg, "done-bytes") { "done-bytes" }
+            else if binary_is(msg, "fail-bytes") { "fail-bytes" }
+            else { "bytes" }
+        } else if msg.is_text { msg.body.clone() } else { msg.json<Job>()?.action }
+        let index = i.to_u32()
+        if msg.attempts == 1 && action == "fail" {
+            std.Log.info("events fail attempt=1")
+            failed = true
+        } else if msg.attempts == 1 && action == "fail-bytes" {
+            std.Log.info("events fail fail-bytes attempt=1${detail}")
+            failed = true
+        } else if msg.attempts == 1 && action == "retry-bytes" {
+            ctx.retry(index, .Some(1))?
+            std.Log.info("events retry retry-bytes attempt=1${detail}")
+        } else if msg.attempts == 1 && (action == "retry" || action == "delay" || action == "retry-all") {
+            let delay: Option<u32> = if action == "retry" { .None } else { .Some(1) }
+            ctx.retry(index, delay)?
+            std.Log.info("events retry $action attempt=1")
+        } else {
+            ctx.ack(index)?
+            std.Log.info("events ack $action attempt=${msg.attempts}${detail}")
+        }
+    }
+    if failed { return .Fail }
+    .Done
+}

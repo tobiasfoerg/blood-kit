@@ -1,0 +1,810 @@
+namespace worker
+
+/// A scoped R2 bucket handle. The binding is resolved when an operation
+/// reaches the runtime, so construction itself has no effect.
+pub struct R2 {
+    priv target: BindingRef,
+}
+
+/// Bind an explicitly named R2 bucket for the current invocation.
+pub fn Env.r2(env: Env, name: str) -> R2 {
+    R2 { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// One typed R2 request staged for an asynchronous turn.
+pub struct R2Operation {
+    priv target: BindingRef,
+    priv kind: str,
+    priv key: str,
+    priv options: str,
+    priv bytes: Option<Vec<u8>> = .None,
+    priv stream: Option<web_sys.ReadableStream> = .None,
+}
+
+/// Binding, validation and host failure categories. Raw exceptions stay out of
+/// responses and SDK logs.
+@derive(Copy)
+pub enum R2Error {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared or of the wrong kind.
+    WrongBinding,
+    /// The handle belongs to a stale invocation.
+    Scope,
+    /// Bad options, keys, counts, duplicates or formats (native 400).
+    Invalid,
+    /// A command or body size limit was exceeded (native 413).
+    LimitExceeded,
+    /// The bucket or host was otherwise unavailable. Locally, exact EOF can
+    /// report native code 0, which stays here because unrelated errors share
+    /// that code.
+    Unavailable,
+    /// The object or multipart upload was not found.
+    NotFound,
+    /// An invalid range, including zero-length or zero-suffix requests rejected
+    /// before contacting R2.
+    Range,
+    /// A supplied checksum did not match the stored object.
+    Checksum,
+    /// A locked object or policy/bucket conflict (native 10069).
+    Conflict,
+    /// Request rate limiting (native 10058, HTTP 429).
+    Throttled,
+    /// Internal service failure (native 10001, HTTP 500).
+    Internal,
+}
+
+/// Failure formatting stored HTTP metadata. `InvalidExpiry` means
+/// `cache_expiry_ms` cannot be represented as a four-digit-year HTTP date.
+@derive(Copy)
+pub enum R2MetadataError {
+    InvalidExpiry,
+}
+
+/// Storage class stored with the object. Local buckets with an empty storage
+/// class report `Standard`.
+@derive(Copy, std.Json)
+pub enum R2StorageClass {
+    Standard,
+    InfrequentAccess,
+}
+
+/// Which metadata a listing requests. Empty metadata on a listing can mean it
+/// was omitted rather than absent.
+@derive(Copy)
+pub enum R2Include {
+    HttpMetadata,
+    CustomMetadata,
+    Both,
+}
+
+/// One optional hashing algorithm for a `put`; the checksum is lowercase hex.
+pub enum R2Checksum {
+    Md5(str),
+    Sha1(str),
+    Sha256(str),
+    Sha384(str),
+    Sha512(str),
+}
+
+/// Write payload. `Empty` writes an empty body, `Text` stores UTF-8 text,
+/// `Bytes` preserves raw bytes, and `Stream` transfers a live body with a known
+/// length. Give `Stream` an untouched `req.stream()` with `Content-Length` or a
+/// transform whose exact output size is declared with `source.with_length(n)`;
+/// unknown-length input is not spooled.
+pub enum R2Data {
+    Empty,
+    Text(str),
+    Bytes(Vec<u8>),
+    Stream(web_sys.ReadableStream),
+}
+
+/// Conditional request constraints. Dates are Unix epoch milliseconds. Pass
+/// the unquoted `R2Object.etag` (not `http_etag`) to the ETag fields.
+pub struct R2Conditional {
+    pub etag_matches: Option<str> = .None,
+    pub etag_does_not_match: Option<str> = .None,
+    pub uploaded_before_ms: Option<i64> = .None,
+    pub uploaded_after_ms: Option<i64> = .None,
+    pub seconds_granularity: bool = false,
+}
+
+/// HTTP metadata stored with an object. `cache_expiry_ms` is epoch
+/// milliseconds and the wire names are Cloudflare's camelCase fields.
+@derive(std.Json)
+pub struct R2HttpMetadata {
+    @std.Json(rename: "contentType") pub content_type: Option<str> = .None,
+    @std.Json(rename: "contentLanguage") pub content_language: Option<str> = .None,
+    @std.Json(rename: "contentDisposition") pub content_disposition: Option<str> = .None,
+    @std.Json(rename: "contentEncoding") pub content_encoding: Option<str> = .None,
+    @std.Json(rename: "cacheControl") pub cache_control: Option<str> = .None,
+    @std.Json(rename: "cacheExpiry") pub cache_expiry_ms: Option<i64> = .None,
+}
+
+/// Returned checksums as lowercase hex strings; absent algorithms are `.None`.
+@derive(std.Json)
+pub struct R2Checksums {
+    pub md5: Option<str> = .None,
+    pub sha1: Option<str> = .None,
+    pub sha256: Option<str> = .None,
+    pub sha384: Option<str> = .None,
+    pub sha512: Option<str> = .None,
+}
+
+/// A byte range request or the range echoed on a ranged object. Zero-length
+/// and zero-suffix requests return `.Error(.Range)` before contacting R2. On a
+/// result, `R2Object.size` is the full object size while `range` describes the
+/// slice actually returned.
+@derive(Copy, std.Json)
+pub struct R2Range {
+    pub offset: Option<u64> = .None,
+    pub length: Option<u64> = .None,
+    pub suffix: Option<u64> = .None,
+}
+
+/// Request `length` bytes starting at `offset`.
+pub fn R2Range.offset_length(offset: u64, length: u64) -> R2Range {
+    R2Range { offset: .Some(offset), length: .Some(length) }
+}
+
+/// Request from `offset` through the end of the object.
+pub fn R2Range.offset_to_end(offset: u64) -> R2Range {
+    R2Range { offset: .Some(offset) }
+}
+
+/// Request the first `length` bytes.
+pub fn R2Range.prefix(length: u64) -> R2Range {
+    R2Range { length: .Some(length) }
+}
+
+/// Request the final `suffix` bytes.
+pub fn R2Range.suffix(suffix: u64) -> R2Range {
+    R2Range { suffix: .Some(suffix) }
+}
+
+/// Options for `R2.get`: conditional constraints, a byte range, or both.
+pub struct R2GetOptions {
+    pub only_if: Option<R2Conditional> = .None,
+    pub range: Option<R2Range> = .None,
+}
+
+/// Options for `R2.put`: conditions, stored HTTP and custom metadata, one
+/// checksum digest and storage class.
+pub struct R2PutOptions {
+    pub only_if: Option<R2Conditional> = .None,
+    pub http_metadata: Option<R2HttpMetadata> = .None,
+    pub custom_metadata: Option<Map<str, str>> = .None,
+    pub checksum: Option<R2Checksum> = .None,
+    pub storage_class: Option<R2StorageClass> = .None,
+}
+
+/// Options for `R2.list`. A `delimiter` groups keys into `delimited_prefixes`;
+/// pass `page.cursor` back unchanged while `page.truncated`. Request metadata
+/// with `include`; empty metadata on a listing can mean it was omitted.
+pub struct R2ListOptions {
+    pub limit: Option<u32> = .None,
+    pub prefix: Option<str> = .None,
+    pub cursor: Option<str> = .None,
+    pub delimiter: Option<str> = .None,
+    pub start_after: Option<str> = .None,
+    pub include: Option<R2Include> = .None,
+}
+
+/// Metadata and storage class applied when a multipart upload is created.
+pub struct R2MultipartOptions {
+    pub http_metadata: Option<R2HttpMetadata> = .None,
+    pub custom_metadata: Option<Map<str, str>> = .None,
+    pub storage_class: Option<R2StorageClass> = .None,
+}
+
+/// Metadata for one stored object. `size` is the full object size; `range` is
+/// the slice actually returned on a range read. `etag` is unquoted (use it in
+/// `R2Conditional`); `http_etag` is the quoted HTTP value. `uploaded_ms` is
+/// Unix epoch milliseconds.
+@derive(std.Json)
+pub struct R2Object {
+    pub key: str,
+    pub version: str,
+    pub size: u64,
+    pub etag: str,
+    @std.Json(rename: "httpEtag") pub http_etag: str,
+    pub checksums: R2Checksums,
+    @std.Json(rename: "uploaded") pub uploaded_ms: i64,
+    @std.Json(rename: "httpMetadata") pub http_metadata: R2HttpMetadata,
+    @std.Json(rename: "customMetadata") pub custom_metadata: Map<str, str>,
+    pub range: Option<R2Range> = .None,
+    @std.Json(rename: "storageClass") pub storage_class: R2StorageClass,
+}
+
+/// One listing page. Pass `cursor` back unchanged while `truncated` is true;
+/// `delimited_prefixes` holds grouped prefixes when a `delimiter` was used.
+@derive(std.Json)
+pub struct R2Page {
+    pub objects: Vec<R2Object>,
+    @std.Json(rename: "delimitedPrefixes") pub delimited_prefixes: Vec<str>,
+    pub truncated: bool,
+    pub cursor: Option<str> = .None,
+}
+
+priv fn r2_two_digits(value: u8) -> str {
+    if value < 10 { "0${value}" } else { "${value}" }
+}
+
+priv fn r2_year_digits(year: i32) -> str {
+    if year < 10 { "000${year}" }
+    else if year < 100 { "00${year}" }
+    else if year < 1000 { "0${year}" }
+    else { "${year}" }
+}
+
+priv fn r2_http_date(ms: i64) -> str fails { R2MetadataError } {
+    let seconds = std.i64.div_floor(ms, 1000)
+    let days = std.i64.div_floor(seconds, 86400)
+    let time_of_day = seconds - days * 86400
+    let date = std.time.civil_from_days(days)
+    if date.year < 0 || date.year > 9999 { fail .InvalidExpiry }
+    let hour = (time_of_day / 3600).to_u8()
+    let minute = ((time_of_day % 3600) / 60).to_u8()
+    let second = (time_of_day % 60).to_u8()
+    let day: u8 = date.day
+    let weekday = std.time.weekday_short(std.time.weekday(date))
+    let month = std.time.month_short(date.month)
+    "${weekday}, ${r2_two_digits(day)} ${month} ${r2_year_digits(date.year)} ${r2_two_digits(hour)}:${r2_two_digits(minute)}:${r2_two_digits(second)} GMT"
+}
+
+/// Replay the six stored HTTP metadata fields onto response headers:
+/// `Content-Type`, `Content-Language`, `Content-Disposition`,
+/// `Content-Encoding`, `Cache-Control` and `Expires` (an IMF-fixdate from
+/// `cache_expiry_ms`). Fails before changing headers when `cache_expiry_ms`
+/// cannot be represented as a four-digit-year HTTP date. `ETag` is separate:
+/// use `R2Object.http_etag`.
+pub fn R2HttpMetadata.write_headers(
+    metadata: R2HttpMetadata,
+    mut headers: web_sys.Headers,
+) -> () fails { web_sys.HeaderError, R2MetadataError } {
+    let expires: Option<str> = .None
+    if metadata.cache_expiry_ms is .Some(value) {
+        expires = .Some(r2_http_date(value)?)
+    }
+    if metadata.content_type is .Some(value) { headers.set("Content-Type", value)? }
+    if metadata.content_language is .Some(value) { headers.set("Content-Language", value)? }
+    if metadata.content_disposition is .Some(value) { headers.set("Content-Disposition", value)? }
+    if metadata.content_encoding is .Some(value) { headers.set("Content-Encoding", value)? }
+    if metadata.cache_control is .Some(value) { headers.set("Cache-Control", value)? }
+    if expires is .Some(value) { headers.set("Expires", value)? }
+}
+
+/// Replay an object's stored HTTP metadata onto response headers. `ETag` is
+/// intentionally not written; set it from `http_etag` so the quoted form and
+/// range/conditional decisions remain explicit.
+pub fn R2Object.write_http_metadata(
+    object: R2Object,
+    mut headers: web_sys.Headers,
+) -> () fails { web_sys.HeaderError, R2MetadataError } {
+    object.http_metadata.write_headers(mut headers)?
+}
+
+/// Receipt from one uploaded part. Multipart ETags are opaque; keep the
+/// returned part number and ETag together for completion.
+@derive(std.Json)
+pub struct R2Part {
+    @std.Json(rename: "partNumber") pub part_number: u32,
+    pub etag: str,
+}
+
+/// An opaque multipart upload handle. Resuming one makes no storage request;
+/// the first operation on a resumed handle checks the upload at R2. Persist the
+/// key, upload ID and completed part descriptors across requests, and abort
+/// abandoned uploads explicitly.
+pub struct R2Multipart {
+    priv target: BindingRef,
+    priv key: str,
+    priv upload_id: str,
+}
+
+/// The object key this multipart upload targets.
+pub fn R2Multipart.key(upload: R2Multipart) -> str {
+    upload.key.clone()
+}
+
+/// The opaque upload identifier.
+pub fn R2Multipart.upload_id(upload: R2Multipart) -> str {
+    upload.upload_id.clone()
+}
+
+/// A streaming object body. The object metadata describes the full object,
+/// including the `range` actually returned when a range was requested. An
+/// empty object has a stream that ends immediately; a missing object has no
+/// stream. Move the stream into a response body or a reader operation; a
+/// discarded download is cancelled on invocation exit.
+pub struct R2Body {
+    pub object: R2Object,
+    pub stream: web_sys.ReadableStream,
+}
+
+/// Outcome of a staged R2 operation.
+pub enum R2Result {
+    /// The requested object was absent; a missing object has no body stream.
+    Missing,
+    /// A conditional request failed; carries the current object metadata.
+    PreconditionFailed(R2Object),
+    /// A conditional put did not store the object.
+    NotStored,
+    /// Head result with object metadata only.
+    Found(R2Object),
+    /// Get result with a streaming body.
+    Body(R2Body),
+    /// Put or multipart completion succeeded.
+    Stored(R2Object),
+    /// Delete succeeded, including for absent keys.
+    Deleted,
+    /// One list page.
+    Page(R2Page),
+    /// Created multipart upload handle.
+    Upload(R2Multipart),
+    /// Uploaded part receipt.
+    Part(R2Part),
+    /// Multipart upload aborted.
+    Aborted,
+    /// A category rather than raw exceptions.
+    Error(R2Error),
+}
+
+priv fn r2_storage_class_json(value: R2StorageClass) -> str {
+    match value {
+        .Standard => "\"Standard\""
+        .InfrequentAccess => "\"InfrequentAccess\""
+    }
+}
+
+priv fn r2_include_json(include: R2Include) -> str {
+    match include {
+        .HttpMetadata => "[\"httpMetadata\"]"
+        .CustomMetadata => "[\"customMetadata\"]"
+        .Both => "[\"httpMetadata\",\"customMetadata\"]"
+    }
+}
+
+priv fn r2_conditional_json(condition: R2Conditional) -> str {
+    let out = "{"
+    let first = true
+    if condition.etag_matches is .Some(value) {
+        out.push("\"etagMatches\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if condition.etag_does_not_match is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"etagDoesNotMatch\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if condition.uploaded_before_ms is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"uploadedBefore\":${value}")
+        first = false
+    }
+    if condition.uploaded_after_ms is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"uploadedAfter\":${value}")
+        first = false
+    }
+    if condition.seconds_granularity {
+        if !first { out.push(",") }
+        out.push("\"secondsGranularity\":true")
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_range_json(range: R2Range) -> str {
+    let out = "{"
+    let first = true
+    if range.offset is .Some(value) {
+        out.push("\"offset\":${value}")
+        first = false
+    }
+    if range.length is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"length\":${value}")
+        first = false
+    }
+    if range.suffix is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"suffix\":${value}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_http_metadata_json(metadata: R2HttpMetadata) -> str {
+    let out = "{"
+    let first = true
+    if metadata.content_type is .Some(value) {
+        out.push("\"contentType\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if metadata.content_language is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"contentLanguage\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if metadata.content_disposition is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"contentDisposition\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if metadata.content_encoding is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"contentEncoding\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if metadata.cache_control is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"cacheControl\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if metadata.cache_expiry_ms is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"cacheExpiry\":${value}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_custom_metadata_json(metadata: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for key in metadata.keys_view() {
+        if metadata.lookup(key) is .Some(value) {
+            if !first { out.push(",") }
+            out.push(std.json.encode(key))
+            out.push(":")
+            out.push(std.json.encode(value))
+            first = false
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_get_options(options: R2GetOptions) -> str {
+    let out = "{"
+    let first = true
+    if options.only_if is .Some(condition) {
+        out.push("\"onlyIf\":")
+        out.push(r2_conditional_json(condition))
+        first = false
+    }
+    if options.range is .Some(range) {
+        if !first { out.push(",") }
+        out.push("\"range\":")
+        out.push(r2_range_json(range))
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_checksum_options(mut out: str, first: bool, checksum: Option<R2Checksum>) -> bool {
+    let .Some(value) = checksum else { return first }
+    if !first { out.push(",") }
+    match value {
+        .Md5(hex) => {
+            out.push("\"md5\":")
+            out.push(std.json.encode(hex))
+        },
+        .Sha1(hex) => {
+            out.push("\"sha1\":")
+            out.push(std.json.encode(hex))
+        },
+        .Sha256(hex) => {
+            out.push("\"sha256\":")
+            out.push(std.json.encode(hex))
+        },
+        .Sha384(hex) => {
+            out.push("\"sha384\":")
+            out.push(std.json.encode(hex))
+        },
+        .Sha512(hex) => {
+            out.push("\"sha512\":")
+            out.push(std.json.encode(hex))
+        },
+    }
+    false
+}
+
+priv fn r2_put_options(options: R2PutOptions) -> str {
+    let out = "{"
+    let first = true
+    if options.only_if is .Some(condition) {
+        out.push("\"onlyIf\":")
+        out.push(r2_conditional_json(condition))
+        first = false
+    }
+    if options.http_metadata is .Some(metadata) {
+        if !first { out.push(",") }
+        out.push("\"httpMetadata\":")
+        out.push(r2_http_metadata_json(metadata))
+        first = false
+    }
+    if options.custom_metadata is .Some(metadata) {
+        if !first { out.push(",") }
+        out.push("\"customMetadata\":")
+        out.push(r2_custom_metadata_json(metadata))
+        first = false
+    }
+    first = r2_checksum_options(mut out, first, options.checksum)
+    if options.storage_class is .Some(storage) {
+        if !first { out.push(",") }
+        out.push("\"storageClass\":")
+        out.push(r2_storage_class_json(storage))
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_multipart_options(options: R2MultipartOptions) -> str {
+    let out = "{"
+    let first = true
+    if options.http_metadata is .Some(metadata) {
+        out.push("\"httpMetadata\":")
+        out.push(r2_http_metadata_json(metadata))
+        first = false
+    }
+    if options.custom_metadata is .Some(metadata) {
+        if !first { out.push(",") }
+        out.push("\"customMetadata\":")
+        out.push(r2_custom_metadata_json(metadata))
+        first = false
+    }
+    if options.storage_class is .Some(storage) {
+        if !first { out.push(",") }
+        out.push("\"storageClass\":")
+        out.push(r2_storage_class_json(storage))
+    }
+    out.push("}")
+    out
+}
+
+priv fn r2_list_options(options: R2ListOptions) -> str {
+    let out = "{"
+    let first = true
+    if options.limit is .Some(value) {
+        out.push("\"limit\":${value}")
+        first = false
+    }
+    if options.prefix is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"prefix\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if options.cursor is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"cursor\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if options.delimiter is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"delimiter\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if options.start_after is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"startAfter\":")
+        out.push(std.json.encode(value))
+        first = false
+    }
+    if options.include is .Some(include) {
+        if !first { out.push(",") }
+        out.push("\"include\":")
+        out.push(r2_include_json(include))
+    }
+    out.push("}")
+    out
+}
+
+/// Retrieve object metadata only. Resumes with `.Found(object)` or `.Missing`.
+pub fn R2.head(bucket: R2, key: str) -> R2Operation {
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "head",
+        key: key.clone(),
+        options: "{}",
+    }
+}
+
+/// Retrieve an object body as a streaming descriptor. Supports `R2GetOptions`
+/// conditions and ranges; resumes with `.Body(body)`,
+/// `.PreconditionFailed(object)` carrying the current metadata, or `.Missing`.
+pub fn R2.get(bucket: R2, key: str, options: R2GetOptions = R2GetOptions {}) -> R2Operation {
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "get",
+        key: key.clone(),
+        options: r2_get_options(options),
+    }
+}
+
+/// Store a payload. Resumes with `.Stored(object)` or `.NotStored` when a
+/// condition failed.
+pub fn R2.put(
+    bucket: R2,
+    key: str,
+    move data: R2Data,
+    options: R2PutOptions = R2PutOptions {},
+) -> R2Operation {
+    let bytes: Option<Vec<u8>> = .None
+    let stream: Option<web_sys.ReadableStream> = .None
+    match move data {
+        .Empty => (),
+        .Text(text) => { bytes = .Some(std.bytes.of_str(text)) },
+        .Bytes(content) => { bytes = .Some(move content) },
+        .Stream(source) => { stream = .Some(move source) },
+    }
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "put",
+        key: key.clone(),
+        options: r2_put_options(options),
+        bytes: move bytes,
+        stream: move stream,
+    }
+}
+
+/// Store one UTF-8 text value.
+pub fn R2.put_text(
+    bucket: R2,
+    key: str,
+    value: str,
+    options: R2PutOptions = R2PutOptions {},
+) -> R2Operation {
+    R2.put(bucket, key, .Text(value.clone()), options)
+}
+
+/// Store one binary value.
+pub fn R2.put_bytes(
+    bucket: R2,
+    key: str,
+    move value: Vec<u8>,
+    options: R2PutOptions = R2PutOptions {},
+) -> R2Operation {
+    R2.put(bucket, key, .Bytes(move value), options)
+}
+
+/// Encode a typed value as JSON and store it.
+pub fn R2.put_json<T: std.Json>(
+    bucket: R2,
+    key: str,
+    value: T,
+    options: R2PutOptions = R2PutOptions {},
+) -> R2Operation {
+    let text = std.json.encode(value)
+    R2.put(bucket, key, .Text(move text), options)
+}
+
+/// Store a live stream. Give an untouched `req.stream()` with a known
+/// `Content-Length`; declare a transform's exact output length with
+/// `source.with_length(n)`. Workerd enforces the declared count during transfer
+/// and unknown-length input is not spooled.
+pub fn R2.put_stream(
+    bucket: R2,
+    key: str,
+    move source: web_sys.ReadableStream,
+    options: R2PutOptions = R2PutOptions {},
+) -> R2Operation {
+    R2.put(bucket, key, .Stream(move source), options)
+}
+
+/// Delete one object. The host receives a JSON array even for one key; resumes
+/// with `.Deleted` even for an absent key.
+pub fn R2.delete(bucket: R2, key: str) -> R2Operation {
+    let keys: Vec<str> = [key.clone()]
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "delete",
+        key: std.json.encode(keys),
+        options: "{}",
+    }
+}
+
+/// Delete 1–1,000 keys in one operation. Each key must be nonempty and at most
+/// 1,024 UTF-8 bytes; absent keys still count as deleted. Invalid counts,
+/// duplicates or formats return `.Error(.Invalid)`.
+pub fn R2.delete_many(bucket: R2, keys: Vec<str>) -> R2Operation {
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "delete",
+        key: std.json.encode(keys),
+        options: "{}",
+    }
+}
+
+/// List objects with optional prefix, cursor, delimiter, grouping and metadata.
+/// Resumes with `.Page(page)`; pass `page.cursor` back unchanged while
+/// `page.truncated`.
+pub fn R2.list(bucket: R2, options: R2ListOptions = R2ListOptions {}) -> R2Operation {
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "list",
+        key: "",
+        options: r2_list_options(options),
+    }
+}
+
+/// Start a multipart upload. Resumes with `.Upload(multipart)`.
+pub fn R2.create_multipart_upload(
+    bucket: R2,
+    key: str,
+    options: R2MultipartOptions = R2MultipartOptions {},
+) -> R2Operation {
+    R2Operation {
+        target: bucket.target.clone(),
+        kind: "createMultipartUpload",
+        key: key.clone(),
+        options: r2_multipart_options(options),
+    }
+}
+
+/// Reconstruct a multipart upload handle without contacting the bucket.
+pub fn R2.resume_multipart_upload(bucket: R2, key: str, upload_id: str) -> R2Multipart {
+    R2Multipart {
+        target: bucket.target.clone(),
+        key: key.clone(),
+        upload_id: upload_id.clone(),
+    }
+}
+
+/// Upload one part (1..=10000). Use ascending part numbers from 1 through
+/// 10,000, with equal-sized parts of at least 5 MiB except for the final part.
+/// Resumes with `.Part(part)`.
+pub fn R2Multipart.upload_part(upload: R2Multipart, part_number: u32, move data: R2Data) -> R2Operation {
+    let bytes: Option<Vec<u8>> = .None
+    let stream: Option<web_sys.ReadableStream> = .None
+    match move data {
+        .Empty => (),
+        .Text(text) => { bytes = .Some(std.bytes.of_str(text)) },
+        .Bytes(content) => { bytes = .Some(move content) },
+        .Stream(source) => { stream = .Some(move source) },
+    }
+    let options = "{\"uploadId\":${std.json.encode(upload.upload_id)},\"partNumber\":${part_number}}"
+    R2Operation {
+        target: upload.target.clone(),
+        kind: "uploadPart",
+        key: upload.key.clone(),
+        options: move options,
+        bytes: move bytes,
+        stream: move stream,
+    }
+}
+
+/// Complete a multipart upload from 1–10,000 uploaded part receipts with unique
+/// part numbers from 1 to 10,000 and nonempty ETags. Resumes with
+/// `.Stored(object)`.
+pub fn R2Multipart.complete(upload: R2Multipart, parts: Vec<R2Part>) -> R2Operation {
+    let options = "{\"uploadId\":${std.json.encode(upload.upload_id)},\"parts\":${std.json.encode(parts)}}"
+    R2Operation {
+        target: upload.target.clone(),
+        kind: "complete",
+        key: upload.key.clone(),
+        options: move options,
+    }
+}
+
+/// Abort a multipart upload. Resumes with `.Aborted`.
+pub fn R2Multipart.abort(upload: R2Multipart) -> R2Operation {
+    let options = "{\"uploadId\":${std.json.encode(upload.upload_id)}}"
+    R2Operation {
+        target: upload.target.clone(),
+        kind: "abort",
+        key: upload.key.clone(),
+        options: move options,
+    }
+}

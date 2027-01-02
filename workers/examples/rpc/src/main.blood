@@ -1,0 +1,165 @@
+namespace rpc_demo
+
+priv const I32_MIN: i64 = -2147483648
+priv const I32_MAX: i64 = 2147483647
+priv const DOUBLE_MIN: i64 = -1073741824
+priv const DOUBLE_MAX: i64 = 1073741823
+
+@derive(std.Json)
+priv struct Health {
+    ok: bool,
+    service: str,
+}
+
+@derive(std.Json)
+priv struct CapReply {
+    seed: str,
+    call: str,
+    disposed: bool,
+    stale: str,
+}
+
+@derive(std.Json)
+pub struct State {
+    pub action: str = "",
+    pub seed: str = "",
+    pub arg: str = "",
+    pub phase: str = "",
+    pub result: str = "",
+    pub cap: Option<worker.RpcCapability> = .None,
+}
+
+priv fn plain(status: u16, message: str) -> worker.Response {
+    worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn error(status: u16, message: str) -> worker.Step<State> {
+    .Reply(plain(status, message))
+}
+
+priv fn json_step<T: std.Json>(value: T) -> worker.Step<State> {
+    let response = worker.Response.json(value) ?? plain(500, "Response error")
+    .Reply(move response)
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn rpc_error(err: worker.RpcError) -> worker.Step<State> {
+    match err {
+        .Remote => error(502, "Remote RPC error"),
+        .Invalid => error(400, "Invalid RPC request"),
+        .Expired => error(410, "Expired RPC capability"),
+        .MissingBinding => error(500, "Missing RPC binding"),
+        .LimitExceeded => error(413, "RPC limit exceeded"),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return error(400, "Invalid URL") }
+    if req.inner.method != "GET" { return error(405, "Method not allowed") }
+    match url.pathname() {
+        "/health" => json_step(Health { ok: true, service: "rpc_demo" }),
+        "/echo" => {
+            let .Some(value) = url.params.get("value") else { return error(400, "Missing value") }
+            rpc_API_echo(env, value.clone(), State { action: "echo", arg: value, phase: "reply" })
+        },
+        "/double" => {
+            let .Some(raw) = url.params.get("value") else { return error(400, "Missing value") }
+            let value = std.num.parse_i64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return error(400, "Invalid integer"),
+            }
+            if value < I32_MIN || value > I32_MAX { return error(400, "Integer out of i32 range") }
+            if value < DOUBLE_MIN || value > DOUBLE_MAX { return error(400, "Double result out of i32 range") }
+            rpc_API_double(env, value.to_i32(), State { action: "double", phase: "reply" })
+        },
+        "/fail" => {
+            let value: str = url.params.get("value") ?? "fail"
+            rpc_API_reject(env, value, State { action: "fail", phase: "reply" })
+        },
+        "/cap" => {
+            let seed: str = url.params.get("value") ?? "seed"
+            let arg: str = url.params.get("arg") ?? "ping"
+            rpc_API_open(env, seed.clone(), State {
+                action: "cap", seed: seed, arg: arg, phase: "open",
+            })
+        },
+        _ => error(404, "Not found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.RpcEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Text(text) => {
+            if state.action == "echo" {
+                return .Reply(worker.Response.new(.Text(text)) ?? plain(500, "Response error"))
+            }
+            if state.action == "cap" && state.phase == "call" {
+                let .Some(cap) = state.cap.clone() else {
+                    return error(500, "Missing capability state")
+                }
+                let next = State {
+                    action: "cap",
+                    seed: state.seed.clone(),
+                    arg: state.arg.clone(),
+                    phase: "dispose",
+                    result: text.clone(),
+                    cap: .Some(cap.clone()),
+                }
+                return cap.dispose(next)
+            }
+            error(502, "Unexpected RPC text result")
+        },
+        .Int(value) => {
+            if state.action == "double" {
+                return .Reply(worker.Response.new(.Text("$value")) ?? plain(500, "Response error"))
+            }
+            error(502, "Unexpected RPC integer result")
+        },
+        .Capability(cap) => {
+            if state.action == "cap" && state.phase == "open" {
+                let next = State {
+                    action: "cap",
+                    seed: state.seed.clone(),
+                    arg: state.arg.clone(),
+                    phase: "call",
+                    result: state.result.clone(),
+                    cap: .Some(cap.clone()),
+                }
+                return cap.call(state.arg.clone(), next)
+            }
+            error(502, "Unexpected RPC capability")
+        },
+        .Disposed => {
+            if state.action == "cap" && state.phase == "dispose" {
+                let .Some(cap) = state.cap.clone() else {
+                    return error(500, "Missing capability state")
+                }
+                let next = State {
+                    action: "cap",
+                    seed: state.seed.clone(),
+                    arg: state.arg.clone(),
+                    phase: "stale",
+                    result: state.result.clone(),
+                    cap: state.cap.clone(),
+                }
+                return cap.call(state.arg.clone(), next)
+            }
+            error(502, "Unexpected RPC disposal")
+        },
+        .Error(err) => {
+            if state.action == "cap" && state.phase == "stale" && err is .Expired {
+                return json_step(CapReply {
+                    seed: state.seed.clone(),
+                    call: state.result.clone(),
+                    disposed: true,
+                    stale: "expired",
+                })
+            }
+            rpc_error(err)
+        },
+        .Bool(_) => error(502, "Unexpected RPC boolean result"),
+        .Other => error(502, "Unsupported RPC result"),
+    }
+}

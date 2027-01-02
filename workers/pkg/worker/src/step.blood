@@ -1,0 +1,188 @@
+namespace worker
+
+/// One synchronous turn. S must implement std.Json and encode to at most 64 KiB.
+pub enum Step<S> {
+    /// Resolve a non-HTTP invocation. Undecided Queue messages are acknowledged.
+    Done,
+    /// Reject the invocation. Explicit delivery decisions still stand.
+    Fail,
+    Reply(Response),
+    Pending(Pending<S>),
+    StoreAndReply(CacheWrite),
+    /// Return a JSON value from a Workflow step without an HTTP reply.
+    Value(str),
+    /// Fail a Workflow step retryably. The platform applies the step's retry config.
+    Retry(str),
+    /// Fail a Workflow step immediately; the platform marks the instance errored.
+    Fatal(str),
+}
+
+pub struct Pending<S> {
+    pub operation: Operation,
+    pub state: S,
+}
+
+pub enum Operation {
+    Rpc(RpcOperation),
+    SendEmail(SendEmailOperation),
+    Ai(AiOperation),
+    RateLimit(RateLimitOperation),
+    Email(EmailOperation),
+    Queue(QueueOperation),
+    QueueMetrics(QueueMetricsOperation),
+    Workflow(WorkflowOperation),
+    Cache(CacheOperation),
+    Fetch(Request),
+    BoundFetch(BoundFetch),
+    /// Opaque storage envelope. The resume event identifies the family.
+    Kv(KvOperation),
+    Stream(StreamOperation),
+}
+
+pub fn Step.Workflow<S>(move op: WorkflowOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Workflow(move op), state: move state })
+}
+
+pub fn Step.SendEmail<S>(move op: SendEmailOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .SendEmail(move op), state: move state })
+}
+
+/// Stage one closed AI or Vectorize subcommand on the shared step family.
+pub fn Step.Ai<S>(move op: AiOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Ai(move op), state: move state })
+}
+
+pub fn Step.Email<S>(move op: EmailOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Email(move op), state: move state })
+}
+
+pub fn Step.RateLimit<S>(move op: RateLimitOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .RateLimit(move op), state: move state })
+}
+
+pub fn Step.Queue<S>(move op: QueueOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Queue(move op), state: move state })
+}
+
+pub fn Step.QueueMetrics<S>(move op: QueueMetricsOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .QueueMetrics(move op), state: move state })
+}
+
+/// Producer continuations can also issue any earlier resource operation.
+pub enum QueueEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+}
+
+/// Opt in to Queue metrics without changing exhaustive matches on earlier events.
+pub enum QueueMetricsEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+    RateLimit(RateLimitResult),
+    SendEmail(SendEmailResult),
+    QueueMetrics(QueueMetricsResult),
+}
+
+pub struct CacheWrite {
+    pub cache: Cache,
+    pub key: CacheKey,
+    pub response: Response,
+}
+
+pub fn Step.Cache<S>(move op: CacheOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Cache(move op), state: move state })
+}
+
+pub fn Step.Kv<S>(move op: KvOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Kv(move op), state: move state })
+}
+
+pub fn Step.R2<S>(move op: R2Operation, move state: S) -> Step<S> {
+    .Kv(KvOperation { request: .Bucket(move op) }, move state)
+}
+
+pub fn Step.D1<S>(move op: D1Operation, move state: S) -> Step<S> {
+    .Kv(KvOperation { request: .Database(move op) }, move state)
+}
+
+pub fn Step.Stream<S>(move op: StreamOperation, move state: S) -> Step<S> {
+    .Pending(Pending { operation: .Stream(move op), state: move state })
+}
+
+/// HTTP statuses resume as `Fetched` with immutable headers; transport errors
+/// resume as `Failed`. Local controller changes after this call cannot cross the wait.
+pub fn Step.Fetch<S>(move request: Request, move state: S) -> Step<S> {
+    // Snapshot before the handler's deferred controller.close() runs. Live
+    // invocation-owned sources survive through command serialization.
+    request.inner.signal = request.inner.signal.for_host()
+    .Pending(Pending { operation: .Fetch(move request), state: move state })
+}
+
+/// Best-effort cache write followed by the same reply, without serializing its body as state.
+/// Requires an unused buffered response. Waits for the write, ignores storage
+/// errors and skips the write when the operation budget is exhausted.
+pub fn Step.Store<S>(cache: Cache, key: str, move response: Response) -> Step<S> {
+    .StoreAndReply(CacheWrite { cache: cache.clone(), key: key.cache_key(), response: move response })
+}
+
+pub enum Event {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+}
+
+/// Opt in to binding results without changing exhaustive matches on Event.
+pub enum ResourceEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+}
+
+/// Opt in to R2 without adding cases to existing KV continuations.
+pub enum R2Event {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+}
+
+/// Database handlers can also use earlier storage families in the same invocation.
+pub enum D1Event {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+}
+
+pub enum FetchError {
+    Invalid(str),
+    Network(str),
+    Aborted,
+    Timeout,
+    BodyUsed,
+    UnsupportedStream,
+    LimitExceeded,
+}

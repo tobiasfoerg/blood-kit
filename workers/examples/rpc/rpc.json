@@ -1,0 +1,6 @@
+[
+  { "binding": "API", "method": "echo", "input": "str", "output": "str" },
+  { "binding": "API", "method": "double", "input": "i32", "output": "i32" },
+  { "binding": "API", "method": "reject", "input": "str", "output": "str" },
+  { "binding": "API", "method": "open", "input": "str", "output": "capability" }
+]

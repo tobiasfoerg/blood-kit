@@ -1,0 +1,12 @@
+@export("worker_TRIGGER")
+pub fn on_TRIGGER(input: [u8], metadata: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer STORAGE_PROVIDER } {
+        let step = worker.with_invocation<worker.Step<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            DECODE_PAYLOAD
+            APP.CALLBACK(ARGUMENT, env, ctx)
+        }
+        FINISH_DELIVERY
+    }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "worker_build"
+    src: "src"
+    entry: "worker_build.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

@@ -1,0 +1,116 @@
+namespace worker
+
+/// A Vectorize index binding scoped to the current invocation.
+pub struct Vectorize {
+    priv target: BindingRef,
+}
+
+pub fn Env.vectorize(env: Env, name: str) -> Vectorize {
+    Vectorize { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// One vector to upsert. `id` is 1-64 UTF-8 bytes, `values` are 1-1536 finite
+/// dimensions shared across a batch, `r#namespace` is empty or up to 64 bytes,
+/// and `metadata` is empty or flat JSON object text up to 10,240 bytes.
+@derive(std.Json)
+pub struct VectorizeVector {
+    pub id: str,
+    pub values: Vec<f64>,
+    pub r#namespace: str = "",
+    pub metadata: str = "",
+}
+
+/// Which metadata fields a query returns: none, indexed fields only, or all.
+@derive(Copy)
+pub enum VectorizeMetadataMode {
+    None,
+    Indexed,
+    All,
+}
+
+@derive(Copy)
+pub struct VectorizeUpsertOptions {
+    pub timeout_ms: u32 = 10000,
+}
+
+/// Bounded similarity query options. `filter` is empty or a flat JSON metadata
+/// filter object up to 4,096 bytes with at most 16 fields.
+pub struct VectorizeQueryOptions {
+    pub top_k: u32 = 5,
+    pub r#namespace: str = "",
+    pub return_values: bool = false,
+    pub return_metadata: VectorizeMetadataMode = .None,
+    pub filter: str = "",
+    pub timeout_ms: u32 = 10000,
+}
+
+@derive(Copy)
+pub struct VectorizeDeleteOptions {
+    pub timeout_ms: u32 = 10000,
+}
+
+pub struct VectorizeUpsertOperation {
+    priv invocation: u64,
+    priv binding: str,
+    priv vectors: Vec<VectorizeVector>,
+    priv timeout_ms: u32,
+}
+
+pub struct VectorizeQueryOperation {
+    priv invocation: u64,
+    priv binding: str,
+    priv vector: Vec<f64>,
+    priv top_k: u32,
+    priv r#namespace: str,
+    priv return_values: bool,
+    priv return_metadata: VectorizeMetadataMode,
+    priv filter: str,
+    priv timeout_ms: u32,
+}
+
+pub struct VectorizeDeleteOperation {
+    priv invocation: u64,
+    priv binding: str,
+    priv ids: Vec<str>,
+    priv timeout_ms: u32,
+}
+
+/// Stage one upsert. Return `.Ai(index.upsert(...), state)` and match
+/// `.Ai(result)` on `worker.AiEvent`.
+pub fn Vectorize.upsert(index: Vectorize, move vectors: Vec<VectorizeVector>,
+    options: VectorizeUpsertOptions = VectorizeUpsertOptions {}) -> AiOperation {
+    .Upsert(VectorizeUpsertOperation {
+        invocation: index.target.invocation,
+        binding: index.target.name.clone(),
+        vectors: move vectors,
+        timeout_ms: options.timeout_ms,
+    })
+}
+
+/// Stage one similarity query. `top_k` is 1-100, or at most 50 when
+/// `return_values` is set or `return_metadata` is `.All`.
+pub fn Vectorize.query(index: Vectorize, move vector: Vec<f64>,
+    options: VectorizeQueryOptions = VectorizeQueryOptions {}) -> AiOperation {
+    .Query(VectorizeQueryOperation {
+        invocation: index.target.invocation,
+        binding: index.target.name.clone(),
+        vector: move vector,
+        top_k: options.top_k,
+        r#namespace: options.r#namespace.clone(),
+        return_values: options.return_values,
+        return_metadata: options.return_metadata,
+        filter: options.filter.clone(),
+        timeout_ms: options.timeout_ms,
+    })
+}
+
+/// Stage one id removal (1-100 unique ids).
+pub fn Vectorize.delete_by_ids(index: Vectorize, move ids: Vec<str>,
+    options: VectorizeDeleteOptions = VectorizeDeleteOptions {}) -> AiOperation {
+    .Delete(VectorizeDeleteOperation {
+        invocation: index.target.invocation,
+        binding: index.target.name.clone(),
+        ids: move ids,
+        timeout_ms: options.timeout_ms,
+    })
+}

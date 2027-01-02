@@ -1,0 +1,103 @@
+// Only Cloudflare assigns span identities. No active native span is held in Wasm.
+priv shareable extern service StructuredOutput {
+    fn record(level: i32, bytes: [u8]) = "blood_log_record"
+    fn start(name: [u8], fields: [u8], mut ids: [u8]) -> i32 = "blood_span_start"
+    fn end(id: u64, failed: bool, fields: [u8]) = "blood_span_end"
+}
+
+priv fn trace_level_code(level: std.log.Level) -> i32 {
+    match level { .Trace => 0, .Debug => 1, .Info => 2, .Warn => 3, .Error => 4 }
+}
+
+priv fn trace_level_name(code: i32) -> str {
+    match code { 0 => "trace", 1 => "debug", 2 => "info", 3 => "warn", _ => "error" }
+}
+
+priv fn trace_push_trace_context(mut out: std.bytes.Bytes, id: std.log.TraceId) {
+    out.push_byte('"')
+    out.push_hex(id.hi(), 16, .Lower)
+    out.push_hex(id.lo(), 16, .Lower)
+    out.push_byte('"')
+}
+
+priv fn trace_push_span_id(mut out: std.bytes.Bytes, raw: u64) {
+    out.push_byte('"')
+    out.push_hex(raw, 16, .Lower)
+    out.push_byte('"')
+}
+
+priv fn trace_push_f64(mut out: std.bytes.Bytes, value: f64) {
+    let scratch: [u8; 64] = [0u8; 64]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, value)
+    out.push_bytes(scratch[0..at])
+}
+
+// Only explicit scalar std.Log fields are serialized. Non-finite floats become null.
+priv fn trace_push_fields(mut out: std.bytes.Bytes, fields: [std.log.Field]) {
+    out.push_byte('{')
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(',') }
+        let field = fields[i]
+        std.json.push_str(mut out, field.key())
+        out.push_byte(':')
+        match field {
+            .Str(_, v) => std.json.push_str(mut out, v),
+            .Int(_, v) => out.push_i64(v),
+            .Uint(_, v) => out.push_u64(v),
+            .Float(_, v) => trace_push_f64(mut out, v),
+            .Bool(_, v) => out.push_str(if v { "true" } else { "false" }),
+        }
+    }
+    out.push_byte('}')
+}
+
+priv layer Console: std.Log needs { StructuredOutput } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let code = trace_level_code(level)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"kind\":\"event\",\"level\":")
+        std.json.push_str(mut out, trace_level_name(code))
+        if ctx is .Some(c) {
+            out.push_str(",\"trace_id\":")
+            trace_push_trace_context(mut out, c.trace_id)
+            out.push_str(",\"span_id\":")
+            trace_push_span_id(mut out, c.span_id.as_u64())
+        }
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, msg)
+        if !target.is_empty() {
+            out.push_str(",\"target\":")
+            std.json.push_str(mut out, target)
+        }
+        if fields.len > 0 {
+            out.push_str(",\"fields\":")
+            trace_push_fields(mut out, fields)
+        }
+        out.push_byte('}')
+        StructuredOutput.record(code, out.view_of())
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>,
+        name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let ids: [u8; 24] = [0u8; 24]
+        let out = std.bytes.Bytes.new()
+        if fields.len > 0 { trace_push_fields(mut out, fields) }
+        if StructuredOutput.start(name, out.view_of(), mut ids) == 0 { return .None }
+        let reader = std.bytes.Reader.new(ids)
+        let hi = reader.u64_le()?
+        let lo = reader.u64_le()?
+        let trace_id = std.log.TraceId.from_u64s(hi, lo)?
+        let span_id = std.log.SpanId.from_u64(reader.u64_le()?)?
+        .Some(std.log.SpanOpen.new(std.log.SpanContext { trace_id, span_id, flags: 0 }, .None, 0))
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let (ctx, _, _) = std.log.SpanOpen.into_parts(move open)
+        let out = std.bytes.Bytes.new()
+        if fields.len > 0 { trace_push_fields(mut out, fields) }
+        StructuredOutput.end(ctx.span_id.as_u64(), status is .Error, out.view_of())
+    }
+}

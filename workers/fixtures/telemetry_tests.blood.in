@@ -1,0 +1,214 @@
+namespace telemetry_tests
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+    pub key: str,
+    pub delta: u32,
+}
+
+@derive(std.Json)
+priv struct VersionReply {
+    id: str,
+    tag: str,
+    timestamp: str,
+    context_version: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Response {
+    worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn step_reply(status: u16, text: str) -> worker.Step<State> {
+    .Reply(plain(status, text))
+}
+
+priv fn metadata_failure(err: worker.VersionMetadataError) -> worker.Response {
+    match err {
+        .MissingBinding => plain(404, "missing_binding"),
+        .WrongBinding => plain(409, "wrong_binding"),
+        .Invalid => plain(422, "invalid"),
+        .LimitExceeded => plain(413, "limit_exceeded"),
+        .Unavailable => plain(503, "unavailable"),
+    }
+}
+
+priv fn rate_failure(err: worker.RateLimitError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => step_reply(404, "missing_binding"),
+        .WrongBinding => step_reply(409, "wrong_binding"),
+        .Invalid => step_reply(400, "invalid"),
+        .LimitExceeded => step_reply(413, "limit_exceeded"),
+        .Scope => step_reply(409, "scope"),
+        .Unavailable => step_reply(503, "unavailable"),
+    }
+}
+
+priv fn analytics_failure(err: worker.AnalyticsError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => step_reply(404, "missing_binding"),
+        .WrongBinding => step_reply(409, "wrong_binding"),
+        .Invalid => step_reply(400, "invalid"),
+        .LimitExceeded => step_reply(413, "limit_exceeded"),
+        .Scope => step_reply(409, "scope"),
+        .Unavailable => step_reply(503, "unavailable"),
+    }
+}
+
+priv fn sample_point() -> worker.AnalyticsDataPoint {
+    worker.AnalyticsDataPoint {
+        blobs: ["alpha", "é"],
+        doubles: [1.5, -2.0],
+        indexes: ["index"],
+    }
+}
+
+priv fn write_point(env: worker.Env, point: worker.AnalyticsDataPoint) -> worker.Step<State>
+    needs { worker.Environment } {
+    match try env.ANALYTICS().write(point) {
+        .Ok(_) => step_reply(200, "written"),
+        .Err(err) => analytics_failure(err),
+    }
+}
+
+priv fn burst(env: worker.Env, count: u64) -> worker.Step<State> needs { worker.Environment } {
+    for _ in 0..count {
+        let point = worker.AnalyticsDataPoint { blobs: ["burst"], doubles: [1.0], indexes: ["burst"] }
+        match try env.ANALYTICS().write(point) {
+            .Ok(_) => (),
+            .Err(err) => return analytics_failure(err),
+        }
+    }
+    step_reply(200, "written")
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Environment } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return step_reply(400, "invalid_url")
+    }
+    let path = url.pathname()
+    match path {
+        "/metadata" => {
+            let meta = match try env.VERSION_METADATA().read() {
+                .Ok(value) => value,
+                .Err(err) => return .Reply(metadata_failure(err)),
+            }
+            let context_version = match try ctx.version<str>() {
+                .Ok(value) => value ?? "",
+                .Err(_) => "",
+            }
+            .Reply(worker.Response.json(VersionReply {
+                id: meta.id, tag: meta.tag, timestamp: meta.timestamp, context_version: context_version,
+            }) ?? plain(500, "response_error"))
+        },
+        "/metadata/wrong" => match try worker.Env.version_metadata(env, "ANALYTICS").read() {
+            .Ok(_) => step_reply(200, "read"),
+            .Err(err) => .Reply(metadata_failure(err)),
+        },
+        "/metadata/missing" => match try worker.Env.version_metadata(env, "NOT_DECLARED").read() {
+            .Ok(_) => step_reply(200, "read"),
+            .Err(err) => .Reply(metadata_failure(err)),
+        },
+        "/rate" | "/rate/wrong" | "/rate/missing" => {
+            let key = url.params.get("key") ?? "key"
+            let delta: u32 = 1
+            if url.params.get("delta") is .Some(raw) {
+                let n = std.num.parse_u64(raw) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return step_reply(400, "invalid_delta"),
+                }
+                if n > 0xffff_ffff { return step_reply(400, "invalid_delta") }
+                delta = n.to_u32()
+            }
+            let options = worker.RateLimitOptions { key, delta }
+            if path == "/rate/wrong" {
+                return .RateLimit(worker.Env.rate_limit(env, "ANALYTICS").limit(options), State { action: "rate", key: "", delta: 0 })
+            }
+            if path == "/rate/missing" {
+                return .RateLimit(worker.Env.rate_limit(env, "NOT_DECLARED").limit(options), State { action: "rate", key: "", delta: 0 })
+            }
+            .RateLimit(env.RATE_LIMITER().limit(options), State { action: "rate", key: "", delta: 0 })
+        },
+        "/rate/invalid" => {
+            let options = worker.RateLimitOptions { key: "invalid", delta: 0 }
+            .RateLimit(env.RATE_LIMITER().limit(options), State { action: "rate", key: "", delta: 0 })
+        },
+        "/rate/escaped" => {
+            let options = worker.RateLimitOptions { key: std.text.repeat("\u{0001}", 65536) }
+            .RateLimit(env.RATE_LIMITER().limit(options), State { action: "rate", key: "", delta: 0 })
+        },
+        "/rate/large-key" => {
+            let key = std.text.repeat("k", 65537)
+            let options = worker.RateLimitOptions { key: key, delta: 1 }
+            .RateLimit(env.RATE_LIMITER().limit(options), State { action: "rate", key: "", delta: 0 })
+        },
+        "/analytics" => write_point(env, sample_point()),
+        "/analytics/op" => {
+            let op = url.params.get("op") ?? "valid"
+            match op {
+                "empty" => write_point(env, worker.AnalyticsDataPoint {}),
+                "direct" => match try worker.Environment.write_analytics(env.ANALYTICS(), worker.AnalyticsDataPoint { indexes: ["a", "b"] }) {
+                    .Ok(_) => step_reply(200, "written"),
+                    .Err(err) => analytics_failure(err),
+                },
+                "blobs20" => {
+                    let blobs: Vec<str> = []
+                    for _ in 0..20 { blobs.push("b") }
+                    write_point(env, worker.AnalyticsDataPoint { blobs: blobs })
+                },
+                "blobs21" => {
+                    let blobs: Vec<str> = []
+                    for _ in 0..21 { blobs.push("b") }
+                    write_point(env, worker.AnalyticsDataPoint { blobs: blobs })
+                },
+                "doubles20" => {
+                    let doubles: Vec<f64> = []
+                    for _ in 0..20 { doubles.push(1.0) }
+                    write_point(env, worker.AnalyticsDataPoint { doubles: doubles })
+                },
+                "doubles21" => {
+                    let doubles: Vec<f64> = []
+                    for _ in 0..21 { doubles.push(1.0) }
+                    write_point(env, worker.AnalyticsDataPoint { doubles: doubles })
+                },
+                "indexes2" => write_point(env, worker.AnalyticsDataPoint { indexes: ["a", "b"] }),
+                "index96" => write_point(env, worker.AnalyticsDataPoint { indexes: [std.text.repeat("a", 96)] }),
+                "index97" => write_point(env, worker.AnalyticsDataPoint { indexes: [std.text.repeat("a", 97)] }),
+                "bytes16000" => write_point(env, worker.AnalyticsDataPoint { blobs: [std.text.repeat("a", 16000)] }),
+                "bytes16001" => write_point(env, worker.AnalyticsDataPoint { blobs: [std.text.repeat("a", 16001)] }),
+                "utf816000" => write_point(env, worker.AnalyticsDataPoint { blobs: [std.text.repeat("é", 8000)] }),
+                "utf816002" => write_point(env, worker.AnalyticsDataPoint { blobs: [std.text.repeat("é", 8001)] }),
+                "infinity" => write_point(env, worker.AnalyticsDataPoint { doubles: [std.f64.INFINITY] }),
+                "nan" => write_point(env, worker.AnalyticsDataPoint { doubles: [std.f64.NAN] }),
+                "burst250" => burst(env, 250),
+                "burst251" => burst(env, 251),
+                "wrong" => match try worker.Env.analytics_engine(env, "RATE_LIMITER").write(sample_point()) {
+                    .Ok(_) => step_reply(200, "written"),
+                    .Err(err) => analytics_failure(err),
+                },
+                "missing" => match try worker.Env.analytics_engine(env, "NOT_DECLARED").write(sample_point()) {
+                    .Ok(_) => step_reply(200, "written"),
+                    .Err(err) => analytics_failure(err),
+                },
+                _ => write_point(env, sample_point()),
+            }
+        },
+        _ => step_reply(404, "not_found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.RateLimitEvent, state: State, _ctx: worker.Context)
+    -> worker.Step<State> {
+    match move event {
+        .RateLimit(result) => match result {
+            .Allowed => step_reply(200, "allowed"),
+            .Denied => step_reply(429, "denied"),
+            .Error(err) => rate_failure(err),
+        },
+        _ => step_reply(500, "unexpected_event"),
+    }
+}

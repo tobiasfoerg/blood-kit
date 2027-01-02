@@ -1,0 +1,82 @@
+namespace worker
+
+/// A Workers Analytics Engine dataset binding. Writes are non-blocking and
+/// separate from `std.Log` diagnostic logs.
+pub struct AnalyticsEngine {
+    priv target: BindingRef,
+}
+
+pub fn Env.analytics_engine(env: Env, name: str) -> AnalyticsEngine {
+    AnalyticsEngine { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// One Analytics Engine data point. Limits follow the runtime: at most 20
+/// blobs, 20 finite doubles, 1 index of at most 96 UTF-8 bytes, and at most
+/// 16,000 cumulative UTF-8 blob bytes per point.
+pub struct AnalyticsDataPoint {
+    pub blobs: Vec<str> = [],
+    pub doubles: Vec<f64> = [],
+    pub indexes: Vec<str> = [],
+}
+
+@derive(Copy)
+pub enum AnalyticsError {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or has no writeDataPoint method.
+    WrongBinding,
+    /// A binding name or data point value was invalid.
+    Invalid,
+    /// A data point limit or the 250-write invocation limit was exceeded.
+    LimitExceeded,
+    /// The handle belongs to a stale invocation.
+    Scope,
+    /// The host call failed without a more specific category.
+    Unavailable,
+}
+
+priv const MAX_ANALYTICS_BLOBS: u64 = 20
+priv const MAX_ANALYTICS_DOUBLES: u64 = 20
+priv const MAX_ANALYTICS_INDEXES: u64 = 1
+priv const MAX_ANALYTICS_INDEX_BYTES: u64 = 96
+priv const MAX_ANALYTICS_BLOB_BYTES: u64 = 16000
+
+@derive(std.Json)
+struct AnalyticsPayload {
+    blobs: Vec<str>,
+    doubles: Vec<f64>,
+    indexes: Vec<str>,
+}
+
+/// Validate and write one bounded Analytics Engine data point. `write` needs
+/// `worker.Environment`; a successful write means the runtime accepted the
+/// point, not that it was ingested or is queryable.
+pub fn AnalyticsEngine.write(engine: AnalyticsEngine, point: AnalyticsDataPoint)
+    needs { Environment } fails { AnalyticsError } {
+    Environment.write_analytics(engine, point)?
+}
+
+pub fn analytics_packet(engine: AnalyticsEngine, point: AnalyticsDataPoint) -> (u64, str, str) fails { AnalyticsError } {
+    let name = engine.target.name
+    if name.is_empty() || name.len > 256 { fail .Invalid }
+    if point.indexes.len() > MAX_ANALYTICS_INDEXES { fail .LimitExceeded }
+    for i in 0..point.indexes.len() {
+        if point.indexes[i].len > MAX_ANALYTICS_INDEX_BYTES { fail .LimitExceeded }
+    }
+    if point.blobs.len() > MAX_ANALYTICS_BLOBS { fail .LimitExceeded }
+    let blob_bytes: u64 = 0
+    for i in 0..point.blobs.len() {
+        blob_bytes += point.blobs[i].len
+        if blob_bytes > MAX_ANALYTICS_BLOB_BYTES { fail .LimitExceeded }
+    }
+    if point.doubles.len() > MAX_ANALYTICS_DOUBLES { fail .LimitExceeded }
+    for i in 0..point.doubles.len() {
+        if !std.f64.is_finite(point.doubles[i]) { fail .Invalid }
+    }
+    let payload = std.json.encode(AnalyticsPayload {
+        blobs: point.blobs.clone(),
+        doubles: point.doubles.clone(),
+        indexes: point.indexes.clone(),
+    })
+    (engine.target.invocation, name.clone(), move payload)
+}

@@ -1,0 +1,87 @@
+namespace worker
+
+@deriver(worker.derive_start)
+pub trait Start {}
+
+@deriver(worker.derive_fetch, uses: [worker.Env, worker.Context])
+pub trait Fetch {}
+
+// The handler borrows both values. Only the entrypoint owns their lifetime.
+pub linear struct Env {
+    priv invocation: u64,
+}
+
+@derive(Copy)
+pub enum EnvError { Missing, WrongType, InvalidJson, LimitExceeded, Unavailable }
+
+/// Invocation-scoped access to an explicitly named environment value or small binding.
+pub service Environment {
+    fn read(env: Env, name: str, kind: u32) -> str fails { EnvError }
+    fn read_secret(env: Env, name: str) -> std.Redacted<str> fails { EnvError }
+    fn read_version_metadata(meta: VersionMetadata) -> str fails { VersionMetadataError }
+    fn read_hyperdrive(drive: Hyperdrive) -> std.Redacted<str> fails { HyperdriveError }
+    fn write_analytics(engine: AnalyticsEngine, point: AnalyticsDataPoint) fails { AnalyticsError }
+}
+
+pub linear struct Context {
+    priv env: Env,
+    // The host supplies fresh input bytes for each synchronous turn.
+    priv props: [u8],
+    priv version: Option<[u8]>,
+}
+
+priv fn named(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> bool {
+    let .Named { def, .. } = s.types[ty.id] else { return false }
+    s.defs[def.id].path == path
+}
+
+priv fn handler(s: std.meta.Schema, fetch: bool, expected: str) -> std.meta.DerivePlan {
+    let error = std.meta.DerivePlan.Refuse {
+        field: s.defs[s.target.id].name.clone(),
+        reason: "expected $expected; use read parameters, optional std.Log, web_sys.FileClock, Fetch web_sys.AbortTimer or web_sys.WebHost (also worker.ExecutionContext, worker.Environment and worker.DurableObjects for three-argument Fetch) and no fails",
+    }
+    let .Fn { sig, .. } = s.defs[s.target.id].shape else { return error }
+    if !sig.fails.is_empty() { return error }
+    for service_def in sig.needs {
+        let path = s.defs[service_def.id].path
+        if path != "std.Log" && path != "web_sys.FileClock" && !(fetch && (path == "web_sys.AbortTimer" || path == "web_sys.WebHost")) && !(fetch && sig.params.len() == 3 &&
+            (path == "worker.ExecutionContext" || path == "worker.Environment" || path == "worker.DurableObjects")) { return error }
+    }
+    let b = std.meta.builder(s)
+    let params = sig.params.clone()
+    let args: Vec<std.meta.CallArg> = []
+    if !fetch {
+        if !sig.params.is_empty() || !(s.types[sig.return_type.id] is .Unit) { return error }
+    } else {
+        if (params.len() != 1 && params.len() != 3) ||
+            !(named(s, sig.return_type, "worker.Response") ||
+                named(s, sig.return_type, "worker.Step") || named(s, sig.return_type, "worker.BodyPlan")) { return error }
+        let types = ["worker.Request", "worker.Env", "worker.Context"]
+        for i in 0..params.len() {
+            if !(params[i].convention is .Read) || !named(s, params[i].ty, types[i]) {
+                return error
+            }
+            args.push(std.meta.read_arg(std.meta.param(mut b, i.to_u32())))
+        }
+        // The entrypoint always supplies all three values. Only forward declared arguments.
+        if params.len() == 1 {
+            for i in 0..2 {
+                params.push(std.meta.ParamSig {
+                    name: if i == 0 { "env" } else { "ctx" },
+                    ty: std.meta.named_ty(mut b, s.uses[i]),
+                    convention: .Read, attrs: [], refined: .None,
+                })
+            }
+        }
+    }
+    let body = std.meta.fn_call(mut b, s.target, args)
+    std.meta.define(b, params, sig.return_type, body)
+}
+
+pub fn derive_start(s: std.meta.Schema) -> std.meta.DerivePlan {
+    handler(s, false, "fn start()")
+}
+
+pub fn derive_fetch(s: std.meta.Schema) -> std.meta.DerivePlan {
+    handler(s, true, "fn fetch(req: worker.Request[, env: worker.Env, ctx: worker.Context]) -> worker.Response, worker.Step<State> or worker.BodyPlan<State>")
+}

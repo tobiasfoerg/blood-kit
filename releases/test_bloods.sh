@@ -15,8 +15,17 @@ policy '. as $units | all(retired[];
     -e < "$tmp/units" >/dev/null
 policy 'classify(["pkg/macarchive/a", "updater/pkg/macidentity/b", "updater/pkg/macprocess/c"])
     == {direct:["updater"],review:["updater"]}' -e < "$tmp/units" >/dev/null
-policy 'classify(["pkg/web_sys/host/index.mjs"]) == {direct:["web_sys"], review:["router","web_sys"]} and
-        classify(["pkg/router/src/router.blood"]) == {direct:["router"], review:["router"]}' \
+policy 'classify(["pkg/web_sys/host/index.mjs"]) == {direct:["web_sys"], review:["router","web_sys","workers"]} and
+        classify(["pkg/router/src/router.blood"]) == {direct:["router"], review:["router","workers"]} and
+        classify(["pkg/glass/macos.blood"]) == {direct:["glass"], review:["glass"]} and
+        classify(["apps/glass-starter/main.blood"]) == {direct:["glass"], review:["glass"]} and
+        classify(["updater/pkg/updater/client.blood"]) == {direct:["updater"], review:["updater"]} and
+        classify(["updater/releases/CHANGELOG.md"]) == {direct:[], review:["updater"]} and
+        classify(["workers/pkg/worker/src/main.blood", "workers/pkg/worker_build/src/main.blood",
+                  "workers/examples/basic/src/main.blood", "workers/README.md",
+                  "workers/fixtures/events.blood.in", "workers/tests/workflows.mjs",
+                  "workers/bench/README.md", "workers/bench/pilot/package.blood", "workers/package.json"]) ==
+          {direct:["workers"], review:["workers"]}' \
     -e < "$tmp/units" >/dev/null
 while IFS=$'\t' read -r member owner; do
     printf '%s/module with spaces\nand tabs\t.blood\0' "$member" > "$tmp/paths"
@@ -58,7 +67,13 @@ for units in '{}' '[]' null '{"one":null}' '{"one":{}}' \
     '{"one":{"paths":["pkg/a"],"depends":[],"inherits":1}}' '{"one":{"paths":["pkg/.."],"depends":[]}}' \
     '{"one":{"paths":["pkg/a"],"depends":[],"extra":false}}' \
     '{"one":{"paths":["pkg/a"],"depends":[]},"two":{"paths":["pkg/a"],"depends":[]}}' \
-    '{"one":{"paths":["pkg/a"],"depends":["one"]}}'; do
+    '{"one":{"paths":["pkg/a"],"depends":["one"]}}' \
+    '{"workers":{"paths":["workers/README.md"],"depends":[]}}' \
+    '{"workers":{"paths":["workers/pkg/.."],"depends":[]}}' \
+    '{"workers":{"paths":["workers/bench/pilot"],"depends":[]}}' \
+    '{"workers":{"paths":["workers/pkg/worker"],"depends":["workers"]}}' \
+    '{"one":{"paths":["workers/pkg/worker"],"depends":[]}}' \
+    '{"workers":{"paths":["pkg/a"],"depends":[]}}'; do
     printf '{"baseline":"v0.1.0","components":%s}' "$units" > "$tmp/input"
     denied 'error' parse_registry "$tmp/input"
 done
@@ -66,13 +81,15 @@ policy 'classify(["pkg/core/a"]) == {direct:["core"],review:["core","leaf","midd
 {"core":{"paths":["pkg/core"],"depends":[]},"middle":{"paths":["pkg/middle"],"depends":["core"]},
  "leaf":{"paths":["pkg/leaf"],"depends":["middle"]},"other":{"paths":["pkg/other"],"depends":[]}}
 JSON
-for file in pkg/forgotten/code updater/pkg/unknown/file updater/other/file apps/unclaimed/main tests/new/file releases/glass/other; do
+for file in pkg/forgotten/code updater/pkg/unknown/file updater/other/file apps/unclaimed/main tests/new/file \
+    releases/glass/other workers/pkg/forgotten/code workers/examples/forgotten/code; do
     printf '%s\0' "$file" > "$tmp/paths"
     denied 'error' classify
 done
 printf 'pkg/glass/\377\0' > "$tmp/paths"
 denied 'invalid UTF-8' classify
-for file in workspace.blood package.lock .github/workflows/checks.yml; do
+for file in workspace.blood package.lock .github/workflows/checks.yml ci/checks.sh \
+    ci/test_checks.sh tools/webidl/README.md releases/components.json; do
     printf '%s\0' "$file" > "$tmp/paths"
     classify
     jq -e --slurpfile u "$tmp/units" '.direct==[] and .review==($u[0]|keys)' "$tmp/owners" >/dev/null
@@ -227,3 +244,101 @@ run_case preview > "$work/shared" 2> "$work/review"
 [[ ! -s $work/shared ]]
 grep -Fq "Review shared/dependency change 1234567890ab: ['glass', 'updater']" "$work/review"
 echo 'ok pending component isolation, exact version commit and shared-only review'
+
+# Workers starts independently without inherited records. Existing components
+# stay untouched, direct Workers paths own the whole tree, and shared CI still
+# requests every component.
+wf=$work/workers-fixture
+mkdir -p "$wf/releases"
+cp "$work/fixture/releases/policy.jq" "$wf/releases/"
+cd "$wf"
+cat > "$registry" <<'JSON'
+{"baseline":"v0.1.0","components":{
+ "router":{"paths":["pkg/router"],"depends":["web_sys"]},
+ "web_sys":{"paths":["pkg/web_sys"],"depends":[]},
+ "glass":{"inherits":true,"paths":["pkg/glass"],"depends":[]},
+ "updater":{"inherits":true,"paths":["updater/pkg/updater"],"depends":[]},
+ "workers":{"paths":["workers/pkg/worker","workers/examples/basic"],"depends":["web_sys","router"]}}}
+JSON
+for n in glass updater; do
+    dest=$(release_dir "$n")
+    mkdir -p "$dest"
+    printf '0.1.0\n' > "$dest/version.txt"
+    printf '# %s\n\n## 0.1.0\n\nInherited from [the original v0.1.0 release](../../CHANGELOG.md).\n' "$n" > "$dest/CHANGELOG.md"
+done
+for p in pkg/router pkg/web_sys pkg/glass updater/pkg/updater workers/pkg/worker workers/examples/basic; do
+    mkdir -p "$p"
+    printf 'Package {\n    name: "sample"\n}\n' > "$p/package.blood"
+done
+echo 0.1.0 > version.txt
+tracked='workers/pkg/worker/package.blood\0workers/examples/basic/package.blood\0'
+history_paths='workers/pkg/worker/main.blood\0workers/examples/basic/main.blood\0workers/README.md\0workers/tests/smoke.mjs\0'
+diff_paths=$history_paths
+message='feat(workers): add Workers SDK and example'
+git() {
+    case $1 in
+        ls-files) printf '%b' "$tracked" ;;
+        diff)
+            if [[ $6 == HEAD ]]; then printf '%b' "$diff_paths"
+            else printf '%b' "$history_paths"; fi ;;
+        status) printf '%s' "${mock_dirty-}" ;;
+        rev-parse)
+            case $2 in
+                --is-shallow-repository) echo "${mock_shallow-false}" ;;
+                --verify)
+                    if [[ $3 == 'refs/tags/v0.1.0^{commit}' ]]; then echo "${original_sha-$baseline}"
+                    else echo "${tag_commit-version-commit}"; fi ;;
+                *) return 42 ;;
+            esac ;;
+        merge-base) [[ ${ancestor-yes} == yes ]] ;;
+        ls-tree)
+            [[ $2 == --name-only ]] || return 0
+            if [[ ( $3 == HEAD && -n ${proposed-} ) || $5 == "$registry" || -e $5 ]]; then echo "$5"; fi ;;
+        tag) [[ $2 == --list ]] || return 42
+            if [[ $3 == "${existing-}" ]]; then echo "$3"; fi ;;
+        log) echo version-commit ;;
+        rev-list) [[ $2 == --first-parent ]] || return 42; echo 1234567890abcdef ;;
+        show)
+            if [[ $2 == -s ]]; then echo "$message"
+            elif [[ $2 == HEAD:* && -n ${proposed-} ]]; then cat "$proposed/${2#*:}"
+            else cat "${2#*:}"; fi ;;
+        *) return 42 ;;
+    esac
+}
+run_case preview > "$work/workers-preview" 2> "$work/workers-warning"
+grep -Fxq 'workers 0.1.0' "$work/workers-preview"
+[[ $(wc -l < "$work/workers-preview") == 1 && ! -s "$work/workers-warning" ]]
+wstage="$work/- workers stage"
+run_case stage "$wstage"
+grep -Fxq '0.1.0' "$wstage/workers/releases/workers/version.txt"
+grep -Fxq -- '- feat(workers): add Workers SDK and example (1234567890ab)' \
+    "$wstage/workers/releases/workers/CHANGELOG.md"
+grep -Fxq '    version: "0.1.0"' "$wstage/workers/workers/pkg/worker/package.blood"
+grep -Fxq '    version: "0.1.0"' "$wstage/workers/workers/examples/basic/package.blood"
+[[ ! -e releases/workers/version.txt && ! -e releases/workers/CHANGELOG.md ]]
+diff_paths='releases/workers/version.txt\0releases/workers/CHANGELOG.md\0workers/pkg/worker/package.blood\0workers/examples/basic/package.blood\0'
+proposed=$wstage/workers
+run_case check "$baseline"
+unset proposed
+history_paths='workers/pkg/worker/main.blood\0ci/checks.sh\0'
+diff_paths=$history_paths
+message='fix(workers): update shared CI'
+run_case preview > "$work/workers-shared" 2> "$work/workers-review"
+grep -Fxq 'workers 0.1.0' "$work/workers-shared"
+grep -Fq "Review shared/dependency change 1234567890ab: ['glass', 'router', 'updater', 'web_sys']" \
+    "$work/workers-review"
+history_paths='pkg/web_sys/src/body.blood\0'
+diff_paths=$history_paths
+message='fix(web_sys): correct export'
+run_case preview > "$work/web-preview" 2> "$work/web-review"
+grep -Fxq 'web_sys 0.1.0' "$work/web-preview"
+[[ $(wc -l < "$work/web-preview") == 1 ]]
+grep -Fq "Review shared/dependency change 1234567890ab: ['router', 'workers']" "$work/web-review"
+history_paths='pkg/router/src/router.blood\0'
+diff_paths=$history_paths
+message='feat(router): expose route helper'
+run_case preview > "$work/router-preview" 2> "$work/router-review"
+grep -Fxq 'router 0.1.0' "$work/router-preview"
+[[ $(wc -l < "$work/router-preview") == 1 ]]
+grep -Fq "Review shared/dependency change 1234567890ab: ['workers']" "$work/router-review"
+echo 'ok Workers initial release, full-tree ownership, transitive review and shared CI'

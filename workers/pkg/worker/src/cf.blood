@@ -1,0 +1,82 @@
+namespace worker
+
+/// Incoming request metadata. Availability depends on the runtime, connection and plan.
+/// `raw` preserves the full object, including hostMetadata, botManagement and tlsClientAuth.
+pub struct Cf {
+    pub colo: Option<str>,
+    pub asn: Option<u32>,
+    pub as_organization: Option<str>,
+    pub http_protocol: Option<str>,
+    pub request_priority: Option<str>,
+    pub client_accept_encoding: Option<str>,
+    pub client_tcp_rtt: Option<u64>,
+    pub tls_version: Option<str>,
+    pub tls_cipher: Option<str>,
+    pub verified_bot_category: Option<str>,
+    pub country: Option<str>,
+    pub is_eu_country: Option<bool>,
+    pub continent: Option<str>,
+    pub city: Option<str>,
+    pub postal_code: Option<str>,
+    pub r#region: Option<str>,
+    pub region_code: Option<str>,
+    pub metro_code: Option<str>,
+    pub timezone: Option<str>,
+    pub latitude: Option<str>,
+    pub longitude: Option<str>,
+    pub raw: std.json.Value,
+}
+
+priv fn text(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = obj.get_view(key) else { return .None }
+    value.as_str()
+}
+
+priv fn number(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(value) = obj.get_view(key) else { return .None }
+    value.as_u64()
+}
+
+priv fn eu_country(obj: std.json.Value) -> Option<bool> {
+    let .Some(value) = obj.get_view("isEUCountry") else { return .None }
+    match value.as_str() {
+        .Some("1") => .Some(true),
+        .Some("0") => .Some(false),
+        _ => value.as_bool(),
+    }
+}
+
+/// Decode fields independently so one unexpected value cannot hide the rest.
+pub fn Cf.from_json(bytes: [u8]) -> Option<Cf> {
+    if bytes.len() == 0 { return .None }
+    let .Ok(raw) = try std.json.Value.parse_bytes(bytes) else { return .None }
+    if !raw.is_object() { return .None }
+    let asn: Option<u32> = match number(raw, "asn") {
+        .Some(n) if n <= 0xffff_ffff => .Some(n.to_u32()),
+        _ => .None,
+    }
+    .Some(Cf {
+        colo: text(raw, "colo"),
+        asn,
+        as_organization: text(raw, "asOrganization"),
+        http_protocol: text(raw, "httpProtocol"),
+        request_priority: text(raw, "requestPriority"),
+        client_accept_encoding: text(raw, "clientAcceptEncoding"),
+        client_tcp_rtt: number(raw, "clientTcpRtt"),
+        tls_version: text(raw, "tlsVersion"),
+        tls_cipher: text(raw, "tlsCipher"),
+        verified_bot_category: text(raw, "verifiedBotCategory"),
+        country: text(raw, "country"),
+        is_eu_country: eu_country(raw),
+        continent: text(raw, "continent"),
+        city: text(raw, "city"),
+        postal_code: text(raw, "postalCode"),
+        r#region: text(raw, "region"),
+        region_code: text(raw, "regionCode"),
+        metro_code: text(raw, "metroCode"),
+        timezone: text(raw, "timezone"),
+        latitude: text(raw, "latitude"),
+        longitude: text(raw, "longitude"),
+        raw: move raw,
+    })
+}

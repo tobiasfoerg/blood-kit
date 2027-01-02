@@ -1,0 +1,11 @@
+{
+  "name": "workers-blood-dispatch",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "dispatch_namespaces": [
+    {
+      "binding": "TENANTS",
+      "namespace": "workers-blood-dispatch-placeholder",
+    },
+  ],
+}

@@ -1,0 +1,80 @@
+namespace dispatch_demo
+
+@derive(std.Json)
+pub struct State {
+    pub target: str,
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct Reply {
+    target: str,
+    status: u16,
+    body: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn dispatch_options() -> worker.DispatchOptions {
+    worker.DispatchOptions {
+        limits: worker.DispatchLimits { cpu_ms: .Some(50), sub_requests: .Some(5) },
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "GET" { return plain(405, "Method not allowed") }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "Invalid URL") }
+    let path = url.pathname()
+    if path == "/health" {
+        return .Reply(worker.Response.json(Reply {
+            target: "", status: 200, body: "ok",
+        }) ?? worker.Response.error())
+    }
+    if path == "/undeclared" {
+        let .Ok(request) = try worker.Request.new("https://tenant.invalid/") else {
+            return plain(500, "Invalid request")
+        }
+        return worker.Env.dispatch_namespace(env, "OTHER").fetch(
+            "tenant", move request, dispatch_options(), State { target: "tenant", action: "binding" },
+        )
+    }
+    if !path.starts_with("/dispatch/") { return plain(404, "Not found") }
+    let target = path[10..path.len]
+    let .Ok(request) = try worker.Request.new("https://tenant.invalid/tenant/${target}") else {
+        return plain(500, "Invalid request")
+    }
+    env.TENANTS().fetch(
+        target, move request, dispatch_options(), State { target: target.clone(), action: "dispatch" },
+    )
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, _ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => {
+            let status = response.inner.status
+            let body = match try response.text() {
+                .Ok(text) => text,
+                .Err(_) => return plain(502, "Invalid response"),
+            }
+            .Reply(worker.Response.json(Reply { target: state.target.clone(), status, body }) ?? worker.Response.error())
+        },
+        .Failed(error) => match error {
+            .Invalid(message) => {
+                if message == "Invalid dispatch request" { plain(400, "Invalid dispatch request") }
+                else if message == "Unavailable dispatch target" { plain(404, "Unavailable dispatch target") }
+                else if message == "Unavailable fetch binding" { plain(409, "Unavailable fetch binding") }
+                else { plain(502, "Dispatch failed") }
+            },
+            .LimitExceeded => plain(413, "Dispatch limit exceeded"),
+            .Network(_) => plain(502, "Dispatch failed"),
+            _ => plain(502, "Dispatch failed"),
+        },
+        .Cache(_) => plain(500, "Unexpected cache event"),
+    }
+}

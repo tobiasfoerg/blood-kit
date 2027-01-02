@@ -1,0 +1,14 @@
+{
+  "name": "workers-blood",
+  "private": true,
+  "scripts": {
+    "test:js": "vp test run tests/scope.test.ts",
+    "bench": "node bench/run.mjs compare",
+    "bench:deltick": "node bench/run.mjs deltick",
+    "bench:deltick:report": "node bench/run.mjs report",
+    "bench:check": "node bench/run.mjs check",
+    "bench:pr": "node bench/run.mjs pr",
+    "build": "vp run --filter './examples/*' build",
+    "dev": "vp run basic#dev"
+  }
+}

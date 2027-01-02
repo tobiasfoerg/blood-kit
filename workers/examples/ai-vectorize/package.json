@@ -1,0 +1,7 @@
+{
+  "name": "ai-vectorize",
+  "private": true,
+  "scripts": {
+    "build": "blood run worker_build -- ai_vectorize_demo.fetch --typed --strict"
+  }
+}

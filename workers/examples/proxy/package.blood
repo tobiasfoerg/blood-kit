@@ -1,0 +1,9 @@
+Package {
+    name: "proxy"
+    deps: [
+        Dep { name: "worker", caps: [] }
+        Dep { name: "web_sys", caps: [] }
+    ]
+    caps: []
+    src: "src"
+}

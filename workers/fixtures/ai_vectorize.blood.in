@@ -1,0 +1,237 @@
+namespace ai_vectorize_probe
+
+@derive(Copy, std.Json)
+pub struct State {
+    pub marker: u32,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Response {
+    worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    .Reply(plain(status, text))
+}
+
+priv fn failure(err: worker.AiError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => reply(404, "missing"),
+        .WrongBinding => reply(409, "wrong"),
+        .Invalid => reply(400, "invalid"),
+        .LimitExceeded => reply(413, "limit"),
+        .Scope => reply(409, "scope"),
+        .Timeout => reply(504, "timeout"),
+        .Unavailable => reply(503, "unavailable"),
+    }
+}
+
+priv fn messages(content: str) -> Vec<worker.AiMessage> {
+    let list: Vec<worker.AiMessage> = [
+        worker.AiMessage { role: "user", content: content.clone() },
+    ]
+    list
+}
+
+priv fn small_vector() -> Vec<f64> {
+    let values: Vec<f64> = [0.25, 0.5, 0.75, 1.0]
+    values
+}
+
+priv fn one_vector(id: str, dimensions: u64) -> Vec<worker.VectorizeVector> {
+    let vectors: Vec<worker.VectorizeVector> = [
+        worker.VectorizeVector {
+            id: id.clone(),
+            values: Vec.filled(dimensions, 0.5),
+            r#namespace: "demo",
+            metadata: "{\"tag\":\"example\"}",
+        },
+    ]
+    vectors
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "POST" { return reply(405, "POST required") }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "invalid_url") }
+    let state = State { marker: 123 }
+    match url.pathname() {
+        "/chat" => {
+            let list = messages("private prompt")
+            .Ai(env.AI().chat(move list, worker.AiChatOptions { timeout_ms: 1000 }), move state)
+        },
+        "/chat-timeout" => {
+            let list = messages("private timeout prompt")
+            .Ai(env.AI().chat(move list, worker.AiChatOptions { timeout_ms: 25 }), move state)
+        },
+        "/embed" => {
+            let texts: Vec<str> = ["private text one", "private text two"]
+            .Ai(env.AI().embed(move texts, worker.AiEmbeddingOptions { timeout_ms: 1000 }), move state)
+        },
+        "/upsert" => {
+            let vectors = one_vector("vec-a", 4)
+            .Ai(env.VECTORS().upsert(move vectors, worker.VectorizeUpsertOptions { timeout_ms: 1000 }), move state)
+        },
+        "/query" => {
+            let options = worker.VectorizeQueryOptions {
+                top_k: 2,
+                r#namespace: "demo",
+                return_values: true,
+                return_metadata: .All,
+                filter: "{\"tag\":\"example\"}",
+                timeout_ms: 1000,
+            }
+            .Ai(env.VECTORS().query(small_vector(), options), move state)
+        },
+        "/delete" => {
+            let ids: Vec<str> = ["vec-a", "vec-b"]
+            .Ai(env.VECTORS().delete_by_ids(move ids, worker.VectorizeDeleteOptions { timeout_ms: 1000 }), move state)
+        },
+        "/query-timeout" => {
+            let options = worker.VectorizeQueryOptions { top_k: 2, timeout_ms: 25 }
+            .Ai(env.VECTORS().query(small_vector(), options), move state)
+        },
+        "/wrong-ai" => {
+            let list = messages("private prompt")
+            .Ai(worker.Env.ai(env, "VECTORS").chat(move list), move state)
+        },
+        "/wrong-vectorize" => {
+            let vector = small_vector()
+            .Ai(worker.Env.vectorize(env, "AI").query(move vector), move state)
+        },
+        "/missing-ai" => {
+            let list = messages("private prompt")
+            .Ai(worker.Env.ai(env, "MISSING").chat(move list), move state)
+        },
+        "/missing-vectorize" => {
+            let ids: Vec<str> = ["missing"]
+            .Ai(worker.Env.vectorize(env, "MISSING").delete_by_ids(move ids), move state)
+        },
+        "/invalid/chat-empty" => {
+            let list: Vec<worker.AiMessage> = []
+            .Ai(env.AI().chat(move list), move state)
+        },
+        "/invalid/chat-role" => {
+            let list: Vec<worker.AiMessage> = [
+                worker.AiMessage { role: "tool", content: "private prompt" },
+            ]
+            .Ai(env.AI().chat(move list), move state)
+        },
+        "/invalid/chat-long" => {
+            let large = std.text.join(Vec.filled(4097, "x"), "")
+            let list = messages(large)
+            .Ai(env.AI().chat(move list), move state)
+        },
+        "/invalid/timeout-zero" => {
+            let list = messages("private prompt")
+            .Ai(env.AI().chat(move list, worker.AiChatOptions { timeout_ms: 0 }), move state)
+        },
+        "/invalid/embed-empty" => {
+            let texts: Vec<str> = []
+            .Ai(env.AI().embed(move texts), move state)
+        },
+        "/invalid/embed-many" => {
+            let texts: Vec<str> = []
+            for i in 0..9 { texts.push("text ${i}") }
+            .Ai(env.AI().embed(move texts), move state)
+        },
+        "/invalid/upsert-empty" => {
+            let vectors: Vec<worker.VectorizeVector> = []
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-dims" => {
+            let vectors = one_vector("vec-a", 1537)
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-mismatch" => {
+            let vectors: Vec<worker.VectorizeVector> = [
+                worker.VectorizeVector { id: "a", values: Vec.filled(4, 0.5) },
+                worker.VectorizeVector { id: "b", values: Vec.filled(5, 0.5) },
+            ]
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-nonfinite" => {
+            let values: Vec<f64> = [std.f64.NAN]
+            let vectors: Vec<worker.VectorizeVector> = [worker.VectorizeVector { id: "a", values: move values }]
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-metadata" => {
+            let vectors: Vec<worker.VectorizeVector> = [
+                worker.VectorizeVector { id: "a", values: Vec.filled(4, 0.5), metadata: "{\"tag\":{\"nested\":true}}" },
+            ]
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-metadata-size" => {
+            let large = std.text.join(Vec.filled(10241, "m"), "")
+            let metadata = "{\"tag\":\"${large}\"}"
+            let vectors: Vec<worker.VectorizeVector> = [
+                worker.VectorizeVector { id: "a", values: Vec.filled(4, 0.5), metadata: move metadata },
+            ]
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/upsert-metadata-duplicate" => {
+            let vectors: Vec<worker.VectorizeVector> = [
+                worker.VectorizeVector { id: "a", values: Vec.filled(4, 0.5), metadata: "{\"tag\":\"a\",\"tag\":\"b\"}" },
+            ]
+            .Ai(env.VECTORS().upsert(move vectors), move state)
+        },
+        "/invalid/query-dim" => {
+            let vector: Vec<f64> = []
+            .Ai(env.VECTORS().query(move vector), move state)
+        },
+        "/invalid/query-topk" => {
+            let vector = small_vector()
+            .Ai(env.VECTORS().query(move vector,
+                worker.VectorizeQueryOptions { top_k: 51, return_values: true }), move state)
+        },
+        "/invalid/query-topk-indexed" => {
+            let vector = small_vector()
+            .Ai(env.VECTORS().query(move vector,
+                worker.VectorizeQueryOptions { top_k: 51, return_metadata: .Indexed }), move state)
+        },
+        "/invalid/query-filter" => {
+            let vector = small_vector()
+            .Ai(env.VECTORS().query(move vector,
+                worker.VectorizeQueryOptions { filter: "{\"tag\":{\"$$bad\":1}}" }), move state)
+        },
+        "/invalid/query-filter-duplicate" => {
+            let vector = small_vector()
+            .Ai(env.VECTORS().query(move vector,
+                worker.VectorizeQueryOptions { filter: "{\"tag\":\"a\",\"tag\":\"b\"}" }), move state)
+        },
+        "/invalid/query-filter-op-duplicate" => {
+            let vector = small_vector()
+            .Ai(env.VECTORS().query(move vector,
+                worker.VectorizeQueryOptions { filter: "{\"tag\":{\"$$gt\":1,\"$$gt\":2}}" }), move state)
+        },
+        "/invalid/delete-empty" => {
+            let ids: Vec<str> = []
+            .Ai(env.VECTORS().delete_by_ids(move ids), move state)
+        },
+        _ => reply(404, "not_found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.AiEvent, state: State, _ctx: worker.Context) -> worker.Step<State> {
+    if state.marker != 123 { return reply(500, "state") }
+    match move event {
+        .Ai(result) => match result {
+            .Text(text) => reply(200, "text:${text}"),
+            .Embeddings(vectors) => reply(200, "embeddings:${vectors.len()}:${vectors[0].len()}"),
+            .Mutation(mutation) => reply(200, "mutation:${mutation.mutation_id}"),
+            .Query(query) => {
+                if query.count == 0 { return reply(200, "query:0") }
+                let item = query.matches[0]
+                let values_len = match item.values {
+                    .Some(values) => values.len(),
+                    .None => 0,
+                }
+                reply(200, "query:${query.count}:${item.id}:${item.score}:${item.r#namespace}:${item.metadata}:${values_len}")
+            },
+            .Error(err) => failure(err),
+        },
+        _ => reply(500, "unexpected_event"),
+    }
+}

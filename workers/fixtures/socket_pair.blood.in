@@ -1,0 +1,9 @@
+namespace app
+
+pub fn fetch_upgrade(req: worker.Request, env: worker.Env, ctx: worker.Context, object_id: str) -> worker.Upgrade {
+    .Pair("")
+}
+
+pub fn fetch_socket(event: worker.SocketEvent, object_id: str, mut attachment: str) -> worker.SocketAction {
+    .None
+}

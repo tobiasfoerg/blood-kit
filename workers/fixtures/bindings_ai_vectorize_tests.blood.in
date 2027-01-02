@@ -1,0 +1,244 @@
+namespace worker_build.bundle
+
+// Stage together with bindings_service_assets_tests.blood.in for the shared
+// configuration helpers. Fixtures are synthetic and contain no real resources.
+
+test "ai and vectorize generate typed accessors and selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-ai")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "ai",
+            "compatibility_date": "2026-01-01",
+            "ai": {
+                "binding": "AI",
+                "staging": false,
+                "remote": true
+            },
+            "vectorize": [
+                { "binding": "VECTORS", "index_name": "hidden-index", "remote": false },
+                { "binding": "vec-alt", "index_name": "other-hidden-index" }
+            ]
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "vec-alt": "OTHER"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn AI(env: Self) -> worker.Ai\n")
+        assert source.contains("fn VECTORS(env: Self) -> worker.Vectorize\n")
+        assert source.contains("fn OTHER(env: Self) -> worker.Vectorize\n")
+        assert source.contains("fn AI(env: Self) -> worker.Ai { worker.Env.ai(env, \"AI\") }\n")
+        assert source.contains("fn VECTORS(env: Self) -> worker.Vectorize { worker.Env.vectorize(env, \"VECTORS\") }\n")
+        assert source.contains("fn OTHER(env: Self) -> worker.Vectorize { worker.Env.vectorize(env, \"vec-alt\") }\n")
+        assert !source.contains("hidden-index")
+        assert !source.contains("other-hidden-index")
+        assert !source.contains("index_name")
+        assert !source.contains("staging")
+        assert !source.contains("remote")
+
+        let ai = selectors(m, "ai")
+        assert ai == "case \"ai:\" + \"AI\": return typeof env[\"AI\"]?.run === \"function\" ? env[\"AI\"] : undefined;\n"
+        let vectorize = selectors(m, "vectorize")
+        assert vectorize == "case \"vectorize:\" + \"VECTORS\": return env[\"VECTORS\"] && typeof env[\"VECTORS\"].query === \"function\" && typeof env[\"VECTORS\"].upsert === \"function\" && typeof env[\"VECTORS\"].deleteByIds === \"function\" ? env[\"VECTORS\"] : undefined;\ncase \"vectorize:\" + \"vec-alt\": return env[\"vec-alt\"] && typeof env[\"vec-alt\"].query === \"function\" && typeof env[\"vec-alt\"].upsert === \"function\" && typeof env[\"vec-alt\"].deleteByIds === \"function\" ? env[\"vec-alt\"] : undefined;\n"
+        assert selectors(m, "kv").is_empty()
+        assert selectors(m, "service").is_empty()
+    }
+}
+
+test "ai and vectorize binding names require stable aliases and unique methods" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-ai-alias")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "ai": { "binding": "ai" }
+        }"#)?
+        let missing_ai = manifest(root, "", "")?
+        assert missing_ai.valid
+        assert missing_ai.type_error.contains("ai")
+        assert missing_ai.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.json", r#"{
+            "ai": "MODEL"
+        }"#)?
+        let aliased_ai = manifest(root, "", "")?
+        assert aliased_ai.valid && aliased_ai.type_error.is_empty()
+        assert typed_source(aliased_ai, "app").contains("fn MODEL(env: Self) -> worker.Ai { worker.Env.ai(env, \"ai\") }")
+
+        write_config(root, "bindings.aliases.json", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vectorize": [{ "binding": "vectorize", "index_name": "index" }]
+        }"#)?
+        let missing_vec = manifest(root, "", "")?
+        assert missing_vec.valid
+        assert missing_vec.type_error.contains("vectorize")
+        assert missing_vec.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.json", r#"{
+            "vectorize": "INDEX"
+        }"#)?
+        let aliased_vec = manifest(root, "", "")?
+        assert aliased_vec.valid && aliased_vec.type_error.is_empty()
+        assert typed_source(aliased_vec, "app").contains("fn INDEX(env: Self) -> worker.Vectorize { worker.Env.vectorize(env, \"vectorize\") }")
+
+        write_config(root, "bindings.aliases.json", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "ai": { "binding": "m" },
+            "blood_bindings": { "m": "ai" }
+        }"#)?
+        let invalid_alias = manifest(root, "", "")?
+        assert !invalid_alias.valid
+        assert invalid_alias.error == "invalid alias for binding m"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "vectorize": [{ "binding": "vec-missing-name", "index_name": "index" }],
+            "blood_bindings": { "vec-missing-name": "STORE" }
+        }"#)?
+        let collision = manifest(root, "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: STORE"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "ai": { "binding": "DUP" },
+            "vectorize": [{ "binding": "DUP", "index_name": "index" }]
+        }"#)?
+        let duplicate = manifest(root, "", "")?
+        assert !duplicate.valid
+        assert duplicate.error == "duplicate binding name DUP"
+    }
+}
+
+test "vars and secrets can use ai and vectorize names"
+{
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-ai-val")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "vars": { "ai": "one", "vectorize": "two" },
+            "secrets": { "required": ["AI_SECRET", "VECTOR_SECRET"] }
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid && m.warnings.is_empty() && m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("pub fn Vars.ai(vars: Vars) -> str")
+        assert source.contains("pub fn Vars.vectorize(vars: Vars) -> str")
+        assert source.contains("worker.Env.text(vars.env, \"ai\")?")
+        assert source.contains("worker.Env.text(vars.env, \"vectorize\")?")
+        assert source.contains("pub fn Secrets.AI_SECRET<T>")
+        assert source.contains("pub fn Secrets.VECTOR_SECRET<T>")
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "vars": { "API": "v" },
+            "blood_bindings": { "API": "ai" }
+        }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid && aliased.type_error.is_empty()
+        let aliased_source = typed_source(aliased, "app")
+        assert aliased_source.contains("pub fn Vars.ai(vars: Vars) -> str")
+        assert aliased_source.contains("worker.Env.text(vars.env, \"API\")?")
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "secrets": { "required": ["ai", "vectorize"] }
+        }"#)?
+        let secrets = manifest(root, "", "")?
+        assert secrets.valid && secrets.type_error.is_empty()
+        let secret_source = typed_source(secrets, "app")
+        assert secret_source.contains("pub fn Secrets.ai<T>(secrets: Secrets")
+        assert secret_source.contains("pub fn Secrets.vectorize<T>(secrets: Secrets")
+        assert secret_source.contains("worker.Env.with_secret<T>(secrets.env, \"ai\", body)?")
+        assert secret_source.contains("worker.Env.with_secret<T>(secrets.env, \"vectorize\", body)?")
+    }
+}
+
+test "named environments do not inherit ai or vectorize bindings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-ai-env")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "ai": { "binding": "ROOT_AI" },
+            "vectorize": [{ "binding": "ROOT_VECTORS", "index_name": "root-index" }],
+            "env": {
+                "clean": {},
+                "stage": {
+                    "ai": { "binding": "STAGE_AI" },
+                    "vectorize": [{ "binding": "STAGE_VECTORS", "index_name": "stage-index" }]
+                }
+            }
+        }"#)?
+        let root_manifest = manifest(root, "", "")?
+        assert root_manifest.valid && root_manifest.warnings.is_empty()
+        let root_source = typed_source(root_manifest, "app")
+        assert root_source.contains("ROOT_AI") && root_source.contains("ROOT_VECTORS")
+        assert !root_source.contains("STAGE_AI") && !root_source.contains("STAGE_VECTORS")
+        assert selectors(root_manifest, "ai").contains("ROOT_AI")
+        assert !selectors(root_manifest, "ai").contains("STAGE_AI")
+        assert selectors(root_manifest, "vectorize").contains("ROOT_VECTORS")
+        assert !selectors(root_manifest, "vectorize").contains("STAGE_VECTORS")
+
+        let clean = manifest(root, "", "clean")?
+        assert clean.valid && clean.warnings.is_empty() && clean.type_error.is_empty()
+        assert !typed_source(clean, "app").contains("trait Bindings")
+        assert selectors(clean, "ai").is_empty()
+        assert selectors(clean, "vectorize").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty() && stage.type_error.is_empty()
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("STAGE_AI") && stage_source.contains("STAGE_VECTORS")
+        assert !stage_source.contains("ROOT_AI") && !stage_source.contains("ROOT_VECTORS")
+        assert selectors(stage, "ai").contains("STAGE_AI")
+        assert !selectors(stage, "ai").contains("ROOT_AI")
+        assert selectors(stage, "vectorize").contains("STAGE_VECTORS")
+        assert !selectors(stage, "vectorize").contains("ROOT_VECTORS")
+    }
+}
+
+test "ai configuration validation" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "ai": [] }"#, "ai must be an object")?
+        expect_config_error(r#"{ "ai": null }"#, "ai must be an object")?
+        expect_config_error(r#"{ "ai": {} }"#, "ai requires a string binding")?
+        expect_config_error(r#"{ "ai": { "binding": 1 } }"#, "ai binding must be a string")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "binding": "B" } }"#, "ai has duplicate binding fields")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "staging": "yes" } }"#, "ai staging must be a boolean")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "staging": true, "staging": false } }"#, "ai has duplicate staging fields")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "remote": "yes" } }"#, "ai remote must be a boolean")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "remote": true, "remote": false } }"#, "ai has duplicate remote fields")?
+        expect_config_error(r#"{ "ai": { "binding": "A", "extra": true } }"#, "unsupported ai field extra")?
+        expect_config_error(r#"{ "ai": { "binding": "A" }, "ai": { "binding": "B" } }"#, "duplicate configuration key ai")?
+        expect_config_error(r#"{ "ai": { "binding": "A" }, "kv_namespaces": [{ "binding": "A" }] }"#, "duplicate binding name A")?
+    }
+}
+
+test "vectorize configuration validation" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "vectorize": {} }"#, "vectorize must be an array")?
+        expect_config_error(r#"{ "vectorize": [1] }"#, "vectorize entries must be objects")?
+        expect_config_error(r#"{ "vectorize": [{}] }"#, "vectorize entry requires a string binding")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": 1, "index_name": "i" }] }"#, "vectorize binding must be a string")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "binding": "B", "index_name": "i" }] }"#, "vectorize entry has duplicate binding fields")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A" }] }"#, "vectorize entry requires a string index_name")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": 1 }] }"#, "vectorize index_name must be a string")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "" }] }"#, "vectorize index_name must be 1 to 64 bytes")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }] }"#, "vectorize index_name must be 1 to 64 bytes")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i", "index_name": "j" }] }"#, "vectorize entry has duplicate index_name fields")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i", "remote": "yes" }] }"#, "vectorize remote must be a boolean")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i", "remote": true, "remote": false }] }"#, "vectorize entry has duplicate remote fields")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i", "extra": 1 }] }"#, "unsupported vectorize field extra")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i" }], "vectorize": [] }"#, "duplicate configuration key vectorize")?
+        expect_config_error(r#"{ "vectorize": [{ "binding": "A", "index_name": "i" }], "vars": { "A": "synthetic" } }"#, "duplicate binding name A")?
+    }
+}

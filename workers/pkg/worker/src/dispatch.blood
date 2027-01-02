@@ -1,0 +1,122 @@
+namespace worker
+
+/// A Workers for Platforms dispatch namespace bound to this invocation.
+/// Use a generated accessor or [[Env.dispatch_namespace]] with a declared
+/// binding name. Dynamic target selection happens in [[DispatchNamespace.fetch]].
+pub struct DispatchNamespace {
+    priv target: BindingRef,
+}
+
+pub fn Env.dispatch_namespace(env: Env, name: str) -> DispatchNamespace {
+    DispatchNamespace { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// Per-invocation limits for the dispatched Worker. `None` omits that limit.
+/// `cpu_ms` must be 1 to 300,000 when set. `sub_requests` must be 1 to
+/// 10,000,000 when set.
+@derive(Copy)
+pub struct DispatchLimits {
+    pub cpu_ms: Option<u32> = .None,
+    pub sub_requests: Option<u32> = .None,
+}
+
+/// Options for one dynamic dispatch call. `props` becomes the called Worker's
+/// `ctx.props` and must be a JSON object encoded to at most 16 KiB.
+pub struct DispatchOptions {
+    pub limits: DispatchLimits = DispatchLimits {},
+    pub props: Option<std.json.Value> = .None,
+}
+
+priv const DISPATCH_MAX_TARGET_BYTES: u64 = 256
+priv const DISPATCH_MAX_PROPS_BYTES: u64 = 16384
+priv const DISPATCH_MAX_CPU_MS: u32 = 300000
+priv const DISPATCH_MAX_SUB_REQUESTS: u32 = 10000000
+
+/// Validated dynamic target and options carried by the invocation's BoundFetch.
+/// `error` is an internal packet category: 7 limit, 8 invalid, 0 accepted.
+pub struct DispatchCall {
+    priv target: str = "",
+    priv props: str = "",
+    priv cpu_ms: u32 = 0,
+    priv sub_requests: u32 = 0,
+    priv error: u32 = 0,
+}
+
+pub fn DispatchCall.empty() -> DispatchCall {
+    DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 0 }
+}
+
+priv fn dispatch_target_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+// User Worker script names follow the documented Worker naming rules:
+// lowercase letters, digits, underscores and dashes, starting with a letter,
+// digit or underscore, at most 256 bytes.
+priv fn dispatch_target_valid(target: str) -> bool {
+    if target.len == 0 || target.len > DISPATCH_MAX_TARGET_BYTES { return false }
+    let first = target.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9') || first == '_') {
+        return false
+    }
+    for i in 1..target.len {
+        if !dispatch_target_byte(target.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validate the dynamic target and options locally before handing the
+/// BoundFetch operation to the host. Rejected fields are never serialized.
+pub fn dispatch_call(target: str, options: DispatchOptions) -> DispatchCall {
+    if !dispatch_target_valid(target) {
+        return DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 8 }
+    }
+    let cpu_ms: u32 = 0
+    if options.limits.cpu_ms is .Some(value) {
+        if value == 0 || value > DISPATCH_MAX_CPU_MS {
+            return DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 8 }
+        }
+        cpu_ms = value
+    }
+    let sub_requests: u32 = 0
+    if options.limits.sub_requests is .Some(value) {
+        if value == 0 || value > DISPATCH_MAX_SUB_REQUESTS {
+            return DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 8 }
+        }
+        sub_requests = value
+    }
+    let props = ""
+    if options.props is .Some(value) {
+        if !value.is_object() {
+            return DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 8 }
+        }
+        let encoded = std.json.encode(value)
+        if encoded.len > DISPATCH_MAX_PROPS_BYTES {
+            return DispatchCall { target: "", props: "", cpu_ms: 0, sub_requests: 0, error: 7 }
+        }
+        props = move encoded
+    }
+    DispatchCall {
+        target: target.clone(),
+        props: move props,
+        cpu_ms,
+        sub_requests,
+        error: 0,
+    }
+}
+
+/// Dispatch one request to a target Worker in this namespace. The target and
+/// options are validated (1-256 byte lowercase target; limits and a JSON
+/// object props up to 16 KiB) before the host resolves the namespace.
+/// An absent target, invalid selection or remote exception resumes as
+/// `.Failed` and never falls back to global Fetch or another namespace.
+pub fn DispatchNamespace.fetch<S>(
+    ns: DispatchNamespace,
+    target: str,
+    move request: Request,
+    options: DispatchOptions,
+    move state: S,
+) -> Step<S> {
+    let call = dispatch_call(target, options)
+    bound_fetch_dispatch(ns.target, move call, move request, move state)
+}

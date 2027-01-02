@@ -1,0 +1,281 @@
+namespace worker_build.bundle
+
+// Stage together with bindings_service_assets_tests.blood.in for shared
+// configuration helpers. Fixtures are synthetic and contain no real namespace
+// names, outbound services or credentials.
+
+test "dispatch namespaces generate typed accessors and closed selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "dispatch",
+            "compatibility_date": "2026-01-01",
+            "dispatch_namespaces": [
+                {
+                    "binding": "TENANTS",
+                    "namespace": "DO_NOT_EMIT_NAMESPACE",
+                    "outbound": {
+                        "service": "DO_NOT_EMIT_OUTBOUND",
+                        "environment": "DO_NOT_EMIT_ENV",
+                        "parameters": ["DO_NOT_EMIT_PARAM"]
+                    },
+                    "remote": true
+                },
+                {
+                    "binding": "dispatch-space",
+                    "namespace": "DO_NOT_EMIT_OTHER_NAMESPACE"
+                }
+            ]
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "dispatch-space": "SPACE"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn SPACE(env: Self) -> worker.DispatchNamespace\n")
+        assert source.contains("fn TENANTS(env: Self) -> worker.DispatchNamespace\n")
+        assert source.contains("fn SPACE(env: Self) -> worker.DispatchNamespace { worker.Env.dispatch_namespace(env, \"dispatch-space\") }\n")
+        assert source.contains("fn TENANTS(env: Self) -> worker.DispatchNamespace { worker.Env.dispatch_namespace(env, \"TENANTS\") }\n")
+        assert !source.contains("DO_NOT_EMIT_NAMESPACE")
+        assert !source.contains("DO_NOT_EMIT_OTHER_NAMESPACE")
+        assert !source.contains("DO_NOT_EMIT_OUTBOUND")
+        assert !source.contains("DO_NOT_EMIT_ENV")
+        assert !source.contains("DO_NOT_EMIT_PARAM")
+
+        let cases = selectors(m, "dispatch")
+        assert cases == "case \"dispatch:\" + \"TENANTS\": return typeof env[\"TENANTS\"]?.get === \"function\" ? env[\"TENANTS\"] : undefined;\ncase \"dispatch:\" + \"dispatch-space\": return typeof env[\"dispatch-space\"]?.get === \"function\" ? env[\"dispatch-space\"] : undefined;\n"
+        assert selectors(m, "dispatch_namespaces") == cases
+        assert selectors(m, "dispatch_namespace") == cases
+        assert selectors(m, "service").is_empty()
+        assert selectors(m, "assets").is_empty()
+        assert selectors(m, "kv").is_empty()
+    }
+}
+
+test "dispatch namespace is optional in the pinned Wrangler schema" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch-default")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "dispatch_namespaces": [{ "binding": "DEFAULT_SPACE" }]
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid && m.error.is_empty() && m.warnings.is_empty() && m.type_error.is_empty()
+        assert typed_source(m, "app").contains("fn DEFAULT_SPACE(env: Self) -> worker.DispatchNamespace")
+        assert selectors(m, "dispatch") == "case \"dispatch:\" + \"DEFAULT_SPACE\": return typeof env[\"DEFAULT_SPACE\"]?.get === \"function\" ? env[\"DEFAULT_SPACE\"] : undefined;\n"
+    }
+}
+
+test "dispatch_namespace is reserved only on Env and keeps Vars and Secrets names" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch-scope")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": { "dispatch_namespace": "public" },
+            "secrets": { "required": ["TOKEN"] }
+        }"#)?
+        let vars = manifest(root, "", "")?
+        assert vars.valid && vars.warnings.is_empty() && vars.type_error.is_empty()
+        let vars_source = typed_source(vars, "app")
+        assert vars_source.contains("pub fn Vars.dispatch_namespace(vars: Vars) -> str")
+        assert vars_source.contains("worker.Env.text(vars.env, \"dispatch_namespace\")?")
+        assert vars_source.contains("pub fn Secrets.TOKEN<T>")
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": { "FLAG": "yes" },
+            "secrets": { "required": ["dispatch_namespace"] }
+        }"#)?
+        let secrets = manifest(root, "", "")?
+        assert secrets.valid && secrets.warnings.is_empty() && secrets.type_error.is_empty()
+        let secrets_source = typed_source(secrets, "app")
+        assert secrets_source.contains("pub fn Secrets.dispatch_namespace<T>(secrets: Secrets")
+        assert secrets_source.contains("worker.Env.with_secret<T>(secrets.env, \"dispatch_namespace\", body)?")
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": { "var-name": "public" },
+            "blood_bindings": { "var-name": "dispatch_namespace" }
+        }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid && aliased.warnings.is_empty() && aliased.type_error.is_empty()
+        assert typed_source(aliased, "app").contains("pub fn Vars.dispatch_namespace(vars: Vars) -> str")
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "secrets": { "required": ["secret-name"] },
+            "blood_bindings": { "secret-name": "dispatch_namespace" }
+        }"#)?
+        let secret_alias = manifest(root, "", "")?
+        assert secret_alias.valid && secret_alias.warnings.is_empty() && secret_alias.type_error.is_empty()
+        assert typed_source(secret_alias, "app").contains("pub fn Secrets.dispatch_namespace<T>(secrets: Secrets")
+    }
+}
+
+test "dispatch binding names require stable aliases and reject collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch-alias")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "dispatch_namespaces": [{ "binding": "dispatch_namespace", "namespace": "space" }]
+        }"#)?
+        let missing = manifest(root, "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("dispatch_namespace")
+        assert missing.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.json", r#"{
+            "dispatch_namespace": "TENANTS"
+        }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid
+        assert aliased.type_error.is_empty()
+        assert typed_source(aliased, "app").contains("fn TENANTS(env: Self) -> worker.DispatchNamespace { worker.Env.dispatch_namespace(env, \"dispatch_namespace\") }")
+
+        write_config(root, "bindings.aliases.json", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "API", "service": "api" }],
+            "dispatch_namespaces": [{ "binding": "API", "namespace": "space" }]
+        }"#)?
+        let duplicate = manifest(root, "", "")?
+        assert !duplicate.valid
+        assert duplicate.error == "duplicate binding name API"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "API", "service": "api" }],
+            "dispatch_namespaces": [{ "binding": "tenants", "namespace": "space" }],
+            "blood_bindings": { "tenants": "API" }
+        }"#)?
+        let collision = manifest(root, "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: API"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "dispatch_namespaces": [{ "binding": "space", "namespace": "space" }],
+            "blood_bindings": { "space": "dispatch_namespace" }
+        }"#)?
+        let invalid_alias = manifest(root, "", "")?
+        assert !invalid_alias.valid
+        assert invalid_alias.error == "invalid alias for binding space"
+    }
+}
+
+test "named environments do not inherit dispatch namespaces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch-env")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "dispatch_namespaces": [
+                { "binding": "ROOT_SPACE", "namespace": "root" }
+            ],
+            "env": {
+                "clean": {},
+                "stage": {
+                    "blood_bindings": { "stage-space": "STAGE_SPACE" },
+                    "dispatch_namespaces": [
+                        { "binding": "stage-space", "namespace": "staging" }
+                    ]
+                }
+            }
+        }"#)?
+        let root_manifest = manifest(root, "", "")?
+        assert root_manifest.valid && root_manifest.warnings.is_empty()
+        let root_source = typed_source(root_manifest, "app")
+        assert root_source.contains("fn ROOT_SPACE(env: Self) -> worker.DispatchNamespace")
+        assert root_source.contains("worker.Env.dispatch_namespace(env, \"ROOT_SPACE\")")
+        assert !root_source.contains("STAGE_SPACE")
+        assert selectors(root_manifest, "dispatch").contains("\"ROOT_SPACE\"")
+        assert !selectors(root_manifest, "dispatch").contains("stage-space")
+
+        let clean = manifest(root, "", "clean")?
+        assert clean.valid && clean.warnings.is_empty() && clean.type_error.is_empty()
+        assert !typed_source(clean, "app").contains("trait Bindings")
+        assert selectors(clean, "dispatch").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty() && stage.type_error.is_empty()
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("fn STAGE_SPACE(env: Self) -> worker.DispatchNamespace")
+        assert stage_source.contains("worker.Env.dispatch_namespace(env, \"stage-space\")")
+        assert !stage_source.contains("ROOT_SPACE")
+        let stage_cases = selectors(stage, "dispatch")
+        assert stage_cases.contains("case \"dispatch:\" + \"stage-space\"")
+        assert !stage_cases.contains("ROOT_SPACE")
+        assert root_source != stage_source
+    }
+}
+
+test "dispatch selectors escape binding names without template collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-dispatch-escape")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "blood_bindings": {
+                "space/send": "SPACE_SEND",
+                "/* DISPATCH */": "MARKER"
+            },
+            "dispatch_namespaces": [
+                { "binding": "space/send", "namespace": "one" },
+                { "binding": "/* DISPATCH */", "namespace": "two" }
+            ]
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid && m.warnings.is_empty() && m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn SPACE_SEND(env: Self) -> worker.DispatchNamespace { worker.Env.dispatch_namespace(env, \"space/send\") }")
+        assert source.contains("fn MARKER(env: Self) -> worker.DispatchNamespace { worker.Env.dispatch_namespace(env, \"/* DISPATCH */\") }")
+        let cases = selectors(m, "dispatch")
+        assert cases.contains("case \"dispatch:\" + \"space\\/send\":")
+        assert cases.contains("case \"dispatch:\" + \"\\/* DISPATCH *\\/\":")
+        assert !cases.contains("/* DISPATCH */")
+    }
+}
+
+test "config validation rejects malformed dispatch namespaces" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "dispatch_namespaces": {} }"#, "dispatch_namespaces must be an array")?
+        expect_config_error(r#"{ "dispatch_namespaces": ["space"] }"#, "dispatch_namespaces entries must be objects")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "namespace": "space" }] }"#, "dispatch_namespaces entry requires a string binding")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": 1 }] }"#, "dispatch_namespaces binding must be a string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "binding": "A" }] }"#, "dispatch_namespaces entry has duplicate binding fields")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A" }], "dispatch_namespaces": [] }"#, "duplicate configuration key dispatch_namespaces")?
+        expect_config_error(r#"{ "services": [{ "binding": "A" }], "dispatch_namespaces": [{ "binding": "A" }] }"#, "duplicate binding name A")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "namespace": 1 }] }"#, "dispatch_namespaces namespace must be a string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "namespace": "" }] }"#, "dispatch_namespaces namespace must be a non-empty string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "namespace": "x", "namespace": "y" }] }"#, "dispatch_namespaces entry has duplicate namespace fields")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": [] }] }"#, "dispatch_namespaces outbound must be an object")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": {} }] }"#, "dispatch_namespaces outbound requires a string service")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": 1 } }] }"#, "dispatch_namespaces outbound service must be a string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "" } }] }"#, "dispatch_namespaces outbound service must be a non-empty string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "environment": 1 } }] }"#, "dispatch_namespaces outbound environment must be a string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "environment": "" } }] }"#, "dispatch_namespaces outbound environment must be a non-empty string")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "parameters": "p" } }] }"#, "dispatch_namespaces outbound parameters must be an array")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "parameters": [1] } }] }"#, "dispatch_namespaces outbound parameters must contain strings")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "parameters": [""] } }] }"#, "dispatch_namespaces outbound parameters must contain non-empty strings")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "parameters": ["ok", ""] } }] }"#, "dispatch_namespaces outbound parameters must contain non-empty strings")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "service": "s" } }] }"#, "dispatch_namespaces outbound has duplicate service fields")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s", "extra": true } }] }"#, "unsupported dispatch_namespaces outbound field extra")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "remote": "yes" }] }"#, "dispatch_namespaces remote must be a boolean")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "outbound": { "service": "s" }, "outbound": { "service": "s" } }] }"#, "dispatch_namespaces entry has duplicate outbound fields")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "remote": true, "remote": false }] }"#, "dispatch_namespaces entry has duplicate remote fields")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "A", "extra": true }] }"#, "unsupported dispatch_namespaces field extra")?
+        expect_config_error(r#"{ "dispatch_namespaces": [{ "binding": "" }] }"#, "binding name must be 1 to 256 UTF-8 bytes")?
+    }
+}

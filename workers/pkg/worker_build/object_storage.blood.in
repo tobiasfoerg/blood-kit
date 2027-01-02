@@ -1,0 +1,83 @@
+// Synchronous object-local storage bridge for a Durable Object turn.
+// Every request is a fixed JSON envelope; raw SQL, values and diagnostic text
+// never leak into a resume event because this whole call finishes inside the
+// object callback before the reply is committed.
+priv extern service ObjectStorageHost {
+    fn call(invocation: u64, request: [u8], mut out: [u8]) -> i32 = "blood_object_storage"
+}
+
+// The host caps a response at 4 MiB. A larger result returns
+// -(required_size + 16); Blood grows its output buffer and asks once more.
+priv fn object_storage_host_call(ctx: worker.Context, request: str) -> str
+    needs { ObjectStorageHost } fails { worker.ObjectStorageError } {
+    if request.len > 4194304 { fail .LimitExceeded }
+    let out = Vec.zeroed_u8(1024)
+    let attempts: u64 = 0
+    while attempts < 4 {
+        attempts += 1
+        let code = ObjectStorageHost.call(worker.invocation_id(ctx), request, mut out)
+        if code >= 0 {
+            let size = code.to_u64()
+            if size > out.len() { fail .Unavailable }
+            let text = std.text.from_utf8_slice(out.view_of()[0..size]) catch { _ => fail .Unavailable }
+            return text
+        }
+        if code <= -16 {
+            let needed = (0 - code - 16).to_u64()
+            if needed == 0 || needed > 4194304 { fail .LimitExceeded }
+            if needed > out.len() { out.resize_u8(needed, 0) }
+            continue
+        }
+        match code {
+            -1 => fail .Unavailable,
+            -2 => fail .Invalid,
+            -3 => fail .LimitExceeded,
+            _ => fail .Unavailable,
+        }
+    }
+    fail .LimitExceeded
+}
+
+priv layer RuntimeObjectStorage: worker.ObjectStorage needs { ObjectStorageHost } {
+    fn sql(ctx: worker.Context, sql: str, params: Vec<worker.ObjectValue>) -> worker.ObjectSqlResult
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_sql_request(sql, params)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_sql(response)?
+    }
+
+    fn kv_get(ctx: worker.Context, key: str) -> Option<worker.ObjectValue>
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_kv_get_request(key)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_kv_get(response)?
+    }
+
+    fn kv_put(ctx: worker.Context, key: str, value: worker.ObjectValue)
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_kv_put_request(key, value)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_ok(response)?
+    }
+
+    fn kv_delete(ctx: worker.Context, key: str) -> bool
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_kv_delete_request(key)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_kv_delete(response)?
+    }
+
+    fn kv_list(ctx: worker.Context, options: worker.ObjectKvList) -> Vec<worker.ObjectKvEntry>
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_kv_list_request(options)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_kv_list(response)?
+    }
+
+    fn commit(ctx: worker.Context, batch: worker.ObjectBatch) -> Vec<worker.ObjectSqlResult>
+        fails { worker.ObjectStorageError } {
+        let request = worker.object_storage_commit_request(batch)?
+        let response = object_storage_host_call(ctx, request)?
+        worker.object_storage_decode_commit(response)?
+    }
+}

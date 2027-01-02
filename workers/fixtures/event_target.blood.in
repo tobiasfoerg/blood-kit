@@ -1,0 +1,41 @@
+priv fn outer(mut target: web_sys.EventTarget<Vec<str>>, mut event: web_sys.Event, mut calls: Vec<str>) -> Option<str> {
+    calls.push("outer")
+    if (try target.dispatch_event(mut event, mut calls)) is .Err(.AlreadyDispatching) { calls.push("busy") }
+    let inner = web_sys.Event.new("x")
+    if (try target.dispatch_event(mut inner, mut calls)) is .Ok(result) && result.accepted { calls.push("accepted") }
+    .Some("raised")
+}
+
+priv fn stop(mut _target: web_sys.EventTarget<Vec<str>>, mut event: web_sys.Event, mut calls: Vec<str>) -> Option<str> {
+    calls.push("stop")
+    event.stop_propagation()
+    event.prevent_default()
+    .None
+}
+
+priv fn immediate(mut _target: web_sys.EventTarget<Vec<str>>, mut event: web_sys.Event, mut calls: Vec<str>) -> Option<str> {
+    calls.push("immediate")
+    event.stop_immediate_propagation()
+    .None
+}
+
+priv fn last(mut _target: web_sys.EventTarget<Vec<str>>, mut _event: web_sys.Event, mut calls: Vec<str>) -> Option<str> {
+    calls.push("last")
+    .None
+}
+
+priv fn event_trace() -> Vec<str> fails { web_sys.DispatchError } {
+    let target = web_sys.EventTarget.new<Vec<str>>()
+    let event = web_sys.Event.new("x", true)
+    let calls: Vec<str> = []
+    target.add_event_listener("x", web_sys.EventListener.new<Vec<str>>(outer), web_sys.ListenerOptions { once: true })
+    let listener = web_sys.EventListener.new<Vec<str>>(stop)
+    target.add_event_listener("x", listener)
+    target.add_event_listener("x", listener)
+    target.add_event_listener("x", web_sys.EventListener.new<Vec<str>>(immediate))
+    target.add_event_listener("x", web_sys.EventListener.new<Vec<str>>(last))
+    let result = target.dispatch_event(mut event, mut calls)?
+    if !result.accepted && event.default_prevented() { calls.push("canceled") }
+    for error in result.errors { calls.push(error.clone()) }
+    calls
+}

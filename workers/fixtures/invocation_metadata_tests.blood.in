@@ -1,0 +1,54 @@
+namespace worker
+
+test "invocation metadata checks the frame and each UTF-8 boundary" {
+    let packet = b"\x02\x00\x00\x00\x00{}"
+    for n in 0..packet.len() {
+        assert (try read_metadata(packet[0..n])).is_err()
+    }
+    assert (try read_metadata(b"\xff\xff\xff\xff\x01")).is_err()
+    assert (try read_metadata(b"\x00\x00\x00\x00\x02")).is_err()
+    assert (try read_metadata(b"\x02\x00\x00\x00\x00{}x")).is_err()
+    assert (try read_metadata(b"\x01\x00\x00\x00\x00\xff")).is_err()
+    assert (try read_metadata(b"\x00\x00\x00\x00\x01\xff")).is_err()
+    // Both bytes together would be valid UTF-8, but the split bisects é.
+    assert (try read_metadata(b"\x01\x00\x00\x00\x01\xc3\xa9")).is_err()
+}
+
+test "absent version and failed JSON serialization remain distinct on access" {
+    let missing = read_metadata(b"\x00\x00\x00\x00\x00")?
+    assert with_invocation<bool>(7, missing.props, missing.version) { _env, ctx =>
+        (try ctx.props<str>()).is_err() && (try ctx.version<str>()) is .Ok(.None)
+    }
+    let empty = read_metadata(b"\x02\x00\x00\x00\x01\"\"")?
+    assert with_invocation<bool>(8, empty.props, empty.version) { _env, ctx =>
+        (try ctx.props<str>()) is .Ok("") && (try ctx.version<str>()).is_err()
+    }
+}
+
+test "each turn borrows the JSON and its accessors return owned values" {
+    let value = "\"\u{0}\\\r\n🎒${std.text.repeat("A", 65536)}"
+    let props = std.json.encode(value)
+    let version = "\"release-\\u00e9-雪-2026-12-30\""
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(0xff)
+    packet.push_u32_le(props.len().to_u32())
+    packet.push_byte(1)
+    packet.push_str(props)
+    packet.push_str(version)
+    // The host can place the frame at any offset after request or state bytes.
+    for turn in 1..=3 {
+        let input = packet.clone()
+        let allocation = std.perf.heap_allocs()
+        let meta = read_metadata(input.view_of()[1..input.len()])?
+        assert std.perf.heap_allocs() == allocation
+        let .Some(raw) = meta.version else { assert false; return }
+        assert meta.props == std.bytes.of_str(props) && raw == std.bytes.of_str(version)
+        let decoded = with_invocation<(str, str)>(turn, meta.props, meta.version) { _env, ctx =>
+            let revision = ctx.version<str>() ?? .None
+            (ctx.props<str>() ?? "", revision ?? "")
+        }
+        input.clear()
+        input.push_str(std.text.repeat("!", packet.len()))
+        assert decoded.0 == value && decoded.1 == "release-é-雪-2026-12-30"
+    }
+}

@@ -1,0 +1,112 @@
+namespace worker
+
+// Stage alongside the real KV adapter; see kv_json_scan.md.
+priv fn kv_fixture_put(key: str, bytes: [u8]) -> (NativePlan, Option<Vec<u8>>) {
+    kv_packet(NamespaceRequest {
+        target: BindingRef { invocation: 7, name: "STORE" },
+        kind: "putJson",
+        key: key.clone(),
+        options: "{}",
+        bytes: .Some(bytes.to_vec()),
+    }, 7, 0)
+}
+
+priv fn kv_fixture_expect_json(bytes: [u8]) {
+    let info = b"{\"tag\":\"getWithMetadata:json\",\"binding\":\"STORE\",\"present\":true,\"detail\":\"{\\\"metadata\\\":{\\\"source\\\":\\\"fixture\\\"}}\"}"
+    let .Found(result) = native_kv(0, info, bytes, 7) else { assert false; return }
+    assert std.bytes.eq(result.bytes, bytes)
+    assert result.metadata == .Some(r#"{"source":"fixture"}"#)
+
+    let (plan, payload) = kv_fixture_put("fixture", bytes)
+    assert plan.reject == 0 && plan.call == "kv.put"
+    let .Some(body) = payload else { assert false; return }
+    assert std.bytes.eq(body, bytes)
+}
+
+priv fn kv_fixture_invalid(move result: KvResult) -> bool {
+    let .Error(error) = move result else { return false }
+    error is .InvalidJson
+}
+
+priv fn kv_fixture_reject_json(bytes: [u8]) {
+    let info = b"{\"tag\":\"get:json\",\"binding\":\"STORE\",\"present\":true}"
+    assert kv_fixture_invalid(move native_kv(0, info, bytes, 7))
+    let (plan, payload) = kv_fixture_put("fixture", bytes)
+    assert plan.reject == 14 && payload.is_none()
+}
+
+test "KV generated JSON adapter preserves short and boundary-length strings and keys" {
+    for length in [0u64, 1, 7, 8, 9, 14, 15, 16, 17, 20, 23, 24, 31, 32, 33, 63, 64, 65, 127, 128] {
+        let literal = std.text.repeat("a", length)
+        kv_fixture_expect_json("[\"$literal\",{\"$literal\":\"$literal\"},\"tail\"]")
+    }
+
+    let key = std.text.repeat("a", 510)
+    let (limit, payload) = kv_fixture_put("${key}é", b"\"ok\"")
+    assert limit.reject == 0 && payload.is_some()
+    let (too_long, rejected) = kv_fixture_put("${key}éa", b"\"ok\"")
+    assert too_long.reject == 8 && rejected.is_none()
+}
+
+test "KV generated JSON adapter crosses dense, sparse and UTF-8 string boundaries" {
+    let long_run = std.text.repeat("a", 1024)
+    for length in [7u64, 8, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65] {
+        let prefix = std.text.repeat("a", length)
+        let dense = r#"\n\t\\\"\/\u00e9\uD800"#
+        kv_fixture_expect_json("{\"${prefix}😀é\":\"${prefix}${dense}${prefix}${dense}${long_run}😀${dense}${long_run}\",\"${long_run}\":true}")
+        kv_fixture_expect_json("\"${long_run}${dense}${prefix}😀${dense}${long_run}\"")
+    }
+}
+
+test "KV generated JSON adapter rejects controls, truncated escapes and invalid UTF-8" {
+    for length in [7u64, 8, 15, 16, 17, 31, 32, 33, 64, 1024] {
+        let prefix = std.text.repeat("a", length)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("\"$prefix")
+        for control in [0u8, 1, 31] {
+            let invalid = bytes.clone()
+            invalid.push_byte(control)
+            invalid.push_str("\"")
+            kv_fixture_reject_json(invalid.view_of())
+        }
+        let del = bytes.clone()
+        del.push_byte(127)
+        del.push_str("\"")
+        kv_fixture_expect_json(del.view_of())
+
+        bytes.push_byte(0xc3)
+        bytes.push_str("x\"")
+        kv_fixture_reject_json(bytes.view_of())
+        for malformed in [r"\", r"\u", r"\u1", r"\u12", r"\u123", r#"\u12x4""#, r#"\q""#] {
+            kv_fixture_reject_json("\"$prefix$malformed")
+        }
+        kv_fixture_reject_json("\"$prefix")
+    }
+}
+
+test "KV generated JSON multi-read validates each stored value and preserves order and bytes" {
+    let long_run = std.text.repeat("a", 1024)
+    let body = "{\"é\":\"${long_run}\\n😀\\t${long_run}\"}"
+    let encoded = std.json.encode(body)
+    let plain_info = b"{\"tag\":\"getMany:json\",\"binding\":\"STORE\"}"
+    let meta_info = b"{\"tag\":\"getManyWithMetadata:json\",\"binding\":\"STORE\"}"
+    let plain = "[[\"é\",$encoded],[\"missing\",null],[\"last\",\"null\"]]"
+    let meta = "[[\"é\",{\"value\":$encoded,\"metadata\":{\"ok\":true}}],[\"missing\",null],[\"last\",{\"value\":\"null\"}]]"
+    for with_metadata in [false, true] {
+        let response = if with_metadata { native_kv(0, meta_info, meta, 7) } else { native_kv(0, plain_info, plain, 7) }
+        let .Many(entries) = move response else { assert false; return }
+        assert entries.len() == 3
+        assert entries[0].key == "é" && entries[0].value == .Some(body.clone())
+        if with_metadata {
+            assert entries[0].metadata == .Some(r#"{"ok":true}"#)
+        } else {
+            assert entries[0].metadata.is_none()
+        }
+        assert entries[1].key == "missing" && entries[1].value.is_none()
+        assert entries[2].key == "last" && entries[2].value == .Some("null")
+        assert entries[1].metadata.is_none() && entries[2].metadata.is_none()
+    }
+    let invalid = std.json.encode("\"${long_run}\\u123")
+    assert kv_fixture_invalid(move native_kv(0, plain_info, "[[\"é\",$encoded],[\"bad\",$invalid]]", 7))
+    assert kv_fixture_invalid(move native_kv(0, meta_info, "[[\"é\",{\"value\":$encoded}],[\"bad\",{\"value\":$invalid}]]", 7))
+}

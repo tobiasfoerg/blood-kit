@@ -1,0 +1,25 @@
+namespace events_demo
+
+pub fn fetch_tail_stream(frame: worker.TailFrame, env: worker.Env, ctx: worker.Context) -> worker.Step<State>
+    needs { std.Log } {
+    match frame.kind {
+        "onset" => std.Log.info("stream started"),
+        "log" => std.Log.info("stream log received"),
+        "outcome" => std.Log.info("stream finished"),
+        _ => (),
+    }
+    .Done
+}
+
+// Producer messages may contain sensitive data. Report counts only.
+pub fn fetch_tail(batch: worker.TailBatch, env: worker.Env, ctx: worker.Context) -> worker.Step<State>
+    needs { std.Log } {
+    let logs: u64 = 0
+    let exceptions: u64 = 0
+    for event in batch.events {
+        logs += event.logs.len()
+        exceptions += event.exceptions.len()
+    }
+    std.Log.info("tail events=${batch.events.len()} logs=$logs exceptions=$exceptions")
+    .Done
+}

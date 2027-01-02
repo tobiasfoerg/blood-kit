@@ -1,0 +1,24 @@
+namespace browser
+
+priv fn compare() -> bool needs { web_sys.WebHost } fails { web_sys.HostError } {
+    let url = web_sys.HostURL.new("https://example.org/a?tag=one")?
+    let params = url.search_params()?
+    if params.get("missing")?.is_some() || params.get("tag")? != .Some("one") { return false }
+    params.append("name", "a b")?
+    if url.origin()? != "https://example.org" || url.href()? != "https://example.org/a?tag=one&name=a+b" { return false }
+    let headers = web_sys.HostHeaders.new()?
+    headers.set("X-Example", "  first  ")?
+    headers.append("x-example", "second")?
+    if headers.get("X-EXAMPLE")? != .Some("first, second") { return false }
+    let encoder = web_sys.HostTextEncoder.new()?
+    let bytes = encoder.encode("a😀")?
+    std.bytes.eq(bytes, b"a\xf0\x9f\x98\x80")
+}
+
+@export("web_example")
+pub fn example() -> i32 {
+    provide { WebImports, WasmWeb } {
+        if (try compare()) is .Ok(true) { return 1 }
+        0
+    }
+}

@@ -1,0 +1,70 @@
+namespace worker
+
+/// A namespace handle is valid only for its originating invocation.
+pub struct DurableObjectNamespace {
+    priv target: BindingRef,
+}
+
+pub struct DurableObjectId {
+    priv target: BindingRef,
+    priv value: str,
+}
+
+pub struct DurableObjectStub {
+    priv id: DurableObjectId,
+}
+
+@derive(Copy)
+pub enum DurableObjectError { InvalidId, InvalidName, WrongNamespace, MissingBinding, Unavailable }
+
+@derive(Copy)
+pub enum ObjectIdSource { Named, Unique, Serialized }
+
+/// The runtime authenticates serialized IDs against the configured namespace.
+pub service DurableObjects {
+    fn resolve(ns: DurableObjectNamespace, source: ObjectIdSource, value: str) -> str fails { DurableObjectError }
+}
+
+pub fn Env.durable_object(env: Env, name: str) -> DurableObjectNamespace {
+    DurableObjectNamespace { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+priv fn resolve_id(ns: DurableObjectNamespace, source: ObjectIdSource, value: str) -> DurableObjectId
+    needs { DurableObjects } fails { DurableObjectError } {
+    let raw = DurableObjects.resolve(ns, source, value)?
+    DurableObjectId { target: ns.target.clone(), value: move raw }
+}
+
+pub fn DurableObjectNamespace.id_from_name(ns: DurableObjectNamespace, name: str) -> DurableObjectId
+    needs { DurableObjects } fails { DurableObjectError } {
+    if name.is_empty() || name.len > 2048 { fail .InvalidName }
+    resolve_id(ns, .Named, name)?
+}
+
+pub fn DurableObjectNamespace.new_unique_id(ns: DurableObjectNamespace) -> DurableObjectId
+    needs { DurableObjects } fails { DurableObjectError } {
+    resolve_id(ns, .Unique, "")?
+}
+
+pub fn DurableObjectNamespace.id_from_string(ns: DurableObjectNamespace, value: str) -> DurableObjectId
+    needs { DurableObjects } fails { DurableObjectError } {
+    if value.len != 64 { fail .InvalidId }
+    for i in 0..64 {
+        if std.enc.hex_nibble(value.byte(i)).is_none() { fail .InvalidId }
+    }
+    resolve_id(ns, .Serialized, value)?
+}
+
+/// Save this string across waits; validate it again on a fresh namespace handle.
+pub fn DurableObjectId.to_string(id: DurableObjectId) -> str { id.value.clone() }
+
+pub fn DurableObjectNamespace.get(ns: DurableObjectNamespace, id: DurableObjectId) -> DurableObjectStub
+    fails { DurableObjectError } {
+    if ns.target.invocation != id.target.invocation || ns.target.name != id.target.name { fail .WrongNamespace }
+    DurableObjectStub { id: id.clone() }
+}
+
+/// Open a fresh host stub for this call and resume with Fetched or Failed.
+pub fn DurableObjectStub.fetch<S>(stub: DurableObjectStub, move request: Request, move state: S) -> Step<S> {
+    bound_fetch(.Durable, stub.id.target, move request, move state, stub.id.value)
+}

@@ -1,0 +1,179 @@
+namespace outbound_lab
+
+@derive(std.Json)
+pub struct State {
+    report: bool = false,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(std.Json)
+priv struct Meta {
+    status: u16,
+    url: str,
+    redirected: bool,
+    text: str,
+}
+
+priv fn reply(status: u16, message: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn failed(error: worker.FetchError) -> worker.Step<State> {
+    match error {
+        .Invalid(message) => reply(400, "invalid:$message"),
+        .Network(message) => reply(502, "network:$message"),
+        .Aborted => reply(499, "aborted"),
+        .Timeout => reply(504, "timeout"),
+        .BodyUsed => reply(409, "used"),
+        .UnsupportedStream => reply(422, "stream"),
+        .LimitExceeded => reply(413, "limit"),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State>
+    needs { worker.Environment, web_sys.AbortTimer } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "url") }
+    let pathname = url.pathname()
+    if !pathname.starts_with("/run/") || pathname.len() <= 5 { return reply(404, "not found") }
+    let tail = pathname[5..pathname.len()]
+    let slash = tail.find("/") ?? tail.len()
+    let target = tail[0..slash].clone()
+    let rest = if slash < tail.len() { tail[slash..tail.len()].clone() } else { "/".clone() }
+    if target != "global" && target != "service" && target != "assets" { return reply(400, "target") }
+    let params = url.search_params()
+
+    let redirect_opt: Option<web_sys.RequestRedirect> = if params.get("redirect") is .Some(value) {
+        match value {
+            "follow" => .Some(.Follow),
+            "manual" => .Some(.Manual),
+            "error" => .Some(.Error),
+            _ => .None,
+        }
+    } else { .None }
+    let cache_opt: Option<web_sys.RequestCache> = if params.get("cache") is .Some(value) {
+        match value {
+            "no-store" => .Some(.NoStore),
+            "no-cache" => .Some(.NoCache),
+            "reload" => .Some(.Reload),
+            "force-cache" => .Some(.ForceCache),
+            "only-if-cached" => .Some(.OnlyIfCached),
+            _ => .None,
+        }
+    } else { .None }
+    let method_opt: Option<str> = params.get("method")
+    let body_init: web_sys.BodyInit = if params.get("body") is .Some(text) { .Text(move text) } else { .Empty }
+    let integrity_opt: Option<str> = if params.get("integrity") is .Some(value) {
+        .Some(match value {
+            "empty" => "".clone(),
+            "space" => " ".clone(),
+            "bad" => "sha256-bad".clone(),
+            _ => value,
+        })
+    } else { .None }
+    let credentials_opt: Option<web_sys.RequestCredentials> = if params.get("credentials") is .Some(value) {
+        match value {
+            "omit" => .Some(.Omit),
+            "include" => .Some(.Include),
+            "same-origin" => .Some(.SameOrigin),
+            _ => .None,
+        }
+    } else { .None }
+    let mode_opt: Option<web_sys.RequestMode> = if params.get("mode") is .Some(value) {
+        match value {
+            "cors" => .Some(.Cors),
+            "no-cors" => .Some(.NoCors),
+            "same-origin" => .Some(.SameOrigin),
+            _ => .None,
+        }
+    } else { .None }
+    let referrer_opt: Option<str> = params.get("referrer")
+    let policy_opt: Option<web_sys.ReferrerPolicy> = if params.get("referrer_policy") is .Some(value) {
+        match value {
+            "no-referrer" => .Some(.NoReferrer),
+            "origin" => .Some(.Origin),
+            "same-origin" => .Some(.SameOrigin),
+            "strict-origin" => .Some(.StrictOrigin),
+            _ => .None,
+        }
+    } else { .None }
+    let keepalive_opt: Option<bool> = if params.has("keepalive") { .Some(true) } else { .None }
+    let priority_opt: Option<web_sys.RequestPriority> = if params.get("priority") is .Some(value) {
+        match value {
+            "high" => .Some(.High),
+            "low" => .Some(.Low),
+            "auto" => .Some(.Auto),
+            _ => .None,
+        }
+    } else { .None }
+    let duplex_opt: Option<web_sys.RequestDuplex> = if params.has("duplex") { .Some(.Half) } else { .None }
+    let follow = params.has("follow")
+    let signal_opt: Option<web_sys.AbortSignal> = if params.get("timeout") is .Some(raw) {
+        let millis = std.num.parse_u64(raw) catch { _ => 10u64 }
+        let timer = web_sys.AbortSignal.timeout(millis)
+        if follow { .Some(web_sys.AbortSignal.any([req.inner.signal.clone(), move timer])) }
+        else { .Some(move timer) }
+    } else if params.has("abort") {
+        .Some(web_sys.AbortSignal.abort())
+    } else if follow {
+        .Some(req.inner.signal.clone())
+    } else { .None }
+
+    let inherit = params.get("cred") is .Some("inherit")
+    let explicit = params.get("cred") is .Some("explicit")
+    let copied_headers: Option<web_sys.Headers> = if explicit {
+        let .Ok(headers) = try web_sys.Headers.new(req.inner.headers.raw_entries()) else {
+            return reply(500, "headers")
+        }
+        .Some(move headers)
+    } else { .None }
+
+    let origin = if target == "global" {
+        match try worker.Env.text(env, "ORIGIN_URL") {
+            .Ok(value) => value,
+            .Err(_) => return reply(500, "origin"),
+        }
+    } else { "https://lab.invalid".clone() }
+    let target_url = "$origin$rest"
+    let init = web_sys.RequestInit {
+        method: method_opt, headers: copied_headers, body: body_init,
+        referrer: referrer_opt, referrer_policy: policy_opt, mode: mode_opt,
+        credentials: credentials_opt, cache: cache_opt, redirect: redirect_opt,
+        integrity: integrity_opt, keepalive: keepalive_opt, priority: priority_opt,
+        duplex: duplex_opt, signal: signal_opt,
+    }
+    let request = if inherit {
+        let .Ok(out) = try worker.Request.new(req.inner, init) else { return reply(400, "request") }
+        out.inner.url = target_url
+        out
+    } else {
+        let .Ok(out) = try worker.Request.new(target_url, init) else { return reply(400, "request") }
+        out
+    }
+    let report = params.has("meta")
+    request.stream_response = params.has("stream")
+    let state = State { report }
+    if target == "assets" { return env.assets("ASSETS").fetch(move request, move state) }
+    if target == "service" { return env.service("SVC").fetch(move request, move state) }
+    .Fetch(move request, move state)
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, _ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => {
+            if !state.report { return .Reply(move response) }
+            let status = response.inner.status
+            let url = response.inner.url.clone()
+            let redirected = response.inner.redirected
+            let text = response.text() ?? "".clone()
+            let meta = Meta { status, url, redirected, text }
+            let .Ok(meta_response) = try worker.Response.json(meta) else { return reply(500, "json") }
+            .Reply(move meta_response)
+        },
+        .Failed(error) => failed(error),
+        .Cache(_) => reply(500, "cache"),
+    }
+}

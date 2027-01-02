@@ -1,0 +1,38 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-events",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "vars": { "NOT_A_QUEUE": "local placeholder" },
+  "queues": {
+    "producers": [
+      { "binding": "JOBS", "queue": "workers-blood-jobs" },
+      { "binding": "BACKLOG", "queue": "workers-blood-backlog" },
+    ],
+    "consumers": [
+      {
+        "queue": "workers-blood-jobs",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_retries": 2,
+      },
+      {
+        "queue": "workers-blood-backlog",
+        "max_batch_size": 10,
+        "max_batch_timeout": 3,
+        "max_retries": 1,
+      },
+    ],
+  },
+  "triggers": { "crons": ["*/5 * * * *"] },
+  "build": {
+    "command": "vp run build",
+    "watch_dir": [
+      "src",
+      "../../pkg/worker/src",
+      "../../../pkg/web_sys/src",
+      "../../../pkg/router/src",
+      "../../pkg/worker_build",
+    ],
+  },
+}

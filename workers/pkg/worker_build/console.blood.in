@@ -1,0 +1,27 @@
+// Console output only. No span collection or implicit request logging.
+priv layer Console: std.Log needs { ConsoleOutput } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let code: i32 = match level {
+            .Trace => 0, .Debug => 1, .Info => 2, .Warn => 3, .Error => 4,
+        }
+        if target.is_empty() && fields.len == 0 { return ConsoleOutput.write(code, msg) }
+        let line = if target.is_empty() { msg.clone() } else { "[$target] $msg" }
+        for field in fields {
+            line.push(" ${field.key()}=")
+            match field {
+                .Str(_, v) => line.push(v),
+                .Int(_, v) => line.push("$v"),
+                .Uint(_, v) => line.push("$v"),
+                .Float(_, v) => line.push("$v"),
+                .Bool(_, v) => line.push("$v"),
+            }
+        }
+        ConsoleOutput.write(code, line)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>,
+        _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

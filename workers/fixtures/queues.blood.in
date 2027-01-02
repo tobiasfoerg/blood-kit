@@ -1,0 +1,118 @@
+namespace queue_probe
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+priv struct Job {
+    action: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn queue_error(err: worker.QueueError) -> worker.Step<State> {
+    match err {
+        .MissingBinding => plain(404, "missing"),
+        .WrongBinding => plain(409, "wrong"),
+        .Invalid => plain(400, "invalid"),
+        .LimitExceeded => plain(413, "limit"),
+        .Scope => plain(409, "scope"),
+        .Failed => plain(503, "unavailable"),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "url") }
+    let path = url.pathname()
+    let state = State { action: "http" }
+    let jobs = env.JOBS()
+    if req.inner.method == "GET" {
+        if path == "/metrics" { return .QueueMetrics(jobs.metrics(), move state) }
+        if path == "/metrics-missing" {
+            return .QueueMetrics(worker.Env.queue(env, "MISSING").metrics(), move state)
+        }
+        if path == "/metrics-wrong" {
+            return .QueueMetrics(worker.Env.queue(env, "STORE").metrics(), move state)
+        }
+        return plain(404, "path")
+    }
+    if req.inner.method != "POST" { return plain(405, "method") }
+    let op = match path {
+        "/bytes" => jobs.send(worker.QueueSend.bytes([0u8, 1, 2, 127, 128, 255, 254, 65, 0].to_vec())),
+        "/bytes-empty" => jobs.send(worker.QueueSend.bytes(Vec.filled(0, 0))),
+        "/mixed" => jobs.send_batch([
+            worker.QueueSend.text("mixed-text"),
+            worker.QueueSend.json(Job { action: "mixed-json" }),
+            worker.QueueSend.bytes(Vec.filled(0, 0)),
+            worker.QueueSend.bytes([0u8, 255, 128, 1].to_vec()),
+        ], .Some(0)),
+        "/large" => jobs.send(worker.QueueSend.bytes(Vec.filled(128001, 0))),
+        "/large-batch" => jobs.send_batch([
+            worker.QueueSend.bytes(Vec.filled(128000, 0)),
+            worker.QueueSend.bytes(Vec.filled(128000, 0)),
+            worker.QueueSend.bytes(Vec.filled(1, 0)),
+        ]),
+        "/batch-empty" => jobs.send_batch([]),
+        "/invalid-delay" => jobs.send(worker.QueueSend.bytes(Vec.filled(1, 0)).delay_seconds(86401)),
+        "/bad-binding" => worker.Env.queue(env, "").send(worker.QueueSend.bytes(Vec.filled(0, 0))),
+        _ => return plain(404, "path"),
+    }
+    .Queue(move op, move state)
+}
+
+pub fn fetch_resume(move event: worker.QueueMetricsEvent, state: State, _ctx: worker.Context)
+    -> worker.Step<State> {
+    let _ = state
+    match move event {
+        .Queue(result) => match result {
+            .Sent => plain(202, "sent"),
+            .Error(err) => queue_error(err),
+        },
+        .QueueMetrics(result) => match result {
+            .Metrics(m) => {
+                let oldest = match m.oldest_message_timestamp_ms {
+                    .Some(value) => "some:${value}",
+                    .None => "none",
+                }
+                plain(200, "metrics ${m.backlog_count} ${m.backlog_bytes} ${oldest}")
+            },
+            .Error(err) => queue_error(err),
+        },
+        _ => plain(500, "unexpected"),
+    }
+}
+
+pub fn fetch_queue(batch: worker.MessageBatch, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    let _ = env
+    for i in 0..batch.messages.len() {
+        let msg = batch.messages[i]
+        let index = i.to_u32()
+        if msg.is_binary {
+            if msg.bytes.len() > 0 && msg.bytes[0] == 250 {
+                let .Ok(_) = try ctx.retry(index, .Some(1)) else { return .Fail }
+                std.Log.info("queue retry bytes len=${msg.bytes.len()}")
+            } else {
+                let .Ok(_) = try ctx.ack(index) else { return .Fail }
+                let first: u8 = if msg.bytes.len() > 0 { msg.bytes[0] } else { 0 }
+                std.Log.info("queue ack bytes len=${msg.bytes.len()} first=$first")
+            }
+        } else if msg.is_text {
+            let .Ok(_) = try ctx.ack(index) else { return .Fail }
+            std.Log.info("queue ack text ${msg.body}")
+        } else {
+            let .Ok(job) = try msg.json<Job>() else { return .Fail }
+            let .Ok(_) = try ctx.ack(index) else { return .Fail }
+            std.Log.info("queue ack json ${job.action}")
+        }
+    }
+    .Done
+}

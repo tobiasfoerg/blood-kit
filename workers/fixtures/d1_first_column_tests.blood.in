@@ -1,0 +1,58 @@
+namespace worker
+
+// Stage alongside the real D1 adapter; see ../README.md.
+test "D1 first column normalizes no row and SQL null, but rejects a missing column" {
+    for present in [false, true] {
+        let info = std.bytes.of_str("{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"present\":$present}")
+        let .Success(response) = native_d1(0, info, b"null") else { assert false; return }
+        let .Some(first) = response.first else { assert false; return }
+        assert first.row.is_none() && first.value.is_none()
+    }
+    let missing = b"{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"message\":\"D1_COLUMN_NOTFOUND: payload\"}"
+    assert native_d1(9, missing, b"") is .Error(.MissingColumn)
+}
+
+test "D1 first column validates BLOB bytes and consumes the entire JSON result" {
+    let info = b"{\"tag\":\"firstColumn\",\"binding\":\"DB\"}"
+    let .Success(response) = native_d1(0, info, b" \t[0,255]\r\n") else { assert false; return }
+    let .Some(first) = response.first else { assert false; return }
+    let .Some(.Blob(bytes)) = first.value else { assert false; return }
+    assert bytes.len() == 2 && bytes[0] == 0 && bytes[1] == 255
+    for invalid in ["[256]", "[-1]", "[1.5]", "[0,255] {}", "", "9007199254740992"] {
+        assert native_d1(0, info, std.bytes.of_str(invalid)) is .Error(.ResultUnavailable(_))
+    }
+}
+
+test "D1 first column keeps the bookmark on unsafe or overflow recovery" {
+    let unsafe_info = b"{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"unsafe\":true,\"bookmark\":\"resume\"}"
+    let detail = "[{\"duration\":0,\"size_after\":0,\"rows_read\":1,\"rows_written\":0,\"last_row_id\":0,\"changed_db\":false,\"changes\":0}]"
+    let overflow_info = std.bytes.of_str("{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"overflow\":true,\"bookmark\":\"resume\",\"detail\":${std.json.encode(detail)}}")
+    let .Error(.ResultUnavailable(unsafe_reply)) = native_d1(0, unsafe_info, b"9007199254740992") else { assert false; return }
+    let .Error(.ResultUnavailable(overflow_reply)) = native_d1(0, overflow_info, b"") else { assert false; return }
+    assert unsafe_reply.bookmark == .Some("resume") && unsafe_reply.metadata.is_empty()
+    assert overflow_reply.bookmark == .Some("resume")
+    assert overflow_reply.metadata.len() == 1 && overflow_reply.metadata[0].rows_read == 1
+
+    let valid = b"[0,255]"
+    let completed = b"{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"bookmark\":\"resume\"}"
+    assert native_d1(0, completed, valid) is .Success(_)
+    assert native_d1(0, unsafe_info, valid) is .Error(.ResultUnavailable(_))
+    assert native_d1(0, overflow_info, valid) is .Error(.ResultUnavailable(_))
+}
+
+test "D1 first column counts raw value bytes and an escaped bookmark at the exact limit" {
+    let info = b"{\"tag\":\"firstColumn\",\"binding\":\"DB\",\"bookmark\":\"a\\\"\\\\\\n\"}"
+    let value = std.bytes.Bytes.with_capacity(4194255)
+    value.push_bytes(b" [")
+    // The limit allows 4,194,250 bytes for this value. Whitespace inside the
+    // array counts; the spaces outside it must not.
+    for _ in 0..4194247 { value.push_byte(' ') }
+    value.push_bytes(b"0] ")
+    let .Success(response) = native_d1(0, info, value.view_of()) else { assert false; return }
+    assert response.bookmark == .Some("a\"\\\n")
+    let one_over = std.bytes.Bytes.with_capacity(4194255)
+    one_over.push_bytes(b" [ ")
+    one_over.push_bytes(value.view_of()[2..value.len()])
+    let .Error(.ResultUnavailable(partial)) = native_d1(0, info, one_over.view_of()) else { assert false; return }
+    assert partial.bookmark == .Some("a\"\\\n") && partial.metadata.is_empty()
+}

@@ -1,0 +1,229 @@
+namespace worker
+
+/// A Cloudflare Send Email binding scoped to the current invocation. Only the
+/// structured `send({ from, to, subject, text })` operation is supported.
+pub struct SendEmail {
+    priv target: BindingRef,
+}
+
+pub fn Env.send_email(env: Env, name: str) -> SendEmail {
+    SendEmail { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// One plain-text outbound message. Addresses must be single ASCII mailboxes
+/// and subjects must be single-line. Bodies allow LF and CRLF.
+pub struct EmailMessage {
+    pub from: str,
+    pub to: str,
+    pub subject: str,
+    pub text: str,
+}
+
+pub struct SendEmailOperation {
+    priv invocation: u64,
+    priv command: SendEmailCommand,
+}
+
+/// Stage one outbound email. Return `Step.SendEmail(env.MAIL().send(move message), state)`
+/// and match `.SendEmail(result)` on `worker.SendEmailEvent`.
+pub fn SendEmail.send(email: SendEmail, move message: EmailMessage) -> SendEmailOperation {
+    SendEmailOperation {
+        invocation: email.target.invocation,
+        command: SendEmailCommand {
+            binding: email.target.name.clone(),
+            from: move message.from,
+            to: move message.to,
+            subject: move message.subject,
+            text: move message.text,
+        },
+    }
+}
+
+@derive(Copy)
+pub enum SendEmailError {
+    /// A message field, address or destination exceeded a configured or wire limit.
+    LimitExceeded,
+    /// A binding name or message field was invalid.
+    Invalid,
+    /// The host call failed without a more specific category.
+    Unavailable,
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or has no send method.
+    WrongBinding,
+    /// The handle or operation belongs to a stale invocation.
+    Scope,
+    /// The binding's configured destination does not permit this recipient.
+    RecipientDenied,
+    /// The sender is unverified or outside the binding's sender list.
+    SenderDenied,
+    /// The mail service failed to deliver the message.
+    DeliveryFailed,
+    /// This invocation already attempted a send, regardless of its outcome.
+    AlreadySent,
+    /// The binding configuration on the Worker is invalid.
+    Configuration,
+}
+
+/// Outcome of one outbound email operation. `Accepted` means the mail service
+/// accepted the message for delivery, not that it reached the recipient.
+@derive(Copy)
+pub enum SendEmailResult {
+    Accepted,
+    Error(SendEmailError),
+}
+
+/// Opt in to outbound email results without changing exhaustive matches on earlier events.
+pub enum SendEmailEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+    RateLimit(RateLimitResult),
+    SendEmail(SendEmailResult),
+}
+
+priv const SEND_EMAIL_MAX_BINDING_BYTES: u64 = 256
+priv const SEND_EMAIL_MAX_ADDRESS_BYTES: u64 = 254
+priv const SEND_EMAIL_MAX_LOCAL_BYTES: u64 = 64
+priv const SEND_EMAIL_MAX_LABEL_BYTES: u64 = 63
+priv const SEND_EMAIL_MAX_SUBJECT_BYTES: u64 = 256
+priv const SEND_EMAIL_MAX_TEXT_BYTES: u64 = 65536
+
+@derive(std.Json)
+priv struct SendEmailCommand {
+    binding: str,
+    from: str,
+    to: str,
+    subject: str,
+    text: str,
+    error: u32 = 0,
+}
+
+/// Do not send stale, invalid or oversized operations to the host. Rejected
+/// packets omit the binding and every message field so no content leaks.
+pub fn send_email_packet(move action: SendEmailOperation, invocation: u64) -> str {
+    let SendEmailOperation { invocation: owner, command: op } = move action
+    let code: u32 = if owner != invocation { 15 }
+        else if op.binding.is_empty() || op.binding.len > SEND_EMAIL_MAX_BINDING_BYTES { 8 }
+        else if !send_email_mailbox(op.from) || !send_email_mailbox(op.to) { 8 }
+        else if op.subject.is_empty() { 8 }
+        else if op.subject.len > SEND_EMAIL_MAX_SUBJECT_BYTES { 7 }
+        else if !send_email_subject(op.subject) { 8 }
+        else if op.text.is_empty() { 8 }
+        else if op.text.len > SEND_EMAIL_MAX_TEXT_BYTES { 7 }
+        else if !send_email_content(op.text) { 8 }
+        else { 0 }
+    if code != 0 {
+        return std.json.encode(SendEmailCommand {
+            binding: "",
+            from: "",
+            to: "",
+            subject: "",
+            text: "",
+            error: code,
+        })
+    }
+    std.json.encode(op)
+}
+
+priv fn send_email_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// A single conservative ASCII mailbox: local 1..64 bytes of alnum and ._%+-
+// without leading, trailing or consecutive dots; then at least two domain
+// labels of 1..63 alnum/hyphen bytes without leading or trailing hyphens.
+priv fn send_email_mailbox(address: str) -> bool {
+    if address.is_empty() || address.len > SEND_EMAIL_MAX_ADDRESS_BYTES { return false }
+    let seen_at = false
+    let at_pos: u64 = 0
+    for i in 0..address.len() {
+        if address.byte(i) == '@' {
+            if seen_at { return false }
+            seen_at = true
+            at_pos = i
+        }
+    }
+    if !seen_at { return false }
+    if at_pos == 0 || at_pos > SEND_EMAIL_MAX_LOCAL_BYTES { return false }
+    for i in 0..at_pos {
+        let b = address.byte(i)
+        if b == '.' {
+            if i == 0 || i + 1 == at_pos || address.byte(i - 1) == '.' { return false }
+        } else if !(send_email_ascii_alnum(b) || b == '_' || b == '%' || b == '+' || b == '-') {
+            return false
+        }
+    }
+    let domain_start = at_pos + 1
+    if domain_start >= address.len() { return false }
+    let labels: u64 = 0
+    let label_len: u64 = 0
+    let i: u64 = domain_start
+    while i < address.len() {
+        let b = address.byte(i)
+        if b == '.' {
+            if label_len == 0 || label_len > SEND_EMAIL_MAX_LABEL_BYTES { return false }
+            if address.byte(i - 1) == '-' { return false }
+            labels += 1
+            label_len = 0
+        } else {
+            if !(send_email_ascii_alnum(b) || b == '-') { return false }
+            if b == '-' && label_len == 0 { return false }
+            label_len += 1
+            if label_len > SEND_EMAIL_MAX_LABEL_BYTES { return false }
+        }
+        i += 1
+    }
+    if label_len == 0 || address.byte(address.len() - 1) == '-' { return false }
+    labels += 1
+    labels >= 2
+}
+
+priv fn send_email_subject(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+// Valid UTF-8 text may contain LF and CRLF, but never NUL or a bare CR.
+priv fn send_email_content(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 0 { return false }
+        if b == '\r' {
+            if i + 1 >= value.len() || value.byte(i + 1) != '\n' { return false }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+pub fn send_email_result(code: u32) -> SendEmailResult {
+    match code {
+        0 => .Accepted,
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        9 => .Error(.Unavailable),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        40 => .Error(.RecipientDenied),
+        41 => .Error(.SenderDenied),
+        42 => .Error(.DeliveryFailed),
+        43 => .Error(.AlreadySent),
+        44 => .Error(.Configuration),
+        _ => .Error(.Unavailable),
+    }
+}

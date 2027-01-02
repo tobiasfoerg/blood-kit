@@ -1,0 +1,10 @@
+namespace events_demo
+
+// The local workerd test runner rejects a failed step.
+pub fn fetch_test(controller: worker.TestController, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    if (try ctx.no_retry()).is_ok() { return .Fail }
+    if (try ctx.ack_all()).is_ok() { return .Fail }
+    std.Log.info("events test scoped")
+    .Done
+}

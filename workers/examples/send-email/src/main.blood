@@ -1,0 +1,37 @@
+namespace send_email_demo
+
+@derive(Copy, std.Json)
+pub struct State {
+    pub ticket: u32,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "POST" { return reply(405, "POST required") }
+    let message = worker.EmailMessage {
+        from: "alerts@example.invalid",
+        to: "ops@example.invalid",
+        subject: "Example alert",
+        text: "Ticket 42 is ready.",
+    }
+    .SendEmail(env.NOTIFY().send(move message), State { ticket: 42 })
+}
+
+pub fn fetch_resume(move event: worker.SendEmailEvent, state: State, _ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .SendEmail(result) => match result {
+            .Accepted => reply(202, "Accepted ticket ${state.ticket}"),
+            .Error(.RecipientDenied) | .Error(.SenderDenied) => reply(403, "Denied"),
+            .Error(.DeliveryFailed) => reply(502, "Delivery failed"),
+            .Error(_) => reply(503, "Send unavailable"),
+        },
+        _ => reply(500, "Unexpected event"),
+    }
+}

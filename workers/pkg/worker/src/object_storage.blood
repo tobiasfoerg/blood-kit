@@ -1,0 +1,671 @@
+namespace worker
+
+/// One value in object-local storage. SQLite uses `Null`, `Int`, `Real`, `Text`
+/// and `Blob`; the synchronous object KV API also accepts `Bool`. SQL bindings
+/// reject `Bool`; encode structured KV values as text yourself or use SQL.
+pub enum ObjectValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// Why a typed column getter could not return a value.
+@derive(Copy)
+pub enum ObjectColumnError {
+    Missing,
+    Null,
+    Mismatch,
+}
+
+/// Reason a synchronous object storage operation did not complete.
+@derive(Copy)
+pub enum ObjectStorageError {
+    /// The call is outside an object turn, or the SQLite/KV backend is absent.
+    Unavailable,
+    /// Invalid key, SQL, bound parameter, option or batch member.
+    Invalid,
+    /// A size, row or batch limit was exceeded.
+    LimitExceeded,
+    /// A constraint failed and the statement or staged transaction rolled back.
+    Constraint,
+    /// Another SQLite failure rolled the statement or staged transaction back.
+    Sql,
+}
+
+/// One result row with named, typed getters. Duplicate column names collapse;
+/// use an explicit SQL alias when both matter.
+pub struct ObjectSqlRow {
+    priv columns: Map<str, ObjectValue>,
+}
+
+/// A synchronous `ctx.storage.sql.exec` result. `rows` is empty for writes.
+/// `rows_read` and `rows_written` are the cursor counters after consuming every
+/// row. Integral REAL cells can arrive as `.Int` because JavaScript numbers do
+/// not distinguish SQLite integer and real storage classes.
+@derive(std.Json)
+pub struct ObjectSqlResult {
+    pub rows: Vec<ObjectSqlRow>,
+    pub columns: Vec<str>,
+    pub rows_read: u64,
+    pub rows_written: u64,
+}
+
+/// One key and value returned by `ObjectStorage.kv_list`.
+@derive(std.Json)
+pub struct ObjectKvEntry {
+    pub key: str,
+    pub value: ObjectValue,
+}
+
+/// Options for the synchronous KV list API. Keys are ordered by UTF-8 bytes.
+/// `start` and `start_after` cannot both be set. `limit` must be between 1 and
+/// 10,000 when present; responses are also bounded by the 4 MiB wire limit.
+@derive(std.Json)
+pub struct ObjectKvList {
+    pub prefix: Option<str> = .None,
+    pub start: Option<str> = .None,
+    @std.Json(rename: "startAfter") pub start_after: Option<str> = .None,
+    pub end: Option<str> = .None,
+    pub reverse: bool = false,
+    pub limit: Option<u32> = .None,
+}
+
+priv enum ObjectBatchOp {
+    Sql(str, Vec<ObjectValue>),
+    KvPut(str, ObjectValue),
+    KvDelete(str),
+}
+
+/// A staged transaction batch. Stages SQL statements and KV mutations in Blood
+/// memory; nothing reaches the host until [[ObjectStorage.commit]] or a
+/// successful [[ObjectStorage.transaction]] callback.
+pub struct ObjectBatch {
+    priv ops: Vec<ObjectBatchOp> = [],
+}
+
+/// Synchronous object-local storage for a Durable Object turn. Every method
+/// takes the current object `ctx` first. Operations run while the object
+/// callback is executing; they cannot suspend or cross a `Step` wait. The
+/// runtime's input gate prevents other object events from interleaving with
+/// this synchronous turn.
+///
+/// Object-local storage is separate from D1 bindings. SQL uses the object's
+/// embedded SQLite database and the KV methods use its synchronous
+/// `ctx.storage.kv` API (backed by the same database in SQLite-backed objects).
+pub service ObjectStorage {
+    /// Run one synchronous SQLite statement (or semicolon-separated batch whose
+    /// bindings apply to the last statement) with positional `?` bindings.
+    fn sql(ctx: Context, sql: str, params: Vec<ObjectValue>) -> ObjectSqlResult
+        fails { ObjectStorageError }
+
+    /// Read one KV key; `.None` means absent and `.Some(.Null)` means stored null.
+    fn kv_get(ctx: Context, key: str) -> Option<ObjectValue> fails { ObjectStorageError }
+
+    /// Store one KV value synchronously.
+    fn kv_put(ctx: Context, key: str, value: ObjectValue) fails { ObjectStorageError }
+
+    /// Delete one KV key; returns whether it existed.
+    fn kv_delete(ctx: Context, key: str) -> bool fails { ObjectStorageError }
+
+    /// List KV entries synchronously in UTF-8 key order.
+    fn kv_list(ctx: Context, options: ObjectKvList) -> Vec<ObjectKvEntry>
+        fails { ObjectStorageError }
+
+    /// Execute a staged batch atomically in one `storage.transactionSync`
+    /// callback. A failed statement or KV mutation rolls back the whole batch.
+    /// Returns SQL results in statement order; KV mutations have no result.
+    fn commit(ctx: Context, batch: ObjectBatch) -> Vec<ObjectSqlResult>
+        fails { ObjectStorageError }
+}
+
+/// Create an empty staged transaction batch.
+pub fn ObjectBatch.new() -> ObjectBatch {
+    ObjectBatch { ops: [] }
+}
+
+/// Stage one SQL statement with bound values. Validation and execution happen
+/// at commit; invalid SQL, parameters or limits fail there without touching
+/// storage.
+pub fn ObjectBatch.sql(mut batch: ObjectBatch, sql: str, params: Vec<ObjectValue> = []) {
+    batch.ops.push(.Sql(sql.clone(), params.clone()))
+}
+
+/// Stage a KV write. A later staged write to the same key wins inside the batch.
+pub fn ObjectBatch.kv_put(mut batch: ObjectBatch, key: str, move value: ObjectValue) {
+    batch.ops.push(.KvPut(key.clone(), move value))
+}
+
+/// Stage a KV delete. A missing key is a successful no-op.
+pub fn ObjectBatch.kv_delete(mut batch: ObjectBatch, key: str) {
+    batch.ops.push(.KvDelete(key.clone()))
+}
+
+/// Number of staged operations.
+pub fn ObjectBatch.len(batch: ObjectBatch) -> u64 {
+    batch.ops.len()
+}
+
+/// Whether no operation has been staged.
+pub fn ObjectBatch.is_empty(batch: ObjectBatch) -> bool {
+    batch.ops.len() == 0
+}
+
+/// Run a Blood callback over a staged batch. The callback is infallible and
+/// returns `Result<T, E>`:
+///
+/// - `.Err(e)` discards the batch and returns `.Err(e)` without writing.
+/// - `.Ok(value)` commits the staged batch atomically, then returns `.Ok(value)`.
+///
+/// A callback that fails, traps or returns before reaching the commit call never
+/// executes any staged operation. Because the callback runs entirely in Blood,
+/// no Wasm reentry is needed inside the host's synchronous transaction.
+pub fn ObjectStorage.transaction<T, E>(
+    ctx: Context,
+    body: (mut ObjectBatch) -> Result<T, E>,
+) -> Result<T, E> needs { ObjectStorage } fails { ObjectStorageError } {
+    let batch = ObjectBatch.new()
+    match body(mut batch) {
+        .Err(error) => .Err(move error),
+        .Ok(value) => {
+            let _ = ObjectStorage.commit(ctx, batch)?
+            return .Ok(move value)
+        },
+    }
+}
+
+/// Convenience wrapper for `ObjectStorage.sql`.
+pub fn Context.object_sql(ctx: Context, sql: str, params: Vec<ObjectValue> = [])
+    -> ObjectSqlResult needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.sql(ctx, sql, params)?
+}
+
+/// Convenience wrapper for `ObjectStorage.kv_get`.
+pub fn Context.object_kv_get(ctx: Context, key: str) -> Option<ObjectValue>
+    needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.kv_get(ctx, key)?
+}
+
+/// Convenience wrapper for `ObjectStorage.kv_put`.
+pub fn Context.object_kv_put(ctx: Context, key: str, value: ObjectValue)
+    needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.kv_put(ctx, key, value)?
+}
+
+/// Convenience wrapper for `ObjectStorage.kv_delete`.
+pub fn Context.object_kv_delete(ctx: Context, key: str) -> bool
+    needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.kv_delete(ctx, key)?
+}
+
+/// Convenience wrapper for `ObjectStorage.kv_list`.
+pub fn Context.object_kv_list(ctx: Context, options: ObjectKvList = ObjectKvList {})
+    -> Vec<ObjectKvEntry> needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.kv_list(ctx, options)?
+}
+
+/// Convenience wrapper for [[ObjectStorage.transaction]].
+pub fn Context.object_transaction<T, E>(
+    ctx: Context,
+    body: (mut ObjectBatch) -> Result<T, E>,
+) -> Result<T, E> needs { ObjectStorage } fails { ObjectStorageError } {
+    ObjectStorage.transaction(ctx, body)?
+}
+
+/// A text column, or `.None` for a missing, NULL or wrong-type cell.
+pub fn ObjectSqlRow.text(row: ObjectSqlRow, name: str) -> Option<str> {
+    row.try_text(name).ok()
+}
+
+/// An integer column, when the cell is a safe integer.
+pub fn ObjectSqlRow.int(row: ObjectSqlRow, name: str) -> Option<i64> {
+    match row.columns.get_view_str(name) {
+        .Some(.Int(value)) => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A numeric column as a float; integer cells convert exactly.
+pub fn ObjectSqlRow.real(row: ObjectSqlRow, name: str) -> Option<f64> {
+    match row.columns.get_view_str(name) {
+        .Some(.Real(value)) => .Some(value),
+        .Some(.Int(value)) => .Some(value.to_f64()),
+        _ => .None,
+    }
+}
+
+/// A blob column as raw bytes.
+pub fn ObjectSqlRow.blob(row: ObjectSqlRow, name: str) -> Option<Vec<u8>> {
+    row.try_blob(name).ok()
+}
+
+/// Whether the row contains the named column.
+pub fn ObjectSqlRow.has(row: ObjectSqlRow, name: str) -> bool {
+    row.columns.contains(name)
+}
+
+/// The typed value of one named column, if present.
+pub fn ObjectSqlRow.value(row: ObjectSqlRow, name: str) -> Option<ObjectValue> {
+    row.columns.lookup(name)
+}
+
+/// A text column, distinguishing missing, NULL and wrong-type cells.
+pub fn ObjectSqlRow.try_text(row: ObjectSqlRow, name: str) -> Result<str, ObjectColumnError> {
+    let .Some(cell) = row.columns.get_view_str(name) else { return .Err(.Missing) }
+    if cell is .Null { return .Err(.Null) }
+    if !(cell is .Text(_)) { return .Err(.Mismatch) }
+    let .Text(value) = cell.to_owned() else { return .Err(.Mismatch) }
+    .Ok(move value)
+}
+
+/// An integer column, distinguishing missing, NULL and wrong-type cells.
+pub fn ObjectSqlRow.try_int(row: ObjectSqlRow, name: str) -> Result<i64, ObjectColumnError> {
+    match row.columns.get_view_str(name) {
+        .Some(.Int(value)) => .Ok(value),
+        .Some(.Null) => .Err(.Null),
+        .Some(_) => .Err(.Mismatch),
+        .None => .Err(.Missing),
+    }
+}
+
+/// A numeric column as a float, distinguishing missing, NULL and wrong-type cells.
+pub fn ObjectSqlRow.try_real(row: ObjectSqlRow, name: str) -> Result<f64, ObjectColumnError> {
+    match row.columns.get_view_str(name) {
+        .Some(.Real(value)) => .Ok(value),
+        .Some(.Int(value)) => .Ok(value.to_f64()),
+        .Some(.Null) => .Err(.Null),
+        .Some(_) => .Err(.Mismatch),
+        .None => .Err(.Missing),
+    }
+}
+
+/// A blob column, distinguishing missing, NULL and wrong-type cells.
+pub fn ObjectSqlRow.try_blob(row: ObjectSqlRow, name: str) -> Result<Vec<u8>, ObjectColumnError> {
+    let .Some(cell) = row.columns.get_view_str(name) else { return .Err(.Missing) }
+    if cell is .Null { return .Err(.Null) }
+    if !(cell is .Blob(_)) { return .Err(.Mismatch) }
+    let .Blob(value) = cell.to_owned() else { return .Err(.Mismatch) }
+    .Ok(move value)
+}
+
+priv const OBJ_SAFE_INT: i64 = 9007199254740991
+priv const OBJ_SAFE_REAL: f64 = 9007199254740991.0
+priv const OBJ_MAX_SQL: u64 = 1000000
+priv const OBJ_MAX_VALUE: u64 = 2000000
+priv const OBJ_MAX_KEY: u64 = 2048
+priv const OBJ_MAX_PARAMS: u64 = 100
+priv const OBJ_MAX_BATCH: u64 = 1000
+priv const OBJ_MAX_LIST: u32 = 10000
+priv const OBJ_MAX_REQUEST: u64 = 4194304
+
+priv fn object_storage_json_bad(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at: at, field: .None, expected: expected.clone(), found }
+}
+
+priv fn object_storage_parse_number(raw: [u8], start: u64) -> ObjectValue fails { std.json.Bad } {
+    let int_result = try std.json.decode_bytes<i64>(raw)
+    match int_result {
+        .Ok(value) => {
+            if value < -OBJ_SAFE_INT || value > OBJ_SAFE_INT {
+                fail object_storage_json_bad(start, "a safe integer", .Number)
+            }
+            .Int(value)
+        },
+        .Err(_) => {
+            let real_result = try std.json.decode_bytes<f64>(raw)
+            let number: f64 = match real_result {
+                .Ok(value) => value,
+                .Err(_) => fail object_storage_json_bad(start, "a finite number", .Number),
+            }
+            if !std.f64.is_finite(number) {
+                fail object_storage_json_bad(start, "a finite number", .Number)
+            }
+            if std.f64.fract(number) == 0.0 && number.abs() > OBJ_SAFE_REAL {
+                fail object_storage_json_bad(start, "a safe integer", .Number)
+            }
+            .Real(number)
+        },
+    }
+}
+
+impl std.Json for ObjectValue {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Null => std.json.put(mut out, mut at, "null"),
+            .Bool(value) => std.json.put(mut out, mut at, if value { "true" } else { "false" }),
+            .Int(number) => std.Json.to_json(number, mut out, mut at),
+            .Real(number) => std.Json.to_json(number, mut out, mut at),
+            .Text(text) => std.json.put_str(mut out, mut at, text),
+            .Blob(bytes) => std.Json.to_json(bytes, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ObjectValue fails { std.json.Bad } {
+        std.Json.from_json_at<ObjectValue>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ObjectValue fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        if start >= bytes.len {
+            fail object_storage_json_bad(start, "an object value", .End)
+        }
+        let end: u64 = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let first: u8 = bytes[start]
+        let value: ObjectValue = if first == 'n' {
+            .Null
+        } else if first == 't' || first == 'f' {
+            let flag = std.json.decode_bytes<bool>(bytes[start..end])?
+            .Bool(flag)
+        } else if first == '"' {
+            let pos: u64 = start
+            let text = std.json.get_str(bytes, mut pos)?
+            .Text(move text)
+        } else if first == '[' {
+            let blob: Vec<u8> = std.json.decode_bytes<Vec<u8>>(bytes[start..end])?
+            .Blob(move blob)
+        } else if first == '-' || (first >= '0' && first <= '9') {
+            object_storage_parse_number(bytes[start..end], start)?
+        } else {
+            let token: std.json.Token = if first == '{' { .Open }
+                else if first == ']' { .CloseList }
+                else if first == '}' { .Close }
+                else { .Other }
+            fail object_storage_json_bad(start, "null, boolean, string, safe number or byte array", token)
+        }
+        at = end
+        value
+    }
+
+    fn absent() -> ObjectValue fails { std.json.Bad } {
+        fail object_storage_json_bad(0, "ObjectValue", .Missing)
+    }
+}
+
+impl std.Json for ObjectSqlRow {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.columns, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ObjectSqlRow fails { std.json.Bad } {
+        std.Json.from_json_at<ObjectSqlRow>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ObjectSqlRow fails { std.json.Bad } {
+        let columns: Map<str, ObjectValue> = std.Json.from_json_at<Map<str, ObjectValue>>(bytes, mut at, depth)?
+        ObjectSqlRow { columns: move columns }
+    }
+
+    fn absent() -> ObjectSqlRow fails { std.json.Bad } {
+        fail object_storage_json_bad(0, "ObjectSqlRow", .Missing)
+    }
+}
+
+@derive(std.Json)
+priv struct ObjectHostReply {
+    ok: bool = false,
+    error_name: str = "",
+    error_message: str = "",
+    rows: Vec<ObjectSqlRow> = [],
+    columns: Vec<str> = [],
+    rows_read: u64 = 0,
+    rows_written: u64 = 0,
+    results: Vec<ObjectSqlResult> = [],
+    present: bool = false,
+    value: Option<ObjectValue> = .None,
+    entries: Vec<ObjectKvEntry> = [],
+    deleted: bool = false,
+}
+
+priv fn object_storage_valid_sql(sql: str) -> bool {
+    if sql.trim().is_empty() || sql.len() > OBJ_MAX_SQL { return false }
+    for i in 0..sql.len() {
+        if sql.byte(i) == 0 { return false }
+    }
+    true
+}
+
+priv fn object_storage_valid_key(key: str) -> bool {
+    if key.len() > OBJ_MAX_KEY { return false }
+    for i in 0..key.len() {
+        if key.byte(i) == 0 { return false }
+    }
+    true
+}
+
+priv fn object_storage_valid_kv_value(value: ObjectValue) -> bool {
+    match value {
+        .Null | .Bool(_) => true,
+        .Int(number) => number >= -OBJ_SAFE_INT && number <= OBJ_SAFE_INT,
+        .Real(number) => std.f64.is_finite(number),
+        .Text(text) => text.len() <= OBJ_MAX_VALUE,
+        .Blob(bytes) => bytes.len() <= OBJ_MAX_VALUE,
+    }
+}
+
+priv fn object_storage_valid_sql_value(value: ObjectValue) -> bool {
+    if value is .Bool(_) { return false }
+    object_storage_valid_kv_value(value)
+}
+
+priv fn object_storage_valid_sql_params(params: Vec<ObjectValue>) -> bool {
+    if params.len() > OBJ_MAX_PARAMS { return false }
+    for i in 0..params.len() {
+        if !object_storage_valid_sql_value(params[i]) { return false }
+    }
+    true
+}
+
+priv fn object_storage_valid_list(options: ObjectKvList) -> bool {
+    if options.start is .Some(_) && options.start_after is .Some(_) { return false }
+    if options.prefix is .Some(value) && value.len() > OBJ_MAX_KEY { return false }
+    if options.start is .Some(value) && value.len() > OBJ_MAX_KEY { return false }
+    if options.start_after is .Some(value) && value.len() > OBJ_MAX_KEY { return false }
+    if options.end is .Some(value) && value.len() > OBJ_MAX_KEY { return false }
+    if options.limit is .Some(value) {
+        if value == 0 || value > OBJ_MAX_LIST { return false }
+    }
+    true
+}
+
+priv fn object_storage_contains_ci(text: str, needle: str) -> bool {
+    let width = needle.len()
+    if width == 0 { return true }
+    if text.len() < width { return false }
+    let last = text.len() - width
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let same = true
+        while j < width && same {
+            let left = text.byte(i + j)
+            let right = needle.byte(j)
+            let l = if left >= 'A' && left <= 'Z' { left + 32 } else { left }
+            let r = if right >= 'A' && right <= 'Z' { right + 32 } else { right }
+            if l != r { same = false }
+            j += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn object_storage_classify(name: str, message: str) -> ObjectStorageError {
+    if name == "ObjectStorageUnavailable" { return .Unavailable }
+    if name == "ObjectStorageInvalid" { return .Invalid }
+    if name == "ObjectStorageLimitExceeded" || name == "RangeError" { return .LimitExceeded }
+    if object_storage_contains_ci(message, "constraint failed") ||
+       object_storage_contains_ci(message, "SQLITE_CONSTRAINT") { return .Constraint }
+    if object_storage_contains_ci(message, "syntax error") ||
+       object_storage_contains_ci(message, "SQLITE_ERROR") ||
+       object_storage_contains_ci(message, "SQLITE_MISMATCH") { return .Sql }
+    if object_storage_contains_ci(message, "too big") ||
+       object_storage_contains_ci(message, "too many") ||
+       object_storage_contains_ci(message, "too large") ||
+       object_storage_contains_ci(message, "limit") { return .LimitExceeded }
+    .Unavailable
+}
+
+priv fn object_storage_parse_reply(response: str) -> ObjectHostReply fails { ObjectStorageError } {
+    let reply = match try std.json.decode<ObjectHostReply>(response) {
+        .Ok(value) => value,
+        .Err(_) => fail .Unavailable,
+    }
+    if !reply.ok { fail object_storage_classify(reply.error_name, reply.error_message) }
+    reply
+}
+
+/// Internal adapter helper: validate and encode one synchronous SQL request.
+pub fn object_storage_sql_request(sql: str, params: Vec<ObjectValue>) -> str
+    fails { ObjectStorageError } {
+    if !object_storage_valid_sql(sql) || !object_storage_valid_sql_params(params) {
+        fail .Invalid
+    }
+    let request = "{\"op\":\"sql\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}"
+    if request.len > OBJ_MAX_REQUEST { fail .LimitExceeded }
+    request
+}
+
+/// Internal adapter helper: validate and encode a KV get request.
+pub fn object_storage_kv_get_request(key: str) -> str fails { ObjectStorageError } {
+    if !object_storage_valid_key(key) { fail .Invalid }
+    "{\"op\":\"kv_get\",\"key\":${std.json.encode(key)}}"
+}
+
+/// Internal adapter helper: validate and encode a KV put request.
+pub fn object_storage_kv_put_request(key: str, value: ObjectValue) -> str
+    fails { ObjectStorageError } {
+    if !object_storage_valid_key(key) || !object_storage_valid_kv_value(value) {
+        fail .Invalid
+    }
+    let request = "{\"op\":\"kv_put\",\"key\":${std.json.encode(key)},\"value\":${std.json.encode(value)}}"
+    if request.len > OBJ_MAX_REQUEST { fail .LimitExceeded }
+    request
+}
+
+/// Internal adapter helper: validate and encode a KV delete request.
+pub fn object_storage_kv_delete_request(key: str) -> str fails { ObjectStorageError } {
+    if !object_storage_valid_key(key) { fail .Invalid }
+    "{\"op\":\"kv_delete\",\"key\":${std.json.encode(key)}}"
+}
+
+priv fn object_storage_kv_list_options(options: ObjectKvList) -> str {
+    let out = "{"
+    let first = true
+    if options.prefix is .Some(value) {
+        out.push("\"prefix\":${std.json.encode(value)}")
+        first = false
+    }
+    if options.start is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"start\":${std.json.encode(value)}")
+        first = false
+    }
+    if options.start_after is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"startAfter\":${std.json.encode(value)}")
+        first = false
+    }
+    if options.end is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"end\":${std.json.encode(value)}")
+        first = false
+    }
+    if options.reverse {
+        if !first { out.push(",") }
+        out.push("\"reverse\":true")
+        first = false
+    }
+    if options.limit is .Some(value) {
+        if !first { out.push(",") }
+        out.push("\"limit\":${value}")
+    }
+    out.push("}")
+    out
+}
+
+/// Internal adapter helper: validate and encode a KV list request.
+pub fn object_storage_kv_list_request(options: ObjectKvList) -> str fails { ObjectStorageError } {
+    if !object_storage_valid_list(options) { fail .Invalid }
+    let request = "{\"op\":\"kv_list\",\"options\":${object_storage_kv_list_options(options)}}"
+    if request.len > OBJ_MAX_REQUEST { fail .LimitExceeded }
+    request
+}
+
+/// Internal adapter helper: validate and encode a staged transaction batch.
+pub fn object_storage_commit_request(batch: ObjectBatch) -> str fails { ObjectStorageError } {
+    if batch.ops.len() > OBJ_MAX_BATCH { fail .LimitExceeded }
+    let out = "{\"op\":\"commit\",\"batch\":["
+    for i in 0..batch.ops.len() {
+        if i > 0 { out.push(",") }
+        match batch.ops[i] {
+            .Sql(sql, params) => {
+                if !object_storage_valid_sql(sql) || !object_storage_valid_sql_params(params) {
+                    fail .Invalid
+                }
+                out.push("{\"op\":\"sql\",\"sql\":${std.json.encode(sql)},\"params\":${std.json.encode(params)}}")
+            },
+            .KvPut(key, value) => {
+                if !object_storage_valid_key(key) || !object_storage_valid_kv_value(value) {
+                    fail .Invalid
+                }
+                out.push("{\"op\":\"kv_put\",\"key\":${std.json.encode(key)},\"value\":${std.json.encode(value)}}")
+            },
+            .KvDelete(key) => {
+                if !object_storage_valid_key(key) { fail .Invalid }
+                out.push("{\"op\":\"kv_delete\",\"key\":${std.json.encode(key)}}")
+            },
+        }
+    }
+    out.push("]}")
+    if out.len > OBJ_MAX_REQUEST { fail .LimitExceeded }
+    out
+}
+
+/// Internal adapter helper: decode an SQL host reply.
+pub fn object_storage_decode_sql(response: str) -> ObjectSqlResult fails { ObjectStorageError } {
+    let reply = object_storage_parse_reply(response)?
+    ObjectSqlResult {
+        rows: reply.rows,
+        columns: reply.columns,
+        rows_read: reply.rows_read,
+        rows_written: reply.rows_written,
+    }
+}
+
+/// Internal adapter helper: decode a KV get host reply.
+pub fn object_storage_decode_kv_get(response: str) -> Option<ObjectValue>
+    fails { ObjectStorageError } {
+    let reply = object_storage_parse_reply(response)?
+    if !reply.present { return .None }
+    let .Some(value) = reply.value else { fail .Unavailable }
+    .Some(move value)
+}
+
+/// Internal adapter helper: decode a KV delete host reply.
+pub fn object_storage_decode_kv_delete(response: str) -> bool fails { ObjectStorageError } {
+    let reply = object_storage_parse_reply(response)?
+    reply.deleted
+}
+
+/// Internal adapter helper: decode a KV list host reply.
+pub fn object_storage_decode_kv_list(response: str) -> Vec<ObjectKvEntry>
+    fails { ObjectStorageError } {
+    let reply = object_storage_parse_reply(response)?
+    reply.entries
+}
+
+/// Internal adapter helper: decode a staged commit host reply.
+pub fn object_storage_decode_commit(response: str) -> Vec<ObjectSqlResult>
+    fails { ObjectStorageError } {
+    let reply = object_storage_parse_reply(response)?
+    reply.results
+}
+
+/// Internal adapter helper: decode a mutation reply with no payload.
+pub fn object_storage_decode_ok(response: str) -> () fails { ObjectStorageError } {
+    let _ = object_storage_parse_reply(response)?
+}

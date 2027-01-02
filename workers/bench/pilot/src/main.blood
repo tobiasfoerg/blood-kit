@@ -1,0 +1,78 @@
+namespace pilot
+
+priv fn query(move _n: u64) -> str {
+    "q=hello%20world&tag=one&tag=two&currency=%E2%82%AC"
+}
+
+priv fn validate(_n: u64, _input: view str, output: view str) -> str {
+    if output == "q=hello+world&tag=one&tag=two&currency=%E2%82%AC" { "" } else { "wrong form encoding" }
+}
+
+// Match the unsigned 32-bit xorshift used to seed Wrangler in workload.mjs.
+priv fn payload(size: u64, lane: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    let x = (size * 17 + lane + 1).to_u32()
+    for _ in 0..size {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        bytes.push((x & 255).to_u8())
+    }
+    bytes
+}
+
+priv fn register(mut b: deltick.Suite, id: str, clients: u64, requests: u64, move inputs: Vec<deltick.HttpInput>) {
+    b.http("$id-c$clients", deltick.Http {
+        url: "http://127.0.0.1/", ready: "/http", requests, concurrency: clients,
+        keep_alive: true, warmup_requests: 16, inputs: move inputs
+    })
+}
+
+priv fn workloads(mut b: deltick.Suite, clients: u64) {
+    let small = 64 + clients * 8
+    register(mut b, "http", clients, small, [deltick.HttpInput {
+        path: "/http", bytes: std.bytes.of_str("hello"), content_type: .Some("text/plain")
+    }])
+    register(mut b, "json", clients, small, [deltick.HttpInput {
+        path: "/json", bytes: std.bytes.of_str("{\"ok\":true,\"message\":\"hello\",\"count\":42}"),
+        content_type: .Some("application/json")
+    }])
+    register(mut b, "stream", clients, small, [deltick.HttpInput {
+        path: "/stream", bytes: Vec.filled(131072, 120u8), content_type: .Some("application/octet-stream")
+    }])
+    for route in ["get", "use", "chain"] {
+        let prefix = if route == "chain" { "l" } else { "b" }
+        for size in [64u64, 131072u64, 2097152u64] {
+            let count = if size != 2097152 { small } else if clients == 8 { 48u64 } else { 32u64 }
+            // c1 cycles through eight keys. Each c8 connection owns one key.
+            let inputs: Vec<deltick.HttpInput> = []
+            for lane in 0..8 {
+                let bytes = payload(size, lane)
+                if route == "use" { bytes[0] = bytes[0] ^ 255 }
+                inputs.push(deltick.HttpInput {
+                    path: "/$route/$prefix$size-$lane", bytes: move bytes,
+                    content_type: .Some("application/octet-stream")
+                })
+            }
+            register(mut b, "$route-$size", clients, count, move inputs)
+        }
+    }
+}
+
+priv fn define(mut s: deltick.Suite) {
+    s.describe("native") { b =>
+        b.fixture("search-params", deltick.Fixture<u64, str, str> {
+            param: 1, batch: 128, setup: query, validate
+        }) { input => web_sys.URLSearchParams.new(input).to_string() }
+    }
+    s.describe("wrangler") { b =>
+        workloads(mut b, 1)
+        workloads(mut b, 8)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, deltick.UsageSys } {
+        deltick.cli(define)
+    }
+}

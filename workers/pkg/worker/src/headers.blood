@@ -1,0 +1,14 @@
+namespace worker
+
+/// Workers retains getAll for Set-Cookie only. Portable code can use
+/// get_set_cookie() directly on the same header list.
+pub trait Headers {
+    fn get_all(headers: Self, name: str) -> Vec<str> fails { web_sys.HeaderError }
+}
+
+impl Headers for web_sys.Headers {
+    fn get_all(headers: Self, name: str) -> Vec<str> fails { web_sys.HeaderError } {
+        if !std.text.eq_ignore_ascii_case(name, "set-cookie") { fail .InvalidName }
+        headers.get_set_cookie()
+    }
+}

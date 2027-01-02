@@ -1,0 +1,28 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-kv",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "traces": {
+      "enabled": true,
+    },
+  },
+  "kv_namespaces": [
+    {
+      "binding": "STORE",
+      "id": "local-only-not-a-cloudflare-namespace-id",
+      "remote": false,
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": [
+      "src",
+      "../../pkg/worker/src",
+      "../../../pkg/web_sys/src",
+      "../../../pkg/router/src",
+      "../../pkg/worker_build",
+    ],
+  },
+}

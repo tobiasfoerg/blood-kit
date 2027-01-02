@@ -1,0 +1,18 @@
+priv fn rpc_reply<T: std.Json>(value: T, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let json = std.json.encode(value)
+    if json.len() > 65536 { return 0 }
+    length = json.len().to_u32()
+    init_length = 0
+    flags = 0
+    std.hot.box_new(Reply { body: .Some(std.bytes.of_str(json)), init: [] })
+}
+
+@export("worker_rpc")
+pub fn rpc(method_bytes: [u8], payload: [u8], mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    if payload.len > 131075 { return 0 }
+    let .Ok(method) = try std.text.from_utf8_slice(method_bytes) else { return 0 }
+    match method {
+        RPC_HANDLERS
+        _ => 0,
+    }
+}

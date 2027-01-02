@@ -1,0 +1,120 @@
+namespace outbound_service
+
+@derive(std.Json)
+pub struct State {}
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(std.Json)
+priv struct Echo {
+    method: str,
+    url: str,
+    redirect: str,
+    body: str,
+    headers: Vec<Vec<str>>,
+    cf: str,
+}
+
+priv fn reply(status: u16, message: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn failed(error: worker.FetchError) -> worker.Step<State> {
+    match error {
+        .Invalid(message) => reply(400, "invalid:$message"),
+        .Network(message) => reply(502, "network:$message"),
+        .Aborted => reply(499, "aborted"),
+        .Timeout => reply(504, "timeout"),
+        .BodyUsed => reply(409, "used"),
+        .UnsupportedStream => reply(422, "stream"),
+        .LimitExceeded => reply(413, "limit"),
+    }
+}
+
+priv fn redirect(location: str, status: u16) -> worker.Step<State> {
+    let .Ok(response) = try worker.Response.redirect(location, status) else { return reply(500, "redirect") }
+    .Reply(move response)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Step<State> needs { worker.Environment } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "url") }
+    let path = url.pathname()
+    let redirect_mode = match req.inner.redirect {
+        .Follow => "follow",
+        .Manual => "manual",
+        .Error => "error",
+    }
+    if path == "/echo" {
+        let .Ok(body) = try req.text() else { return reply(400, "body") }
+        let rows: Vec<Vec<str>> = []
+        for pair in req.inner.headers.entries() {
+            rows.push([pair.0.clone(), pair.1.clone()])
+        }
+        let cf = match req.cf {
+            .Some(value) => std.json.encode(value.raw),
+            .None => "".clone(),
+        }
+        let echo = Echo {
+            method: req.inner.method.clone(), url: req.inner.url.clone(), redirect: redirect_mode,
+            body, headers: rows, cf,
+        }
+        let .Ok(response) = try worker.Response.json(echo) else { return reply(500, "json") }
+        return .Reply(move response)
+    }
+    match path {
+        "/redirect-same" => redirect("https://lab.invalid/echo", 302),
+        "/redirect-301" => redirect("https://lab.invalid/echo", 301),
+        "/redirect-302" => redirect("https://lab.invalid/echo", 302),
+        "/redirect-303" => redirect("https://lab.invalid/echo", 303),
+        "/redirect-307" => redirect("https://lab.invalid/echo", 307),
+        "/redirect-308" => redirect("https://lab.invalid/echo", 308),
+        "/redirect-noloc" => {
+            let .Ok(response) = try worker.Response.new(.Text("redirect"), web_sys.ResponseInit { status: 302 }) else {
+                return reply(500, "redirect")
+            }
+            .Reply(move response)
+        },
+        "/redirect-cross" => {
+            let origin = match try worker.Env.text(env, "ORIGIN2_URL") {
+                .Ok(value) => value,
+                .Err(_) => return reply(500, "origin"),
+            }
+            redirect("$origin/echo", 302)
+        },
+        "/stream" => {
+            let origin = match try worker.Env.text(env, "ORIGIN_URL") {
+                .Ok(value) => value,
+                .Err(_) => return reply(500, "origin"),
+            }
+            let .Ok(request) = try worker.Request.new("$origin/stream", web_sys.RequestInit {
+                redirect: .Some(.Manual),
+                signal: .Some(req.inner.signal.clone()),
+            }) else { return reply(500, "request") }
+            request.stream_response = true
+            .Fetch(move request, State {})
+        },
+        "/slowheaders" => {
+            let origin = match try worker.Env.text(env, "ORIGIN_URL") {
+                .Ok(value) => value,
+                .Err(_) => return reply(500, "origin"),
+            }
+            let .Ok(request) = try worker.Request.new("$origin/slowheaders", web_sys.RequestInit {
+                redirect: .Some(.Manual),
+                signal: .Some(req.inner.signal.clone()),
+            }) else { return reply(500, "request") }
+            .Fetch(move request, State {})
+        },
+        _ => reply(404, "not found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.Event, _state: State, _ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => .Reply(move response),
+        .Failed(error) => failed(error),
+        .Cache(_) => reply(500, "cache"),
+    }
+}

@@ -1,0 +1,282 @@
+namespace worker_build.bundle
+
+// Synthetic local connection strings only; none of these values are emitted
+// into generated source or diagnostics.
+
+test "hyperdrive bindings generate typed accessors and selectors without values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-hyperdrive")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "database",
+            "compatibility_date": "2026-01-01",
+            "hyperdrive": [
+                {
+                    "binding": "HYPERDRIVE",
+                    "id": "DO_NOT_EMIT_HYPERDRIVE_ID",
+                    "localConnectionString": "postgres://secretuser:secretpass@secret-host.invalid:6543/secretdb?sslmode=require"
+                },
+                {
+                    "binding": "database-main",
+                    "id": "OTHER_DO_NOT_EMIT_ID",
+                    "localConnectionString": "postgresql://other:other@[2001:db8::1]/otherdb",
+                    "remote": true
+                },
+                {
+                    "binding": "MYSQL",
+                    "id": "mysql-placeholder",
+                    "localConnectionString": "mysql://user:pass@127.0.0.1:3306/app",
+                    "remote": false
+                },
+                {
+                    "binding": "REMOTE_ONLY",
+                    "id": "remote-placeholder",
+                    "remote": true
+                }
+            ]
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "database-main": "DATABASE"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn HYPERDRIVE(env: Self) -> worker.Hyperdrive\n")
+        assert source.contains("fn DATABASE(env: Self) -> worker.Hyperdrive\n")
+        assert source.contains("fn MYSQL(env: Self) -> worker.Hyperdrive\n")
+        assert source.contains("fn REMOTE_ONLY(env: Self) -> worker.Hyperdrive\n")
+        assert source.contains("fn HYPERDRIVE(env: Self) -> worker.Hyperdrive { worker.Env.hyperdrive(env, \"HYPERDRIVE\") }\n")
+        assert source.contains("fn DATABASE(env: Self) -> worker.Hyperdrive { worker.Env.hyperdrive(env, \"database-main\") }\n")
+        assert source.contains("fn MYSQL(env: Self) -> worker.Hyperdrive { worker.Env.hyperdrive(env, \"MYSQL\") }\n")
+        assert source.contains("fn REMOTE_ONLY(env: Self) -> worker.Hyperdrive { worker.Env.hyperdrive(env, \"REMOTE_ONLY\") }\n")
+        assert !source.contains("DO_NOT_EMIT_HYPERDRIVE_ID")
+        assert !source.contains("OTHER_DO_NOT_EMIT_ID")
+        assert !source.contains("secretuser")
+        assert !source.contains("secretpass")
+        assert !source.contains("secret-host")
+        assert !source.contains("secretdb")
+        assert !source.contains("sslmode")
+        assert !source.contains("mysql-placeholder")
+        assert !source.contains("remote-placeholder")
+        let cases = selectors(m, "hyperdrive")
+        assert cases.contains("case \"hyperdrive:\" + \"HYPERDRIVE\": {\n  const binding = env[\"HYPERDRIVE\"];\n  return binding && typeof binding === \"object\" && !Array.isArray(binding) && typeof binding.connect === \"function\" ? binding : undefined;\n}\n")
+        assert cases.contains("case \"hyperdrive:\" + \"database-main\"")
+        assert !cases.contains("secretpass")
+        assert !cases.contains("DO_NOT_EMIT_HYPERDRIVE_ID")
+        assert selectors(m, "kv").is_empty()
+        assert selectors(m, "d1").is_empty()
+        let guards = secret_guards(m)
+        assert guards == "if (name === \"HYPERDRIVE\" && kind !== 4) return -2;\nif (name === \"MYSQL\" && kind !== 4) return -2;\nif (name === \"REMOTE_ONLY\" && kind !== 4) return -2;\nif (name === \"database-main\" && kind !== 4) return -2;\n"
+    }
+}
+
+test "hyperdrive aliases require stable names and reject collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-hyperdrive-alias")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "hyperdrive": [{ "binding": "hyperdrive", "id": "placeholder" }]
+        }"#)?
+        let missing = manifest(root, "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("hyperdrive")
+        assert missing.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.json", r#"{
+            "hyperdrive": "DATABASE"
+        }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid
+        assert aliased.type_error.is_empty()
+        assert typed_source(aliased, "app").contains("fn DATABASE(env: Self) -> worker.Hyperdrive { worker.Env.hyperdrive(env, \"hyperdrive\") }")
+
+        write_config(root, "bindings.aliases.json", r#"{ "hyperdrive": "hyperdrive" }"#)?
+        let invalid = manifest(root, "", "")?
+        assert !invalid.valid
+        assert invalid.error == "invalid alias for binding hyperdrive"
+
+        write_config(root, "bindings.aliases.json", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "hyperdrive": [{ "binding": "database-main", "id": "placeholder" }],
+            "blood_bindings": { "database-main": "STORE" }
+        }"#)?
+        let collision = manifest(root, "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: STORE"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "hyperdrive": [{ "binding": "", "id": "placeholder" }]
+        }"#)?
+        let empty = manifest(root, "", "")?
+        assert !empty.valid
+        assert empty.error == "binding name must be 1 to 256 UTF-8 bytes"
+
+        // Reserve the Env method name only on Env; vars and secrets can use it.
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": { "hyperdrive": "synthetic" }
+        }"#)?
+        let vars = manifest(root, "", "")?
+        assert vars.valid && vars.type_error.is_empty()
+        assert typed_source(vars, "app").contains("pub fn Vars.hyperdrive(vars: Vars)")
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "secrets": { "required": ["hyperdrive"] }
+        }"#)?
+        let secrets = manifest(root, "", "")?
+        assert secrets.valid && secrets.type_error.is_empty()
+        assert typed_source(secrets, "app").contains("pub fn Secrets.hyperdrive<T>")
+
+        // A stable non-reserved alias works on Env.
+        write_config(root, "bindings.aliases.json", r#"{ "hyperdrive": "DATABASE" }"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "hyperdrive": [{ "binding": "hyperdrive", "id": "placeholder" }]
+        }"#)?
+        let env_aliased = manifest(root, "", "")?
+        assert env_aliased.valid && env_aliased.type_error.is_empty()
+        assert typed_source(env_aliased, "app").contains("fn DATABASE(env: Self) -> worker.Hyperdrive")
+    }
+}
+
+test "named environments do not inherit hyperdrive bindings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-hyperdrive-env")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "hyperdrive": [
+                { "binding": "ROOT_DB", "id": "root-placeholder" }
+            ],
+            "env": {
+                "clean": {},
+                "stage": {
+                    "blood_bindings": { "stage-db": "STAGE_DB" },
+                    "hyperdrive": [
+                        { "binding": "stage-db", "id": "stage-placeholder", "remote": true }
+                    ]
+                }
+            }
+        }"#)?
+        let root_manifest = manifest(root, "", "")?
+        assert root_manifest.valid && root_manifest.warnings.is_empty()
+        let root_source = typed_source(root_manifest, "app")
+        assert root_source.contains("fn ROOT_DB(env: Self) -> worker.Hyperdrive")
+        assert root_source.contains("worker.Env.hyperdrive(env, \"ROOT_DB\")")
+        assert !root_source.contains("STAGE_DB")
+        assert selectors(root_manifest, "hyperdrive").contains("ROOT_DB")
+
+        let clean = manifest(root, "", "clean")?
+        assert clean.valid && clean.warnings.is_empty() && clean.type_error.is_empty()
+        assert !typed_source(clean, "app").contains("trait Bindings")
+        assert selectors(clean, "hyperdrive").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty() && stage.type_error.is_empty()
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("fn STAGE_DB(env: Self) -> worker.Hyperdrive")
+        assert stage_source.contains("worker.Env.hyperdrive(env, \"stage-db\")")
+        assert !stage_source.contains("ROOT_DB")
+        let stage_cases = selectors(stage, "hyperdrive")
+        assert stage_cases.contains("case \"hyperdrive:\" + \"stage-db\"")
+        assert !stage_cases.contains("ROOT_DB")
+    }
+}
+
+test "hyperdrive configuration validation rejects malformed entries" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "hyperdrive": {} }"#, "hyperdrive must be an array")?
+        expect_config_error(r#"{ "hyperdrive": [1] }"#, "hyperdrive entries must be objects")?
+        expect_config_error(r#"{ "hyperdrive": [{ "id": "placeholder" }] }"#, "hyperdrive entry requires a string binding")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": 1, "id": "placeholder" }] }"#, "hyperdrive binding must be a string")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "binding": "B", "id": "placeholder" }] }"#, "hyperdrive entry has duplicate binding fields")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A" }] }"#, "hyperdrive entry requires a string id")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": 1 }] }"#, "hyperdrive id must be a string")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "id": "other" }] }"#, "hyperdrive entry has duplicate id fields")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "" }] }"#, "hyperdrive id must be 1 to 256 UTF-8 bytes")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "line\nbreak" }] }"#, "hyperdrive id must not contain control characters")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "localConnectionString": 1 }] }"#, "hyperdrive localConnectionString must be a string")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "localConnectionString": "postgres://a:a@h/d", "localConnectionString": "postgres://b:b@h/d" }] }"#, "hyperdrive entry has duplicate localConnectionString fields")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "remote": "yes" }] }"#, "hyperdrive remote must be a boolean")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "remote": true, "remote": false }] }"#, "hyperdrive entry has duplicate remote fields")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "extra": 1 }] }"#, "unsupported hyperdrive field")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder" }], "hyperdrive": [] }"#, "duplicate configuration key hyperdrive")?
+        expect_config_error(r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder" }], "kv_namespaces": [{ "binding": "A" }] }"#, "duplicate binding name A")?
+        let dir = std.r#test.TempDir.with_prefix("bindings-hyperdrive-field")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{ "hyperdrive": [{ "binding": "A", "id": "placeholder", "secret-field-key": 1 }] }"#)?
+        let hidden = manifest(dir.path(), "", "")?
+        assert !hidden.valid
+        assert hidden.error == "unsupported hyperdrive field"
+        assert !hidden.error.contains("secret-field-key")
+    }
+}
+
+test "hyperdrive local connection URLs reject malformed shapes without echoing values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-hyperdrive-url")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let bad = [
+            "",
+            "not-a-url",
+            "http://secretuser:secretpass@secret-host.invalid/secretdb",
+            "postgres://secret-host.invalid/secretdb",
+            "postgres://secretuser@secret-host.invalid/secretdb",
+            "postgres://secretuser:@secret-host.invalid/secretdb",
+            "postgres://:secretpass@secret-host.invalid/secretdb",
+            "postgres://secretuser:secretpass@/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid",
+            "postgres://secretuser:secretpass@secret-host.invalid/",
+            "postgres://secretuser:secretpass@secret-host.invalid:0/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid:65536/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid:abc/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid:5432/secret db",
+            "postgres://secretuser:secretpass@secret-host.invalid:5432/secretdb\\n",
+            "postgres://secretuser:p@ss@secret-host.invalid/secretdb",
+            "postgres://secretuser:secretpass@[2001:db8::1/secretdb",
+            "postgres://secretuser:secretpass@[]/secretdb",
+            "postgres://secretuser:secretpass@[host]/secretdb",
+            "postgres://secretuser:secretpass@[2001:db8::1]x/secretdb",
+            "postgres://secretuser:secretpass@[2001:db8::1]:99999/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid/secretdb%ZZ",
+            "postgres://secretuser:secretpass@secret-host.invalid/secretdb%2",
+            "postgres://secretuser:secretpass@secret-host.invalid/secretdb#fragment",
+            "postgres://secretuser%ZZ:secretpass@secret-host.invalid/secretdb",
+            "postgres://secretuser:secretpass@secret-host.invalid/secretdb?x=%GG",
+        ]
+        for value in bad {
+            let config = "{\"hyperdrive\":[{\"binding\":\"A\",\"id\":\"placeholder\",\"localConnectionString\":\"$value\"}]}"
+            write_config(root, "wrangler.jsonc", config)?
+            let m = manifest(root, "", "")?
+            assert !m.valid
+            assert m.error == "hyperdrive localConnectionString must be a PostgreSQL or MySQL connection URL"
+            assert !m.error.contains("secret")
+        }
+        for value in [
+            "postgres://secretuser:secretpass@secret-host.invalid:5432/secretdb",
+            "postgresql://user:pass@127.0.0.1/secretdb?sslmode=require",
+            "mysql://user:pass@localhost/app",
+            "mysql://user:pass@[2001:db8::1]:3306/app",
+            "postgres://user%40name:pa%3Ass@secret-host.invalid/db%20name",
+        ] {
+            let config = "{\"hyperdrive\":[{\"binding\":\"A\",\"id\":\"placeholder\",\"localConnectionString\":\"$value\"}]}"
+            write_config(root, "wrangler.jsonc", config)?
+            let m = manifest(root, "", "")?
+            assert m.valid
+            assert m.error.is_empty()
+            assert !typed_source(m, "app").contains("secret")
+            assert !typed_source(m, "app").contains("sslmode")
+        }
+    }
+}

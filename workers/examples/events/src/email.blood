@@ -1,0 +1,43 @@
+namespace events_demo
+
+// Synthetic Wrangler inputs only. Never take the forward destination from mail.
+pub fn fetch_email(move message: worker.EmailEvent, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.EmailDelivery, std.Log } {
+    if message.from != "sender@example.invalid" || message.to != "test@example.invalid" { return .Fail }
+    let .Ok(subject) = try message.headers.get("Subject") else { return .Fail }
+    if subject is .Some("read") {
+        let worker.EmailEvent { raw, raw_size, .. } = move message
+        return .Stream(.Open(move raw), State { action: "open", remaining: raw_size })
+    }
+    if subject is .Some("reject") {
+        let .Ok(_) = try ctx.set_reject("Local test rejection") else { return .Fail }
+        std.Log.info("events email rejected")
+        return .Done
+    }
+    if subject is .Some("forward") {
+        return .Email(ctx.forward_email("verified@example.invalid"), State { action: "email" })
+    }
+    .Fail
+}
+
+priv fn read_mail(move result: worker.StreamResult, state: State) -> worker.Step<State> needs { std.Log } {
+    match move result {
+        .Ready if state.action == "open" =>
+            .Stream(.Acquire((.Source, .Default)), State { action: "read", remaining: state.remaining }),
+        .Ready if state.action == "read" => .Stream(.Read(.Source), state.clone()),
+        .Chunk(bytes) if state.action == "read" && bytes.len() <= state.remaining =>
+            .Stream(.Read(.Source), State { action: "read", remaining: state.remaining - bytes.len() }),
+        .End if state.remaining == 0 => .Stream(.Release(.Source), State { action: "close" }),
+        .Ready if state.action == "close" => {
+            std.Log.info("events email read")
+            .Done
+        },
+        _ => .Fail,
+    }
+}
+
+priv fn email_resume(result: worker.EmailResult, state: State) -> worker.Step<State> needs { std.Log } {
+    if state.action != "email" || result is .Error(_) { return .Fail }
+    std.Log.info("events email forwarded")
+    .Done
+}

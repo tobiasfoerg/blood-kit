@@ -1,0 +1,318 @@
+namespace worker_build.bundle
+
+// Stage together with bindings_service_assets_tests.blood.in for the shared
+// configuration helpers. Fixtures are synthetic and contain no secret values.
+
+priv fn expect_type_error(config: str, expected: str)
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bindings-env-type")?
+    defer dir.close_quiet()
+    write_config(dir.path(), "wrangler.jsonc", config)?
+    let m = manifest(dir.path(), "", "")?
+    assert m.valid
+    assert m.type_error.contains(expected)
+}
+
+test "secret native method table exposes get" {
+    let methods = native_methods("secret")
+    assert methods.len() == 1
+    assert methods[0].name == "get"
+    assert methods[0].slot == "send"
+}
+
+test "object and array vars generate JSON accessors and scalar vars still warn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-json-vars")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": {
+                "PLAIN": "visible",
+                "OBJECT": { "nested": ["DO_NOT_EMIT_OBJECT_VALUE"] },
+                "ARRAY": [1, { "x": "DO_NOT_EMIT_ARRAY_VALUE" }],
+                "json-var": { "hidden": "DO_NOT_EMIT_ALIASED_VALUE" },
+                "NUMBER": 5,
+                "BOOL": false,
+                "NOTHING": null
+            }
+        }"#)?
+        write_config(root, "bindings.aliases.json", r#"{ "json-var": "JSON_VAR" }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.type_error.is_empty()
+        assert m.warnings == [
+            "unsupported var BOOL (boolean)",
+            "unsupported var NOTHING (null)",
+            "unsupported var NUMBER (number)",
+        ]
+        let source = typed_source(m, "app")
+        assert source.contains("pub struct Vars")
+        assert source.contains("fn vars(env: Self) -> Vars")
+        assert source.contains("pub fn Vars.PLAIN(vars: Vars) -> str needs { worker.Environment } fails { worker.EnvError } {\n    worker.Env.text(vars.env, \"PLAIN\")?\n}")
+        assert source.contains("pub fn Vars.OBJECT<T: std.Json>(vars: Vars) -> T needs { worker.Environment } fails { worker.EnvError } {\n    worker.Env.json<T>(vars.env, \"OBJECT\")?\n}")
+        assert source.contains("pub fn Vars.ARRAY<T: std.Json>(vars: Vars) -> T needs { worker.Environment } fails { worker.EnvError } {\n    worker.Env.json<T>(vars.env, \"ARRAY\")?\n}")
+        assert source.contains("pub fn Vars.JSON_VAR<T: std.Json>(vars: Vars) -> T needs { worker.Environment } fails { worker.EnvError } {\n    worker.Env.json<T>(vars.env, \"json-var\")?\n}")
+        assert !source.contains("DO_NOT_EMIT_OBJECT_VALUE")
+        assert !source.contains("DO_NOT_EMIT_ARRAY_VALUE")
+        assert !source.contains("DO_NOT_EMIT_ALIASED_VALUE")
+        assert !source.contains("NUMBER")
+        assert !source.contains("BOOL")
+        assert !source.contains("NOTHING")
+        assert selectors(m, "secret").is_empty()
+        assert secret_guards(m).is_empty()
+    }
+}
+
+test "secrets.required generates callback accessors and guards without values" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-secrets")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "blood_bindings": {
+                "my-secret": "MY_SECRET",
+                "slash/name": "SLASH_NAME"
+            },
+            "secrets": {
+                "required": ["API_TOKEN", "my-secret", "slash/name"]
+            }
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("pub struct Secrets {\n    priv env: view worker.Env,\n}")
+        assert source.contains("fn secrets(env: Self) -> Secrets\n")
+        assert source.contains("fn secrets(env: Self) -> Secrets { Secrets { env: env } }")
+        assert source.contains("pub fn Secrets.API_TOKEN<T>(secrets: Secrets, body: |std.Redacted<str>| -> T from { body } fails E) -> T needs { worker.Environment } fails { worker.EnvError, E } {\n    worker.Env.with_secret<T>(secrets.env, \"API_TOKEN\", body)?\n}")
+        assert source.contains("pub fn Secrets.MY_SECRET<T>(secrets: Secrets, body: |std.Redacted<str>| -> T from { body } fails E) -> T needs { worker.Environment } fails { worker.EnvError, E } {\n    worker.Env.with_secret<T>(secrets.env, \"my-secret\", body)?\n}")
+        assert source.contains("pub fn Secrets.SLASH_NAME<T>(secrets: Secrets, body: |std.Redacted<str>| -> T from { body } fails E) -> T needs { worker.Environment } fails { worker.EnvError, E } {\n    worker.Env.with_secret<T>(secrets.env, \"slash/name\", body)?\n}")
+        assert !source.contains("worker.Env.text(")
+        assert !source.contains("worker.Env.json<")
+        assert selectors(m, "secret").is_empty()
+        assert selectors(m, "secrets_store_secrets").is_empty()
+        assert secret_guards(m) == "if (name === \"API_TOKEN\" && kind !== 2) return -2;\nif (name === \"my-secret\" && kind !== 2) return -2;\nif (name === \"slash\\/name\" && kind !== 2) return -2;\n"
+    }
+}
+
+test "secrets_store_secrets generate Env.secret_store accessors selectors and guards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-secret-store")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "blood_bindings": { "my/store": "STORE2" },
+            "secrets": { "required": ["API_TOKEN"] },
+            "secrets_store_secrets": [
+                {
+                    "binding": "STORE_SECRET",
+                    "store_id": "DO_NOT_EMIT_STORE_ID",
+                    "secret_name": "DO_NOT_EMIT_SECRET_NAME"
+                },
+                {
+                    "binding": "my/store",
+                    "store_id": "DO_NOT_EMIT_OTHER_STORE_ID",
+                    "secret_name": "DO_NOT_EMIT_OTHER_SECRET_NAME"
+                }
+            ]
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn STORE_SECRET(env: Self) -> worker.SecretStoreSecret\n")
+        assert source.contains("fn STORE2(env: Self) -> worker.SecretStoreSecret\n")
+        assert source.contains("fn STORE_SECRET(env: Self) -> worker.SecretStoreSecret { worker.Env.secret_store(env, \"STORE_SECRET\") }\n")
+        assert source.contains("fn STORE2(env: Self) -> worker.SecretStoreSecret { worker.Env.secret_store(env, \"my/store\") }\n")
+        assert source.contains("pub fn Secrets.API_TOKEN<T>(secrets: Secrets")
+        assert !source.contains("DO_NOT_EMIT_STORE_ID")
+        assert !source.contains("DO_NOT_EMIT_SECRET_NAME")
+        assert !source.contains("DO_NOT_EMIT_OTHER_STORE_ID")
+        assert !source.contains("DO_NOT_EMIT_OTHER_SECRET_NAME")
+        let cases = selectors(m, "secret")
+        assert cases == "case \"secret:\" + \"STORE_SECRET\": return typeof env[\"STORE_SECRET\"]?.get === \"function\" ? env[\"STORE_SECRET\"] : undefined;\ncase \"secret:\" + \"my\\/store\": return typeof env[\"my\\/store\"]?.get === \"function\" ? env[\"my\\/store\"] : undefined;\n"
+        assert selectors(m, "secrets_store_secrets") == cases
+        assert selectors(m, "secret_store") == cases
+        assert !cases.contains("API_TOKEN")
+        assert secret_guards(m) == "if (name === \"API_TOKEN\" && kind !== 2) return -2;\nif (name === \"STORE_SECRET\") return -2;\nif (name === \"my\\/store\") return -2;\n"
+    }
+}
+
+test "aliases apply to env wrappers stores and report collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-env-alias")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "blood_bindings": {
+                "json-var": "JSON_VAR",
+                "my-secret": "MY_SECRET",
+                "my-store": "MY_STORE"
+            },
+            "vars": { "json-var": { "a": 1 } },
+            "secrets": { "required": ["my-secret"] },
+            "secrets_store_secrets": [{ "binding": "my-store" }]
+        }"#)?
+        let aliased = manifest(dir.path(), "", "")?
+        assert aliased.valid
+        assert aliased.type_error.is_empty()
+        let source = typed_source(aliased, "app")
+        assert source.contains("pub fn Vars.JSON_VAR<T: std.Json>")
+        assert source.contains("worker.Env.json<T>(vars.env, \"json-var\")?")
+        assert source.contains("pub fn Secrets.MY_SECRET<T>")
+        assert source.contains("worker.Env.with_secret<T>(secrets.env, \"my-secret\", body)?")
+        assert source.contains("fn MY_STORE(env: Self) -> worker.SecretStoreSecret { worker.Env.secret_store(env, \"my-store\") }")
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-env-collide")?
+        defer dir.close_quiet()
+        let path = dir.path()
+        write_config(path, "wrangler.jsonc", r#"{
+            "vars": { "TEXT": "x", "object-var": { "a": 1 } },
+            "blood_bindings": { "object-var": "TEXT" }
+        }"#)?
+        let vars = manifest(path, "", "")?
+        assert vars.valid
+        assert vars.type_error == "binding method collision in vars: TEXT"
+
+        write_config(path, "wrangler.jsonc", r#"{
+            "secrets": { "required": ["FIRST", "second"] },
+            "blood_bindings": { "second": "FIRST" }
+        }"#)?
+        let secrets = manifest(path, "", "")?
+        assert secrets.valid
+        assert secrets.type_error == "binding method collision in secrets: FIRST"
+
+        write_config(path, "wrangler.jsonc", r#"{
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "secrets_store_secrets": [{ "binding": "other" }],
+            "blood_bindings": { "other": "STORE" }
+        }"#)?
+        let env = manifest(path, "", "")?
+        assert env.valid
+        assert env.type_error == "binding method collision in env: STORE"
+
+        write_config(path, "wrangler.jsonc", r#"{
+            "vars": { "json-var": { "a": 1 } }
+        }"#)?
+        let missing = manifest(path, "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("json-var")
+        assert missing.type_error.contains("requires an explicit stable alias")
+
+        write_config(path, "wrangler.jsonc", r#"{
+            "secrets": { "required": ["secrets"] }
+        }"#)?
+        let reserved = manifest(path, "", "")?
+        assert reserved.valid
+        assert reserved.type_error.contains("secrets")
+        assert reserved.type_error.contains("requires an explicit stable alias")
+
+        write_config(path, "wrangler.jsonc", r#"{
+            "vars": { "X": "synthetic" },
+            "blood_bindings": { "X": "secrets" }
+        }"#)?
+        let invalid = manifest(path, "", "")?
+        assert !invalid.valid
+        assert invalid.error == "invalid alias for binding X"
+    }
+}
+
+test "duplicate names across vars secrets and stores are rejected" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "vars": { "OBJECT": { "a": 1 } }, "kv_namespaces": [{ "binding": "OBJECT" }] }"#, "duplicate binding name OBJECT")?
+        expect_config_error(r#"{ "secrets": { "required": ["API_TOKEN"] }, "vars": { "API_TOKEN": "synthetic" } }"#, "duplicate binding name API_TOKEN")?
+        expect_config_error(r#"{ "secrets": { "required": ["API_TOKEN"] }, "secrets_store_secrets": [{ "binding": "API_TOKEN" }] }"#, "duplicate binding name API_TOKEN")?
+        expect_config_error(r#"{ "secrets": { "required": ["API_TOKEN", "API_TOKEN"] } }"#, "duplicate binding name API_TOKEN")?
+        expect_config_error(r#"{ "vars": { "X": { "a": 1 }, "X": [] } }"#, "duplicate variable X")?
+        expect_config_error(r#"{ "secrets": {}, "secrets": {} }"#, "duplicate configuration key secrets")?
+        expect_config_error(r#"{ "secrets_store_secrets": [], "secrets_store_secrets": [] }"#, "duplicate configuration key secrets_store_secrets")?
+    }
+}
+
+test "config validation rejects malformed secrets and secret stores" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "secrets": [] }"#, "secrets must be an object")?
+        expect_config_error(r#"{ "secrets": null }"#, "secrets must be an object")?
+        expect_config_error(r#"{ "secrets": { "required": "API" } }"#, "secrets.required must be an array")?
+        expect_config_error(r#"{ "secrets": { "required": ["API", 1] } }"#, "secrets.required must contain strings")?
+        expect_config_error(r#"{ "secrets": { "required": ["A"], "required": ["B"] } }"#, "duplicate secrets.required")?
+        expect_config_error(r#"{ "secrets_store_secrets": {} }"#, "secrets_store_secrets must be an array")?
+        expect_config_error(r#"{ "secrets_store_secrets": ["store"] }"#, "secrets_store_secrets entries must be objects")?
+        expect_config_error(r#"{ "secrets_store_secrets": [{ "store_id": "synthetic" }] }"#, "secrets_store_secrets entry requires a string binding")?
+        expect_config_error(r#"{ "secrets_store_secrets": [{ "binding": 1 }] }"#, "secrets_store_secrets binding must be a string")?
+        expect_config_error(r#"{ "secrets_store_secrets": [{ "binding": "A", "binding": "B" }] }"#, "secrets_store_secrets entry has duplicate binding fields")?
+    }
+}
+
+test "named environments do not inherit vars secrets or secret stores" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-env-isolation")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": {
+                "ROOT_TEXT": "synthetic-root",
+                "ROOT_JSON": { "root": true }
+            },
+            "secrets": { "required": ["ROOT_SECRET"] },
+            "secrets_store_secrets": [{ "binding": "ROOT_STORE" }],
+            "assets": { "binding": "ROOT_ASSETS", "directory": "./root" },
+            "env": {
+                "clean": {
+                    "vars": { "STAGE_JSON": [1, 2] },
+                    "secrets": { "required": ["STAGE_SECRET"] },
+                    "secrets_store_secrets": [{ "binding": "STAGE_STORE" }]
+                },
+                "omit": {
+                    "assets": { "directory": "./omit" }
+                },
+                "unsupported": {
+                    "vars": { "BAD": 1 },
+                    "secrets": { "required": ["STAGE_SECRET"], "extra": true },
+                    "browser": { "binding": "MODEL" }
+                }
+            }
+        }"#)?
+        let clean = manifest(dir.path(), "", "clean")?
+        assert clean.valid
+        assert clean.warnings.is_empty()
+        assert clean.type_error.is_empty()
+        let clean_source = typed_source(clean, "app")
+        assert clean_source.contains("worker.Env.json<T>(vars.env, \"STAGE_JSON\")?")
+        assert clean_source.contains("worker.Env.with_secret<T>(secrets.env, \"STAGE_SECRET\", body)?")
+        assert clean_source.contains("worker.Env.secret_store(env, \"STAGE_STORE\")")
+        assert !clean_source.contains("ROOT_TEXT")
+        assert !clean_source.contains("ROOT_JSON")
+        assert !clean_source.contains("ROOT_SECRET")
+        assert !clean_source.contains("ROOT_STORE")
+        // Assets remain inheritable when the selected environment omits them.
+        assert clean_source.contains("worker.Env.assets(env, \"ROOT_ASSETS\")")
+        assert secret_guards(clean) == "if (name === \"STAGE_SECRET\" && kind !== 2) return -2;\nif (name === \"STAGE_STORE\") return -2;\n"
+
+        let omit = manifest(dir.path(), "", "omit")?
+        assert omit.valid
+        assert omit.warnings.is_empty()
+        let omit_source = typed_source(omit, "app")
+        assert !omit_source.contains("ROOT_")
+        assert !omit_source.contains("trait Bindings")
+        assert secret_guards(omit).is_empty()
+
+        let unsupported = manifest(dir.path(), "", "unsupported")?
+        assert unsupported.valid
+        assert unsupported.warnings == [
+            "unsupported binding family browser (MODEL)",
+            "unsupported secrets field extra",
+            "unsupported var BAD (number)",
+        ]
+        let unsupported_source = typed_source(unsupported, "app")
+        assert unsupported_source.contains("STAGE_SECRET")
+        assert !unsupported_source.contains("true")
+        assert secret_guards(unsupported) == "if (name === \"STAGE_SECRET\" && kind !== 2) return -2;\n"
+    }
+}

@@ -47,7 +47,7 @@ jobs:
             mkdir -p "$dest"
             cp "$dir/$dest/version.txt" "$dir/$dest/CHANGELOG.md" "$dest/"
             git add -- "$dest/version.txt" "$dest/CHANGELOG.md"
-            for file in "$dir"/{apps,pkg,tests,updater/apps,updater/pkg,updater/tests}/*/package.blood; do
+            for file in "$dir"/{apps,pkg,tests,updater/apps,updater/pkg,updater/tests,workers/pkg,workers/examples}/*/package.blood; do
               path=${file#"$dir/"}
               cp "$file" "$path"
               git add -- "$path"

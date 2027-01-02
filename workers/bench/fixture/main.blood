@@ -1,0 +1,71 @@
+namespace kv_demo
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(Copy, std.Json)
+pub struct State { pub mode: u32 }
+
+@derive(std.Json)
+priv struct Message {
+    ok: bool,
+    message: str,
+    count: u32,
+}
+
+priv fn empty(status: u16) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Empty, web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn reply(move body: web_sys.BodyInit, mime: str = "application/octet-stream") -> worker.Step<State> {
+    let init = web_sys.ResponseInit {}
+    if (try init.headers.set("content-type", mime)).is_err() { return empty(500) }
+    .Reply(worker.Response.new(move body, move init) ?? worker.Response.error())
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "GET" { return empty(404) }
+    let url = std.url.parse(req.inner.url) ?? return empty(400)
+    if url.path == "/http" { return reply(.Text("hello"), "text/plain") }
+    if url.path == "/json" {
+        return .Reply(worker.Response.json(Message { ok: true, message: "hello", count: 42 }) ?? worker.Response.error())
+    }
+    if url.path == "/stream" { return reply(.Stream(web_sys.ReadableStream.new([8]))) }
+    let parts = url.path.split("/")
+    if parts.len() != 3 { return empty(404) }
+    let mode: u32 = match parts[1] {
+        "get" => 0,
+        "chain" => 1,
+        "use" => 2,
+        _ => return empty(404),
+    }
+    let key = if parts[2] == "fail" { "" } else { parts[2].clone() }
+    .Kv(env.STORE().get(key, worker.KvRead { format: .Bytes }), State { mode })
+}
+
+pub fn fetch_resume(move event: worker.ResourceEvent, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Kv(result) => match move result {
+            .Found(value) => {
+                if state.mode == 1 {
+                    let key = std.text.from_utf8_slice(value.bytes.view_of()) ?? return empty(502)
+                    return .Kv(ctx.env().STORE().get(key, worker.KvRead { format: .Bytes }), State { mode: 0 })
+                }
+                if state.mode == 2 && !value.bytes.is_empty() { value.bytes[0] = value.bytes[0] ^ 255 }
+                reply(.Bytes(move value.bytes))
+            },
+            .Missing => empty(404),
+            _ => empty(502),
+        },
+        _ => empty(502),
+    }
+}
+
+pub fn fetch_pull(mut state: Vec<u8>, input: [u8], done: bool, signal: web_sys.AbortSignal) -> Option<Vec<u8>> {
+    if signal.aborted() || state[0] == 0 { return .None }
+    state[0] -= 1
+    let chunk = std.bytes.Bytes.new()
+    chunk.resize(16384, 'x')
+    .Some(chunk.into_vec())
+}

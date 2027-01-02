@@ -1,0 +1,269 @@
+namespace worker_build.bundle
+
+// Run in a disposable copy: place this fixture in worker_build/src as
+// bindings_rpc_tests.blood and run
+// `blood test worker_build/src/bindings_rpc_tests.blood --engine native`
+// (repeat with --release).
+
+priv fn rpc_test_write(dir: str, name: str, text: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn rpc_test_error(config: str, rpc: str, expected: str)
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bindings-rpc-error")?
+    defer dir.close_quiet()
+    rpc_test_write(dir.path(), "wrangler.jsonc", config)?
+    rpc_test_write(dir.path(), "rpc.json", rpc)?
+    let m = manifest(dir.path(), "", "")?
+    assert !m.valid
+    assert m.error == expected
+    assert rpc_client(m).is_empty()
+    assert rpc_server(m).is_empty()
+    assert rpc_handlers(m).is_empty()
+    assert typed_source(m, "app").is_empty()
+}
+
+@overflow(wrap)
+priv fn rpc_test_plain_stamp() -> u64 {
+    let fields: Vec<str> = ["", "2026-01-01", "[]"]
+    let encoded = std.json.encode(fields)
+    let hash: u64 = 5381
+    for i in 0..encoded.len {
+        hash = hash * 33 + encoded.byte(i).to_u64()
+    }
+    hash
+}
+
+test "rpc sidecar generates typed client, selectors, server methods and handlers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-rpc")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        rpc_test_write(root, "wrangler.jsonc", r#"{
+            "name": "demo",
+            "compatibility_date": "2026-01-01",
+            "services": [
+                { "binding": "API", "service": "api" },
+                { "binding": "my-api", "service": "other", "environment": "staging" }
+            ],
+            "blood_bindings": { "my-api": "SERVICE" }
+        }"#)?
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "API", "method": "echo", "input": "str", "output": "str" },
+            { "binding": "API", "method": "truth", "input": "bool", "output": "bool" },
+            { "binding": "API", "method": "add", "input": "i32", "output": "i32" },
+            { "binding": "my-api", "method": "use", "input": "str", "output": "capability" },
+            { "binding": "$self", "method": "echo", "input": "str", "output": "str" },
+            { "binding": "$self", "method": "count", "input": "bool", "output": "i32" },
+            { "binding": "$self", "method": "open", "input": "str", "output": "capability" }
+        ]"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+
+        let source = typed_source(m, "app")
+        assert source.contains("pub fn rpc_API_echo<S>(env:worker.Env, arg:str, move state:S)->worker.Step<S> { worker.rpc_call(env,\"API\",\"echo\",std.json.encode(arg),move state) }\n")
+        assert source.contains("pub fn rpc_API_truth<S>(env:worker.Env, arg:bool, move state:S)->worker.Step<S> { worker.rpc_call(env,\"API\",\"truth\",std.json.encode(arg),move state) }\n")
+        assert source.contains("pub fn rpc_API_add<S>(env:worker.Env, arg:i32, move state:S)->worker.Step<S> { worker.rpc_call(env,\"API\",\"add\",std.json.encode(arg),move state) }\n")
+        assert source.contains("pub fn rpc_SERVICE_use<S>(env:worker.Env, arg:str, move state:S)->worker.Step<S> { worker.rpc_call(env,\"my-api\",\"use\",std.json.encode(arg),move state) }\n")
+        assert !source.contains("rpc_$$self")
+        assert !source.contains("rpc__echo")
+
+        let client = rpc_client(m)
+        assert client.contains("case '[\"API\",\"echo\"]': return await invoke(env[\"API\"], \"str\", \"str\", (service,arg)=>service.echo(arg));\n")
+        assert client.contains("case '[\"API\",\"truth\"]': return await invoke(env[\"API\"], \"bool\", \"bool\", (service,arg)=>service.truth(arg));\n")
+        assert client.contains("case '[\"API\",\"add\"]': return await invoke(env[\"API\"], \"i32\", \"i32\", (service,arg)=>service.add(arg));\n")
+        assert client.contains("case '[\"my-api\",\"use\"]': return await invoke(env[\"my-api\"], \"str\", \"capability\", (service,arg)=>service.use(arg));\n")
+        assert !client.contains("$$self")
+
+        let server = rpc_server(m)
+        assert server.contains("echo(arg) { return rpcServe(\"echo\", \"str\", \"str\", arg) }\n")
+        assert server.contains("count(arg) { return rpcServe(\"count\", \"bool\", \"i32\", arg) }\n")
+        assert server.contains("open(arg) { return rpcServe(\"open\", \"str\", \"capability\", arg) }\n")
+        assert !server.contains("API")
+        assert !server.contains("truth")
+
+        let handlers = rpc_handlers(m)
+        assert handlers.contains("\"echo\" => {\n    let .Ok(arg) = try std.json.decode_bytes<str>(payload) else { return 0 }\n    let .Some(value): Option<str> = APP.HANDLER_rpc_echo(arg) else { return 0 }\n    return rpc_reply(value, mut length, mut init_length, mut flags)\n},\n")
+        assert handlers.contains("\"count\" => {\n    let .Ok(arg) = try std.json.decode_bytes<bool>(payload) else { return 0 }\n    let .Some(value): Option<i32> = APP.HANDLER_rpc_count(arg) else { return 0 }\n    return rpc_reply(value, mut length, mut init_length, mut flags)\n},\n")
+        assert handlers.contains("\"open\" => {\n    let .Ok(arg) = try std.json.decode_bytes<str>(payload) else { return 0 }\n    let .Some(value): Option<str> = APP.HANDLER_rpc_open(arg) else { return 0 }\n    return rpc_reply(value, mut length, mut init_length, mut flags)\n},\n")
+        assert handlers.contains("\"open.call\" => {\n    let .Ok(parts) = try std.json.decode_bytes<Vec<str>>(payload) else { return 0 }\n    if parts.len() != 2 { return 0 }\n    let saved = parts[0].clone()\n    let arg = parts[1].clone()\n    let .Some(value): Option<str> = APP.HANDLER_rpc_open_call(saved, arg) else { return 0 }\n    return rpc_reply(value, mut length, mut init_length, mut flags)\n},\n")
+        assert !handlers.contains("truth")
+        assert !handlers.contains("add")
+        assert !handlers.contains(";")
+    }
+}
+
+test "rpc sidecar is optional and only rpc targets change their stamp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-rpc-stamp")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let config = r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "API", "service": "api" }]
+        }"#;
+        rpc_test_write(root, "wrangler.jsonc", config)?
+        let plain = manifest(root, "", "")?
+        assert plain.valid
+        assert plain.stamp == rpc_test_plain_stamp()
+        let plain_source = typed_source(plain, "app")
+        assert rpc_client(plain).is_empty()
+        assert rpc_server(plain).is_empty()
+        assert rpc_handlers(plain).is_empty()
+
+        rpc_test_write(root, "rpc.json", "[]")?
+        let empty = manifest(root, "", "")?
+        assert empty.valid
+        assert empty.stamp == plain.stamp
+        assert typed_source(empty, "app") == plain_source
+        assert rpc_client(empty).is_empty()
+        assert rpc_server(empty).is_empty()
+        assert rpc_handlers(empty).is_empty()
+
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "$self", "method": "echo", "input": "str", "output": "str" }
+        ]"#)?
+        let server_only = manifest(root, "", "")?
+        assert server_only.valid
+        assert server_only.stamp != plain.stamp
+        assert !typed_source(server_only, "app").contains("rpc_")
+        assert rpc_client(server_only).is_empty()
+        assert rpc_server(server_only).contains("echo(arg)")
+        assert rpc_handlers(server_only).contains("\"echo\" =>")
+
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "API", "method": "echo", "input": "str", "output": "str" }
+        ]"#)?
+        let client = manifest(root, "", "")?
+        assert client.valid
+        assert client.stamp != plain.stamp
+        assert typed_source(client, "app").contains("pub fn rpc_API_echo")
+        assert rpc_client(client).contains("case '[\"API\",\"echo\"]':")
+        assert rpc_server(client).is_empty()
+        assert rpc_handlers(client).is_empty()
+    }
+}
+
+test "self-only rpc server needs no service binding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-rpc-self")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        rpc_test_write(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01"
+        }"#)?
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "$self", "method": "echo", "input": "str", "output": "str" }
+        ]"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.warnings.is_empty()
+        let source = typed_source(m, "app")
+        assert !source.contains("trait Bindings")
+        assert !source.contains("rpc_")
+        assert rpc_client(m).is_empty()
+        assert rpc_server(m) == "echo(arg) { return rpcServe(\"echo\", \"str\", \"str\", arg) }\n"
+        assert rpc_handlers(m).contains("APP.HANDLER_rpc_echo(arg)")
+    }
+}
+
+test "rpc validation rejects malformed sidecars and unsafe methods" {
+    provide { std.sys.Host } {
+        let config = r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "KV" }],
+            "services": [{ "binding": "API", "service": "api" }]
+        }"#;
+        rpc_test_error(config, r#"{}"#, "rpc.json must be an array")?
+        rpc_test_error(config, r#"null"#, "rpc.json must be an array")?
+        rpc_test_error(config, r#"[1]"#, "rpc.json entries must be objects")?
+        rpc_test_error(config, r#"[{"method":"echo","input":"str","output":"str"}]"#, "rpc.json entry requires a string binding")?
+        rpc_test_error(config, r#"[{"binding":1,"method":"echo","input":"str","output":"str"}]"#, "rpc.json entry binding must be a string")?
+        rpc_test_error(config, r#"[{"binding":"API","input":"str","output":"str"}]"#, "rpc.json entry requires a string method")?
+        rpc_test_error(config, r#"[{"binding":"API","method":1,"input":"str","output":"str"}]"#, "rpc.json entry method must be a string")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","output":"str"}]"#, "rpc.json entry requires a string input")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":1,"output":"str"}]"#, "rpc.json entry input must be a string")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str"}]"#, "rpc.json entry requires a string output")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str","output":1}]"#, "rpc.json entry output must be a string")?
+        rpc_test_error(config, r#"[{"binding":"API","binding":"API","method":"echo","input":"str","output":"str"}]"#, "rpc.json entry has duplicate binding fields")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str","output":"str","extra":true}]"#, "unsupported rpc.json field extra")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str","output":"str"}] // comment"#, "invalid rpc.json")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str","output":"str",}]"#, "invalid rpc.json")?
+        rpc_test_error(config, r#"[{"binding":"","method":"echo","input":"str","output":"str"}]"#, "rpc.json entry requires a non-empty binding")?
+        rpc_test_error(config, r#"[{"binding":"NOPE","method":"echo","input":"str","output":"str"}]"#, "rpc binding NOPE not found in services")?
+        rpc_test_error(config, r#"[{"binding":"KV","method":"echo","input":"str","output":"str"}]"#, "rpc binding KV is not a service binding")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"bad-method","input":"str","output":"str"}]"#, "rpc method bad-method must be a valid identifier")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"let","input":"str","output":"str"}]"#, "rpc method let must be a valid identifier")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"toString","input":"str","output":"str"}]"#, "rpc method toString is reserved")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"constructor","input":"str","output":"str"}]"#, "rpc method constructor is reserved")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"__proto__","input":"str","output":"str"}]"#, "rpc method __proto__ is reserved")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"fetch","input":"str","output":"str"}]"#, "rpc method fetch is reserved")?
+        rpc_test_error(config, r#"[{"binding":"$self","method":"queue","input":"str","output":"str"}]"#, "rpc method queue is reserved")?
+        rpc_test_error(config, r#"[
+            {"binding":"$self","method":"open","input":"str","output":"capability"},
+            {"binding":"$self","method":"open_call","input":"str","output":"str"}
+        ]"#, "rpc method conflicts with a capability callback")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"f64","output":"str"}]"#, "unsupported rpc input type f64")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"str","output":"f64"}]"#, "unsupported rpc output type f64")?
+        rpc_test_error(config, r#"[{"binding":"API","method":"echo","input":"bool","output":"capability"}]"#, "rpc capability output requires a str input")?
+        rpc_test_error(config, r#"[
+            {"binding":"API","method":"echo","input":"str","output":"str"},
+            {"binding":"API","method":"echo","input":"str","output":"str"}
+        ]"#, "duplicate rpc method echo on binding API")?
+    }
+}
+
+test "rpc escaping keeps hostile binding names out of generated code" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-rpc-escape")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        rpc_test_write(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "x\u0027y\u0022z", "service": "api" }],
+            "blood_bindings": { "x\u0027y\u0022z": "X" }
+        }"#)?
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "x\u0027y\u0022z", "method": "echo", "input": "str", "output": "str" }
+        ]"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("pub fn rpc_X_echo<S>")
+        assert source.contains(r#"worker.rpc_call(env,"x'y\"z","echo","#)
+        let client = rpc_client(m)
+        assert client.contains(r#"env["x'y\"z"]"#)
+        assert client.contains(r#"case '["x\'y\\"z","echo"]':"#)
+        assert !client.contains("\ncase '\n")
+    }
+}
+
+test "same rpc method may target distinct bindings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-rpc-distinct")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        rpc_test_write(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [
+                { "binding": "A", "service": "a" },
+                { "binding": "B", "service": "b" }
+            ]
+        }"#)?
+        rpc_test_write(root, "rpc.json", r#"[
+            { "binding": "A", "method": "echo", "input": "str", "output": "str" },
+            { "binding": "B", "method": "echo", "input": "bool", "output": "bool" }
+        ]"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        let client = rpc_client(m)
+        assert client.contains("case '[\"A\",\"echo\"]':")
+        assert client.contains("case '[\"B\",\"echo\"]':")
+    }
+}

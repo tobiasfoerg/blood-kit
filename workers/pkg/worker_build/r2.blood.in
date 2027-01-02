@@ -1,0 +1,516 @@
+namespace worker
+
+// An R2 request is validated and normalized in Blood before the generic host
+// invokes one closed native method. The host only reports a projected JSON
+// result and sanitized facts.
+
+priv const R2_NATIVE_LIMIT: u64 = 4194304
+priv const R2_NATIVE_SAFE: u64 = 9007199254740991
+priv const R2_NATIVE_DATE: i64 = 8640000000000000
+
+@derive(Copy, std.Json)
+priv struct R2ConditionalCheck {
+    @std.Json(rename: "uploadedBefore") uploaded_before: Option<i64> = .None,
+    @std.Json(rename: "uploadedAfter") uploaded_after: Option<i64> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct R2HttpCheck {
+    @std.Json(rename: "cacheExpiry") cache_expiry: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct R2PartCheck {
+    @std.Json(rename: "partNumber") part_number: u32 = 0,
+    etag: str = "",
+}
+
+@derive(std.Json)
+priv struct R2OptionCheck {
+    @std.Json(rename: "onlyIf") only_if: Option<R2ConditionalCheck> = .None,
+    @std.Json(rename: "httpMetadata") http_metadata: Option<R2HttpCheck> = .None,
+    range: Option<R2Range> = .None,
+    md5: Option<str> = .None,
+    sha1: Option<str> = .None,
+    sha256: Option<str> = .None,
+    sha384: Option<str> = .None,
+    sha512: Option<str> = .None,
+    limit: Option<u32> = .None,
+    @std.Json(rename: "uploadId") upload_id: Option<str> = .None,
+    @std.Json(rename: "partNumber") part_number: Option<u32> = .None,
+    parts: Option<Vec<R2PartCheck>> = .None,
+}
+
+@derive(std.Json)
+priv struct R2NativeObject {
+    key: str,
+    version: str,
+    size: u64,
+    etag: str,
+    @std.Json(rename: "httpEtag") http_etag: str,
+    @std.Json(rename: "uploaded") uploaded_ms: i64,
+    @std.Json(rename: "httpMetadata") http_metadata: Option<R2HttpMetadata> = .None,
+    @std.Json(rename: "customMetadata") custom_metadata: Option<Map<str, str>> = .None,
+    range: Option<R2Range> = .None,
+    @std.Json(rename: "storageClass") storage_class: str = "",
+    checksums: Option<R2Checksums> = .None,
+}
+
+@derive(std.Json)
+priv struct R2NativePage {
+    objects: Vec<R2NativeObject>,
+    @std.Json(rename: "delimitedPrefixes") delimited_prefixes: Option<Vec<str>> = .None,
+    truncated: bool,
+    cursor: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct R2NativeUpload {
+    key: str,
+    @std.Json(rename: "uploadId") upload_id: str,
+}
+
+priv fn r2_valid_key(key: str) -> bool {
+    !key.is_empty() && key.len <= 1024
+}
+
+priv fn r2_valid_date(ms: i64) -> bool {
+    ms >= -R2_NATIVE_DATE && ms <= R2_NATIVE_DATE
+}
+
+priv fn r2_valid_hex(value: str, size: u64) -> bool {
+    if value.len != size { return false }
+    for i in 0..value.len {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn r2_options_invalid(check: R2OptionCheck) -> bool {
+    let invalid = false
+    if check.only_if is .Some(condition) {
+        if condition.uploaded_before is .Some(value) && !r2_valid_date(value) { invalid = true }
+        if condition.uploaded_after is .Some(value) && !r2_valid_date(value) { invalid = true }
+    }
+    if check.http_metadata is .Some(metadata) {
+        if metadata.cache_expiry is .Some(value) && !r2_valid_date(value) { invalid = true }
+    }
+    if check.range is .Some(range) {
+        if range.offset is .Some(value) && value > R2_NATIVE_SAFE { invalid = true }
+        if range.length is .Some(value) && value > R2_NATIVE_SAFE { invalid = true }
+        if range.suffix is .Some(value) && value > R2_NATIVE_SAFE { invalid = true }
+    }
+    let checksums: u32 = 0
+    if check.md5 is .Some(value) {
+        checksums += 1
+        if !r2_valid_hex(value, 32) { invalid = true }
+    }
+    if check.sha1 is .Some(value) {
+        checksums += 1
+        if !r2_valid_hex(value, 40) { invalid = true }
+    }
+    if check.sha256 is .Some(value) {
+        checksums += 1
+        if !r2_valid_hex(value, 64) { invalid = true }
+    }
+    if check.sha384 is .Some(value) {
+        checksums += 1
+        if !r2_valid_hex(value, 96) { invalid = true }
+    }
+    if check.sha512 is .Some(value) {
+        checksums += 1
+        if !r2_valid_hex(value, 128) { invalid = true }
+    }
+    if checksums > 1 { invalid = true }
+    invalid
+}
+
+priv fn r2_zero_range(check: R2OptionCheck) -> bool {
+    if check.range is .Some(range) {
+        if range.length is .Some(value) && value == 0 { return true }
+        if range.suffix is .Some(value) && value == 0 { return true }
+    }
+    false
+}
+
+// Keep the old preflight ordering: scope, limit, binding, options, range.
+// Options are parsed as JSON and validated for dates, ranges and checksums.
+priv fn r2_packet(move op: R2Operation, current: u64) -> (NativePlan, Option<Vec<u8>>) {
+    let R2Operation { target, kind, key, options, bytes, stream } = move op
+    let stale = target.invocation != current
+    let plan = NativePlan {
+        binding: move target.name,
+        tag: kind.clone(),
+    }
+    let mode: u32 = 0
+    let exact_length: Option<u64> = .None
+    let payload: Option<Vec<u8>> = bytes
+    if stale {
+        if payload is .Some(data) && data.len() > R2_NATIVE_LIMIT { plan.reject = 7 }
+        else { plan.reject = 15 }
+        return (move plan, .None)
+    }
+    if kind == "complete" {
+        if options.len() > R2_NATIVE_LIMIT {
+            plan.reject = 7
+            return (move plan, .None)
+        }
+    } else if kind == "delete" {
+        if key.len() > R2_NATIVE_LIMIT {
+            plan.reject = 7
+            return (move plan, .None)
+        }
+    } else if move stream is .Some(source) {
+        exact_length = source.length()
+        let (data, flags) = reader_source(move source, current)
+        payload = move data
+        mode = flags
+        if payload is .Some(data) && data.len() > R2_NATIVE_LIMIT {
+            plan.reject = 7
+            return (move plan, .None)
+        }
+    } else {
+        if payload is .Some(data) && data.len() > R2_NATIVE_LIMIT {
+            plan.reject = 7
+            return (move plan, .None)
+        }
+    }
+    if mode == 16 {
+        plan.reject = 15
+        return (move plan, .None)
+    }
+    if plan.binding.is_empty() || plan.binding.len > 256 {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    let .Ok(check) = try std.json.decode_bytes<R2OptionCheck>(std.bytes.of_str(options)) else {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    if r2_options_invalid(check) {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    if r2_zero_range(check) {
+        plan.reject = 20
+        return (move plan, .None)
+    }
+    if kind == "list" {
+        if check.limit is .Some(value) && (value < 1 || value > 1000) {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        plan.key = ""
+        plan.options = options.clone()
+        plan.call = "r2.list"
+        plan.projection = "page"
+        return (move plan, .None)
+    }
+    if kind == "delete" {
+        let .Ok(keys) = try std.json.decode<Vec<str>>(key) else {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        if keys.is_empty() || keys.len() > 1000 {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        for item in keys {
+            if !r2_valid_key(item) {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+        }
+        plan.key = ""
+        plan.options = "{}"
+        plan.call = "r2.delete"
+        plan.payload_json = true
+        return (move plan, .Some(std.bytes.of_str(key)))
+    }
+    if !r2_valid_key(key) {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    if kind == "head" {
+        plan.key = key.clone()
+        plan.options = options.clone()
+        plan.call = "r2.head"
+        plan.projection = "object"
+        return (move plan, .None)
+    }
+    if kind == "get" {
+        plan.key = key.clone()
+        plan.options = options.clone()
+        plan.call = "r2.get"
+        plan.projection = "object"
+        plan.live = true
+        plan.dates = true
+        return (move plan, .None)
+    }
+    if kind == "createMultipartUpload" {
+        plan.key = key.clone()
+        plan.options = options.clone()
+        plan.call = "r2.createMultipartUpload"
+        plan.projection = "upload"
+        plan.dates = true
+        return (move plan, .None)
+    }
+    if kind == "put" {
+        plan.key = key.clone()
+        plan.options = options.clone()
+        plan.call = "r2.put"
+        plan.projection = "object"
+        plan.upload = true
+        plan.dates = true
+        plan.mode = mode
+        plan.exact_length = exact_length
+        if mode == 0 && payload is .None { payload = .Some(std.bytes.of_str("")) }
+        return (move plan, payload)
+    }
+    let upload_id = if check.upload_id is .Some(value) { value.clone() } else { "" }
+    if upload_id.is_empty() {
+        plan.reject = 8
+        return (move plan, .None)
+    }
+    if kind == "uploadPart" {
+        let .Some(part_number) = check.part_number else {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        if part_number < 1 || part_number > 10000 {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        plan.key = key.clone()
+        plan.options = "{\"partNumber\":${part_number}}"
+        plan.call = "r2.uploadPart"
+        plan.projection = "receipt"
+        plan.acquire = "r2.resumeMultipartUpload"
+        plan.resource_id = upload_id
+        plan.upload = true
+        plan.mode = mode
+        plan.exact_length = exact_length
+        if mode == 0 && payload is .None { payload = .Some(std.bytes.of_str("")) }
+        return (move plan, payload)
+    }
+    if kind == "complete" {
+        let .Some(parts) = check.parts else {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        if parts.is_empty() || parts.len() > 10000 {
+            plan.reject = 8
+            return (move plan, .None)
+        }
+        let seen: Set<u32> = Set.new()
+        for i in 0..parts.len() {
+            let part = parts[i]
+            if part.part_number < 1 || part.part_number > 10000 || part.etag.is_empty() {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            if seen.contains(part.part_number) {
+                plan.reject = 8
+                return (move plan, .None)
+            }
+            seen.insert(part.part_number)
+        }
+        let encoded = std.json.encode(parts)
+        plan.key = key.clone()
+        plan.options = "{}"
+        plan.call = "r2.complete"
+        plan.projection = "object"
+        plan.acquire = "r2.resumeMultipartUpload"
+        plan.resource_id = upload_id
+        plan.payload_json = true
+        return (move plan, .Some(std.bytes.of_str(encoded)))
+    }
+    if kind == "abort" {
+        plan.key = key.clone()
+        plan.options = "{}"
+        plan.call = "r2.abort"
+        plan.acquire = "r2.resumeMultipartUpload"
+        plan.resource_id = upload_id
+        return (move plan, .None)
+    }
+    plan.reject = 8
+    (move plan, .None)
+}
+
+priv fn r2_storage_class(value: str) -> Option<R2StorageClass> {
+    if value.is_empty() || value == "Standard" { return .Some(.Standard) }
+    if value == "InfrequentAccess" { return .Some(.InfrequentAccess) }
+    .None
+}
+
+priv fn r2_native_object(move value: R2NativeObject) -> Option<R2Object> {
+    let .Some(storage_class) = r2_storage_class(value.storage_class) else { return .None }
+    .Some(R2Object {
+        key: move value.key,
+        version: move value.version,
+        size: value.size,
+        etag: move value.etag,
+        http_etag: move value.http_etag,
+        checksums: (move value.checksums).unwrap_or(R2Checksums {}),
+        uploaded_ms: value.uploaded_ms,
+        http_metadata: (move value.http_metadata).unwrap_or(R2HttpMetadata {}),
+        custom_metadata: (move value.custom_metadata).unwrap_or(Map.new()),
+        range: value.range,
+        storage_class,
+    })
+}
+
+priv fn r2_native_page(bytes: [u8]) -> Option<R2Page> {
+    let .Ok(page) = try std.json.decode_bytes<R2NativePage>(bytes) else { return .None }
+    let objects: Vec<R2Object> = []
+    for item in move page.objects {
+        let .Some(object) = r2_native_object(move item) else { return .None }
+        objects.push(move object)
+    }
+    .Some(R2Page {
+        objects: move objects,
+        delimited_prefixes: (move page.delimited_prefixes).unwrap_or([]),
+        truncated: page.truncated,
+        cursor: move page.cursor,
+    })
+}
+
+priv fn r2_error_number(facts: NativeFacts) -> Option<u64> {
+    let number = facts.number.trim()
+    if !number.is_empty() {
+        return .Some(std.num.parse_u64(number) ?? 0)
+    }
+    let message = facts.message
+    if message.len < 3 || message.byte(message.len - 1) != ')' { return .None }
+    let end = message.len - 1
+    let start = end
+    while start > 0 {
+        let c = message.byte(start - 1)
+        if c < '0' || c > '9' { break }
+        start -= 1
+    }
+    if start == end || start == 0 || message.byte(start - 1) != '(' { return .None }
+    .Some(std.num.parse_u64(message[start..end]) ?? 0)
+}
+
+priv fn r2_exception(facts: NativeFacts) -> R2Result {
+    if facts.error_name == "SyntaxError" { return .Error(.Invalid) }
+    if r2_error_number(facts) is .Some(code) {
+        match code {
+            10007 => return .Error(.NotFound),
+            10024 => return .Error(.NotFound),
+            10010 => return .Error(.LimitExceeded),
+            10012 => return .Error(.LimitExceeded),
+            100100 => return .Error(.LimitExceeded),
+            10037 => return .Error(.Checksum),
+            10039 => return .Error(.Range),
+            10058 => return .Error(.Throttled),
+            10069 => return .Error(.Conflict),
+            10001 => return .Error(.Internal),
+            10011 => return .Error(.Invalid),
+            10020 => return .Error(.Invalid),
+            10022 => return .Error(.Invalid),
+            10025 => return .Error(.Invalid),
+            10029 => return .Error(.Invalid),
+            10048 => return .Error(.Invalid),
+            _ => (),
+        }
+    }
+    if facts.error_name == "TypeError" || facts.error_name == "RangeError" {
+        return .Error(.Invalid)
+    }
+    .Error(.Unavailable)
+}
+
+priv fn r2_success(facts: NativeFacts, bytes: [u8], env: Env, invocation: u64) -> R2Result {
+    if facts.overflow || bytes.len() > R2_NATIVE_LIMIT {
+        return .Error(.LimitExceeded)
+    }
+    let tag = facts.tag
+    if tag == "head" {
+        if !facts.present { return .Missing }
+        let .Ok(native) = try std.json.decode_bytes<R2NativeObject>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        let .Some(object) = r2_native_object(move native) else { return .Error(.Unavailable) }
+        return .Found(move object)
+    }
+    if tag == "get" {
+        if !facts.present { return .Missing }
+        let .Ok(native) = try std.json.decode_bytes<R2NativeObject>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        let .Some(object) = r2_native_object(move native) else { return .Error(.Unavailable) }
+        if facts.source == 0 { return .PreconditionFailed(move object) }
+        let size = object.size
+        let length = size
+        if object.range is .Some(range) {
+            let offset: u64 = range.offset ?? 0
+            let available: u64 = if offset < size { size - offset } else { 0 }
+            let requested = range.length ?? (range.suffix ?? available)
+            length = if requested < available { requested } else { available }
+        }
+        let stream = object_source(invocation, facts.source).with_length(length)
+        return .Body(R2Body { object: move object, stream: move stream })
+    }
+    if tag == "put" {
+        if !facts.present { return .NotStored }
+        let .Ok(native) = try std.json.decode_bytes<R2NativeObject>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        let .Some(object) = r2_native_object(move native) else { return .Error(.Unavailable) }
+        return .Stored(move object)
+    }
+    if tag == "list" {
+        let .Some(page) = r2_native_page(bytes) else { return .Error(.Unavailable) }
+        return .Page(move page)
+    }
+    if tag == "delete" { return .Deleted }
+    if tag == "createMultipartUpload" {
+        let .Ok(upload) = try std.json.decode_bytes<R2NativeUpload>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        let bucket = env.r2(facts.binding)
+        return .Upload(bucket.resume_multipart_upload(upload.key, upload.upload_id))
+    }
+    if tag == "uploadPart" {
+        let .Ok(part) = try std.json.decode_bytes<R2Part>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        return .Part(move part)
+    }
+    if tag == "complete" {
+        let .Ok(native) = try std.json.decode_bytes<R2NativeObject>(bytes) else {
+            return .Error(.Unavailable)
+        }
+        let .Some(object) = r2_native_object(move native) else { return .Error(.Unavailable) }
+        return .Stored(move object)
+    }
+    if tag == "abort" { return .Aborted }
+    .Error(.Unavailable)
+}
+
+/// Decode a native R2 outcome (code 0), classify a host exception (code 9), or
+/// translate legacy preflight codes. Only sanitized categories leave this
+/// boundary; native error text and object identifiers never cross it.
+pub fn native_r2(code: u32, info: [u8], bytes: [u8], env: Env, invocation: u64) -> R2Result {
+    if code == 0 || code == 9 {
+        let .Ok(facts) = try std.json.decode_bytes<NativeFacts>(info) else {
+            return .Error(.Unavailable)
+        }
+        if code == 9 { return r2_exception(facts) }
+        return r2_success(facts, bytes, env, invocation)
+    }
+    match code {
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        20 => .Error(.Range),
+        _ => .Error(.Unavailable),
+    }
+}
