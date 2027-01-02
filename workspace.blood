@@ -3,9 +3,7 @@ Workspace {
     members: [
         "pkg/glass/*", "pkg/glass/examples/*", "pkg/glass/tests/*",
         "pkg/web_sys", "pkg/router",
-        "updater/pkg/updater", "updater/pkg/updatehelper",
-        "updater/pkg/macarchive", "updater/pkg/macidentity", "updater/pkg/macprocess",
-        "updater/apps/update-helper", "updater/tests/updater_consumer",
+        "pkg/updater/*", "pkg/updater/apps/*", "pkg/updater/tests/*",
         "workers/pkg/worker", "workers/pkg/worker_build", "workers/examples/*"
     ]
 }

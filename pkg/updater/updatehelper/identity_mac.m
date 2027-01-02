@@ -5,7 +5,7 @@
 // subprocesses. Every malformed input, missing proof, unsupported platform or
 // Security API error returns 0.
 #if !__has_feature(objc_arc)
-#error "updater/pkg/updatehelper/identity_mac.m requires -fobjc-arc"
+#error "pkg/updater/updatehelper/identity_mac.m requires -fobjc-arc"
 #endif
 
 #import <Foundation/Foundation.h>
