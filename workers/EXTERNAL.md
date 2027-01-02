@@ -36,6 +36,9 @@ that lock. The helper checks the locked revision before building offline.
 It stages the committed SDK, CLI, Web and router packages once each, copies
 the app sources and writes a temporary workspace manifest. Only the build
 outputs return to `build/`. Point Wrangler at `build/entrypoint.mjs`.
+If you switch from `--web-host` to a default build, the previous
+`build/web_sys/` files may remain. The default adapter does not import them.
+Use a fresh output directory when checking which files a build produces.
 
 The helper supports a standalone, capability-free package with an explicit
 `src: "src"` in its manifest,
