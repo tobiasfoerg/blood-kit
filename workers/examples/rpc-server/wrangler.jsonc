@@ -13,9 +13,10 @@
     "watch_dir": [
       "src",
       "rpc.json",
-      "../../worker/src",
-      "../../package.lock",
-      "../../worker_build",
+      "../../pkg/worker/src",
+      "../../../pkg/web_sys/src",
+      "../../../pkg/router/src",
+      "../../pkg/worker_build",
     ],
   },
 }

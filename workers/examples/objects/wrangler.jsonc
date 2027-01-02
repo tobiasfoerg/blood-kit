@@ -24,6 +24,6 @@
   ],
   "build": {
     "command": "vp run build",
-    "watch_dir": ["src", "../../worker/src", "../../package.lock", "../../worker_build"],
+    "watch_dir": ["src", "../../pkg/worker/src", "../../../pkg/web_sys/src", "../../../pkg/router/src", "../../pkg/worker_build"],
   },
 }

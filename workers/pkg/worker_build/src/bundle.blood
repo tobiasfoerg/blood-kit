@@ -1,14 +1,14 @@
 namespace worker_build.bundle
 
 // blood run launches a cached executable in the caller's working directory.
-priv fn tool_dir(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn workspace_root(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let root = dir.clone()
     while !std.sys.Fs.exists(std.path.join(root, "workspace.blood"))? {
         let parent = std.path.parent(root) ?? ""
         if parent.is_empty() || parent == root { fail std.sys.io(.NotFound, "workspace.blood") }
         root = parent.clone()
     }
-    std.path.join(root, "worker_build")
+    root
 }
 
 priv fn valid_entry(name: str) -> bool {
@@ -211,35 +211,6 @@ priv fn stage_package(from: str, to: str) needs { std.sys.Fs } fails { std.sys.I
     sources("$from/src", "$to/src")?
 }
 
-@derive(std.Json)
-priv struct WebSource {
-    commit: str,
-    url: str,
-    path: str,
-}
-
-@derive(std.Json)
-priv struct WebPackage {
-    source: WebSource,
-    cache_path: str,
-}
-
-// Let Blood locate the locked package, including custom BLOOD_PKG_CACHE
-// directories. Only the opt-in WebHost build reads its prebuilt host files.
-priv fn web_package() -> WebPackage needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(std.sys.Env.var("BLOOD_BIN") ?? "blood")
-    cmd.args = ["pkg", "info", "--json", "web_sys"]
-    cmd.stderr = .Inherit
-    let result = std.sys.Process.run_status(cmd)?
-    let .Ok(info) = try std.json.decode<WebPackage>(result.stdout) else {
-        fail std.sys.io(.Invalid, "web_sys: run blood pkg fetch")
-    }
-    if info.source.url != "https://github.com/tobiasfoerg/bloods.git" || info.source.path != "pkg/web_sys" || info.source.commit.len() != 40 {
-        fail std.sys.io(.Invalid, "unexpected web_sys source in package.lock")
-    }
-    info
-}
-
 // The pinned linker only accepts the broad --allow-undefined. Check its
 // actual output before publishing. Section sizes and indices are u32 LEBs.
 priv fn leb(mut reader: std.bytes.Reader) -> Option<u64> {
@@ -427,8 +398,8 @@ priv fn select_sections(source: str, resources: bool, kv: bool, buckets: bool, d
 priv fn build_locked(app: str, fetch: str, streaming: bool, explicit_pull: str, traced: bool, m: Manifest, web: bool) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let cwd = std.sys.Fs.resolve(".")?
-    let tools = tool_dir(cwd)?
-    let root = std.path.parent(tools) ?? "."
+    let root = workspace_root(cwd)?
+    let tools = "$root/workers/pkg/worker_build"
     let output = std.path.join(cwd, "build")
     std.sys.Fs.make_dir_all(output)?
     let pid = std.sys.Process.pid()
@@ -439,12 +410,13 @@ priv fn build_locked(app: str, fetch: str, streaming: bool, explicit_pull: str, 
     std.sys.write_text("$stage/workspace.blood", """
 Workspace {
     toolchain: "0.0.30"
-    members: ["worker", "consumer", "entry"]
+    members: ["web_sys", "router", "worker", "consumer", "entry"]
 }
 """)?
-    stage_package("$root/worker", "$stage/worker")?
-    let web_package_info = web_package()?
-    let _ = std.sys.Fs.copy_file("$root/package.lock", "$stage/package.lock")?
+    // Keep platform packages, their grants and the monorepo lock out of Wasm.
+    stage_package("$root/pkg/web_sys", "$stage/web_sys")?
+    stage_package("$root/pkg/router", "$stage/router")?
+    stage_package("$root/workers/pkg/worker", "$stage/worker")?
     let hooks = fetch_hooks(app, fetch, !workflow_class(m).is_empty())?
     let http = hooks.contains("$app.$fetch")
     let handlers = ""
@@ -736,7 +708,7 @@ Package {
     deps: [
         Dep { name: "$app", caps: [] }
         Dep { name: "worker", caps: [] }
-        Dep { name: "web_sys", source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "${web_package_info.source.commit}", path: "pkg/web_sys" }, caps: [] }
+        Dep { name: "web_sys", caps: [] }
     ]
     caps: []
     ffi: Ffi {
@@ -997,7 +969,7 @@ pub fn workflow_step_resume(state: [u8], info: [u8], bytes: [u8], metadata: [u8]
         _ => ?,
     }
     let provider = if traced { "ConsoleOutput, StructuredOutput, Console" } else { "ConsoleOutput, Console" }
-    let web_host = "${web_package_info.cache_path}/host"
+    let web_host = "$root/pkg/web_sys/host"
     if web {
         let layer_source = std.sys.Fs.read_text("$web_host/wasm.blood.in") catch {
             std.Malformed { .. } => fail std.sys.io(.Invalid, "wasm.blood.in"),
