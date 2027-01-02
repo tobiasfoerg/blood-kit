@@ -8,7 +8,7 @@ successful upgrade of a signed product.
 ## Application contract
 
 Use one worker in the app and one separate helper executable. To try the
-[offline client](../../tests/updater_consumer/main.blood) from the Bloods root:
+[offline client](../tests/updater_consumer/main.blood) from the Bloods root:
 
 ```sh
 blood pkg fetch
@@ -26,19 +26,20 @@ Replace `REV` with the reviewed full commit of an `updater-vX.Y.Z` release
 that supports schema 3. The shared `v0.1.0` predates this API. Until that
 release is available, use a reviewed source snapshot for offline testing.
 Keep the client, helper and macOS dependencies at the same Updater revision.
-When upgrading across the directory move, prefix all five Git paths with
-`updater/`: the `pkg/updater` and `pkg/updatehelper` dependencies and the
-`pkg/macarchive`, `pkg/macidentity` and `pkg/macprocess` grants or direct
-dependencies. Keep names and permissions unchanged. Update the client and
-helper pins together, run `blood pkg lock` in each consumer workspace and
-review the new paths before building. Older pins still use the old paths.
+Use the five Git paths below: `pkg/updater/updater` and
+`pkg/updater/updatehelper` for the dependencies, and `pkg/updater/macarchive`,
+`pkg/updater/macidentity` and `pkg/updater/macprocess` for the grants or
+direct dependencies. Keep names and permissions unchanged. Update the client
+and helper pins together, run `blood pkg lock` in each consumer workspace and
+review the new paths before building. Older pins still use their original
+paths.
 
 Add this dependency to the app and to the separate helper executable:
 
 ```blood
 Dep {
     name: "updater"
-    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "updater/pkg/updater" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updater/updater" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }
@@ -58,22 +59,22 @@ Workspace {
     toolchain: "0.0.30"
     members: ["app"]
     grants: [
-        Grant { via: ["updater", "macidentity"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macidentity" }, allow_ffi: true }
-        Grant { via: ["updater", "macarchive"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macarchive" }, allow_ffi: true }
-        Grant { via: ["updater", "macprocess"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "updater/pkg/macprocess" }, allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
+        Grant { via: ["updater", "macidentity"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/updater/macidentity" }, allow_ffi: true }
+        Grant { via: ["updater", "macarchive"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/updater/macarchive" }, allow_ffi: true }
+        Grant { via: ["updater", "macprocess"], source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", path: "pkg/updater/macprocess" }, allow_ffi: true, allow_callbacks: ["blood_macprocess_reaper"] }
         Grant { via: ["updater", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["updater", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 ```
 
-Only the [helper executable](../../apps/update-helper/main.blood) needs this
+Only the [helper executable](../apps/update-helper/main.blood) needs this
 additional dependency at the same revision:
 
 ```blood
 Dep {
     name: "updatehelper"
-    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "updater/pkg/updatehelper" }
+    source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "REV", path: "pkg/updater/updatehelper" }
     allow_ffi: true
     caps: [.Clock, .Fs, .Net, .Random]
 }
@@ -86,7 +87,7 @@ and build `App` before the fork. Provide `updater.Mac` alongside `std.sys.Host`
 and `std.tasks.PoolTasks` at the root with your TLS provider. Include
 `updater.Native` and `tls.Tls` in the effects of
 the worker, as in the
-[offline consumer](../../tests/updater_consumer/main.blood). Keep `std.sys.Env`
+[offline consumer](../tests/updater_consumer/main.blood). Keep `std.sys.Env`
 and UI calls out of that worker. Forward progress and decisions over channels.
 Serialize startup, Settings changes and updates. Never reenter the updater
 from a callback. On lock failure check the directory owner, mode and active
@@ -269,7 +270,7 @@ three fixture bytes, unsuitable for installation):
 Both policy fields are mandatory: integer `rollout_percent` from 0 through
 100 and Boolean `required`. Sign each policy change. Missing, extra,
 duplicate, reordered or noncanonical fields fail verification. See the
-[offline producer vectors](../../tests/updater_consumer/VECTORS.md).
+[offline producer vectors](../tests/updater_consumer/VECTORS.md).
 
 Use the final ZIP's exact length and lowercase SHA-256. Use a single ASCII
 filename under `/updates/<channel>/` on the same origin. Serve directly

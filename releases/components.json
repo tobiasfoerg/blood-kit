@@ -42,13 +42,13 @@
     "updater": {
       "inherits": true,
       "paths": [
-        "updater/pkg/updater",
-        "updater/pkg/updatehelper",
-        "updater/pkg/macarchive",
-        "updater/pkg/macidentity",
-        "updater/pkg/macprocess",
-        "updater/apps/update-helper",
-        "updater/tests/updater_consumer"
+        "pkg/updater/updater",
+        "pkg/updater/updatehelper",
+        "pkg/updater/macarchive",
+        "pkg/updater/macidentity",
+        "pkg/updater/macprocess",
+        "pkg/updater/apps/update-helper",
+        "pkg/updater/tests/updater_consumer"
       ],
       "depends": []
     }

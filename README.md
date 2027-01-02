@@ -102,12 +102,12 @@ uses synthetic data and can render six views offscreen.
 
 ## Add updates
 
-[Updater](updater/pkg/updater/README.md#application-contract) checks for releases,
+[Updater](pkg/updater/updater/README.md#application-contract) checks for releases,
 downloads a selected build and coordinates restart and recovery. Start with the
-[offline consumer](updater/tests/updater_consumer/main.blood). It checks that automatic
+[offline consumer](pkg/updater/tests/updater_consumer/main.blood). It checks that automatic
 updates are off and an unverified app cannot proceed. All seven Updater members
-live in `updater/` and share the root workspace and lock. Update the five
-[Git paths](updater/pkg/updater/README.md#dependencies) when changing pins.
+live in [pkg/updater/](pkg/updater/README.md) and share the root workspace and lock. Update the five
+[Git paths](pkg/updater/updater/README.md#dependencies) when changing pins.
 
 **Experimental.** Keep Sparkle in production. Blood TLS and cryptography are
 unaudited, and a signed, notarized upgrade and rollback still need verification.
@@ -115,7 +115,7 @@ unaudited, and a signed, notarized upgrade and rollback still need verification.
 ## Pin packages in another app
 
 Use the [Glass manifest](pkg/glass/glass/README.md#use-in-another-app) or the
-[Updater client and helper manifests](updater/pkg/updater/README.md#application-contract).
+[Updater client and helper manifests](pkg/updater/updater/README.md#application-contract).
 Replace each `REV` with the reviewed 40-character commit for that component.
 Glass and Updater can advance separately. Keep the Updater client, helper
 and all its macOS packages together at one Updater revision. Use the
@@ -146,8 +146,8 @@ bash ci/test_members.sh
 blood check
 blood lint
 blood test
-blood test pkg/glass/glass/ pkg/web_sys/ pkg/router/ updater/pkg/ workers/pkg/ --engine native --release
-blood test pkg/glass/examples/ pkg/glass/tests/ updater/apps/ updater/tests/ workers/examples/ --engine native --release
+blood test pkg/glass/glass/ pkg/web_sys/ pkg/router/ pkg/updater/{updater,updatehelper,macarchive,macidentity,macprocess}/ workers/pkg/ --engine native --release
+blood test pkg/glass/examples/ pkg/glass/tests/ pkg/updater/apps/ pkg/updater/tests/ workers/examples/ --engine native --release
 mkdir -p target
 blood build update_helper.main -o target/BloodUpdater
 blood build settings_mock.main -o target/SettingsMock
@@ -158,7 +158,7 @@ blood run consumer.main -- "$(cd "$state" && pwd -P)"
 sh ci/git-consumers.sh
 ```
 
-The [offline client](updater/tests/updater_consumer/main.blood) uses an unsigned,
+The [offline client](pkg/updater/tests/updater_consumer/main.blood) uses an unsigned,
 synthetic app in a disposable directory. The last check takes examples,
 Git dependencies and guide manifests from committed `HEAD` and builds
 three independent workspaces. It runs the
@@ -214,7 +214,7 @@ integrity or release failures. There are no current quarantines.
 
 ## Release Bloods
 
-[Glass UI](pkg/glass/releases/CHANGELOG.md) and [Updater](updater/releases/CHANGELOG.md)
+[Glass UI](pkg/glass/releases/CHANGELOG.md) and [Updater](pkg/updater/releases/CHANGELOG.md)
 inherit [v0.1.0](CHANGELOG.md) and now advance independently. Follow the
 [component handoff](releases/README.md) for the registry, offline preview,
 opt-in PR automation and checks. Use Conventional Commits and review the

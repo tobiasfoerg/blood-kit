@@ -11,9 +11,9 @@ Glass owns the library at `pkg/glass/glass`, the three examples in
 `pkg/glass/examples/` and the subscription fixture in `pkg/glass/tests/`.
 Its inherited records live in `pkg/glass/releases/`.
 
-Updater owns five packages in `updater/pkg/`, the helper in `updater/apps/`
-and the consumer in `updater/tests/`. Their former paths count for historical
-diffs only. Stage all seven manifests together with `updater/releases/`.
+Updater owns five packages in `pkg/updater/`, the helper in `pkg/updater/apps/`
+and the consumer in `pkg/updater/tests/`. Their former paths count for historical
+diffs only. Stage all seven manifests together with `pkg/updater/releases/`.
 
 `router-vX.Y.Z` covers `pkg/router` and starts without an inherited version.
 Changes to `web_sys` require router review and a fresh paired Git test.
@@ -68,7 +68,7 @@ in the consumer lock. Blood 0.0.26 reports `0.1.0` for the original manifests
 without an explicit version. Each proposal writes the new version into all
 owned `package.blood` files, `releases/<id>/version.txt` (for Glass,
 `pkg/glass/releases/version.txt`; for Updater,
-`updater/releases/version.txt`) and the component
+`pkg/updater/releases/version.txt`) and the component
 changelog. A matching `blood pkg info` version alone cannot identify the
 reviewed source. Keep one root workspace lock; a component version change
 alone does not change the workspace's external dependencies.

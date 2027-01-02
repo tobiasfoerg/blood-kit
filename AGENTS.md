@@ -1,6 +1,6 @@
 # Bloods
 
-Keep [Glass](pkg/glass/README.md) and [Updater](updater/pkg/updater/README.md) independent.
+Keep [Glass](pkg/glass/README.md) and [Updater](pkg/updater/README.md) independent.
 Use Blood 0.0.30 and limit native code to macOS integration.
 
 Give each writer a dedicated Git worktree and a short-lived branch from
