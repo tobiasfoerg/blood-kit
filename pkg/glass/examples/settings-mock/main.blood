@@ -264,7 +264,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.is_empty() { return live() }
         if args.len() == 3 && args[0] == "--render" { return render(args[1], args[2]) }
-        std.sys.Stdio.write_out("Usage: settings-mock [--render SCENE output.png] (see apps/settings-mock/render.blood)\n") ?? ()
+        std.sys.Stdio.write_out("Usage: settings-mock [--render SCENE output.png] (see pkg/glass/examples/settings-mock/render.blood)\n") ?? ()
         2u8
     }
 }

@@ -21,7 +21,7 @@ Press Down on a picker to open its inline list. Preview with Up/Down, then
 press Return to select or Escape to cancel.
 
 ```sh
-blood test apps/settings-mock/
+blood test pkg/glass/examples/settings-mock/
 mkdir -p target/settings-mock
 blood build settings_mock.main -o target/settings-mock/SettingsMock
 target/settings-mock/SettingsMock --render light target/settings-mock/light.png

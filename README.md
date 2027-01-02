@@ -1,6 +1,6 @@
 # Bloods
 
-Glass builds macOS settings windows. Updater is an experimental update client
+[Glass](pkg/glass/README.md) builds macOS settings windows. Updater is an experimental update client
 with a separate helper. Both target macOS 15+ on Apple silicon with Blood 0.0.30.
 
 [web_sys](pkg/web_sys/README.md) provides portable Web API values and experimental
@@ -85,7 +85,7 @@ Commit the reviewed inputs, lockfile, generated code and documentation together.
 
 ## Build a Settings window
 
-From the repository root, open the [Glass starter](apps/glass-starter/desktop.blood):
+From the repository root, open the [Glass starter](pkg/glass/examples/glass-starter/desktop.blood):
 
 ```sh
 blood pkg fetch
@@ -93,11 +93,11 @@ blood run glass_starter.main
 ```
 
 Select **Appearance** to try the controls. Changes stay in the preview.
-Use [Glass in your app](pkg/glass/README.md#use-in-another-app) for live macOS
+Use [Glass in your app](pkg/glass/glass/README.md#use-in-another-app) for live macOS
 colors, accessibility settings, navigation and forms. Your app owns the data.
 
 For more controls run `blood run glass_showcase.main`. For the Appearance and
-Menu Bar panes run `blood run settings_mock.main`. The [mock](apps/settings-mock/README.md)
+Menu Bar panes run `blood run settings_mock.main`. The [mock](pkg/glass/examples/settings-mock/README.md)
 uses synthetic data and can render six views offscreen.
 
 ## Add updates
@@ -114,7 +114,7 @@ unaudited, and a signed, notarized upgrade and rollback still need verification.
 
 ## Pin packages in another app
 
-Use the [Glass manifest](pkg/glass/README.md#use-in-another-app) or the
+Use the [Glass manifest](pkg/glass/glass/README.md#use-in-another-app) or the
 [Updater client and helper manifests](updater/pkg/updater/README.md#application-contract).
 Replace each `REV` with the reviewed 40-character commit for that component.
 Glass and Updater can advance separately. Keep the Updater client, helper
@@ -141,11 +141,13 @@ bash releases/bloods.sh preview
 blood --version
 blood pkg fetch
 blood --frozen pkg lock
+bash ci/members.sh
+bash ci/test_members.sh
 blood check
 blood lint
 blood test
-blood test pkg/ updater/pkg/ workers/pkg/ --engine native --release
-blood test apps/ tests/ updater/apps/ updater/tests/ workers/examples/ --engine native --release
+blood test pkg/glass/glass/ pkg/web_sys/ pkg/router/ updater/pkg/ workers/pkg/ --engine native --release
+blood test pkg/glass/examples/ pkg/glass/tests/ updater/apps/ updater/tests/ workers/examples/ --engine native --release
 mkdir -p target
 blood build update_helper.main -o target/BloodUpdater
 blood build settings_mock.main -o target/SettingsMock
@@ -198,7 +200,7 @@ only. Keep signing keys, service credentials and publication out of it.
   paths or uncertain selection get the full app pass. Missing required
   history fails verification.
 - **Main, nightly (03:23 UTC) and release candidates** run both complete
-  native suites and an extra `blood --frozen test pkg/glass/ --seeds 0:100
+  native suites and an extra `blood --frozen test pkg/glass/glass/ --seeds 0:100
   --engine native --release` pass. Nightly runs the planner preview and
   history checks; there is no push or PR diff to validate.
 
@@ -212,7 +214,7 @@ integrity or release failures. There are no current quarantines.
 
 ## Release Bloods
 
-[Glass UI](releases/glass/CHANGELOG.md) and [Updater](updater/releases/CHANGELOG.md)
+[Glass UI](pkg/glass/releases/CHANGELOG.md) and [Updater](updater/releases/CHANGELOG.md)
 inherit [v0.1.0](CHANGELOG.md) and now advance independently. Follow the
 [component handoff](releases/README.md) for the registry, offline preview,
 opt-in PR automation and checks. Use Conventional Commits and review the

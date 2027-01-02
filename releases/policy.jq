@@ -82,8 +82,15 @@ def classify_paths($paths; $live):
   | reduce $paths[] as $p ({direct:[], review:[]};
       ($p|split("/")) as $parts
       | $parts[:2] as $family
+      | if $live and $parts[-1]=="package.blood" then
+          require(($map|has($parts[:-1]|join("/"))) or
+                  ($p=="workers/bench/pilot/package.blood" and ($map|has("workers/pkg/worker"))) or
+                  ($p=="pkg/worker/bench/pilot/package.blood" and ($map|has("pkg/worker/worker")));
+                  "unregistered manifest: \($p)")
+        else . end
       | ($map[$parts[:4]|join("/")] // $map[$parts[:3]|join("/")] // $map[$family|join("/")]) as $owner
-      | if $parts[0]=="pkg" and ($parts[1]=="updater" or $parts[1]=="glass") and $parts[2]=="releases" then
+      | if $p=="pkg/CHANGELOG.md" then .review += ["glass","updater"]
+        elif $parts[0]=="pkg" and ($parts[1]=="updater" or $parts[1]=="glass") and $parts[2]=="releases" then
           require(($parts|length)==4 and ($parts[3]=="version.txt" or $parts[3]=="CHANGELOG.md");
             "unknown family release path: \($p)")
           | .review += [$parts[1]]

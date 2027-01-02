@@ -125,7 +125,12 @@ policy 'classify(["pkg/updater/client.blood","updater/pkg/updater/a","pkg/update
     classify(["pkg/web/wpt/run.mjs"])=={direct:[],review:["router","web_sys","workers"]} and
     classify(["pkg/glass/releases/version.txt","pkg/updater/releases/CHANGELOG.md"])=={direct:[],review:["glass","updater"]}' \
     -e < "$tmp/future" >/dev/null
+policy 'classify_paths(["pkg/CHANGELOG.md"]; true)=={direct:[],review:["glass","updater"]} and
+    classify_paths(["pkg/worker/bench/pilot/package.blood"]; true).direct==["workers"]' \
+    -e < "$tmp/future" >/dev/null
 for file in pkg/updater/package.blood pkg/glass/package.blood pkg/worker/examples/unowned/a \
+    pkg/worker/package.blood pkg/worker/tests/fixture/package.blood pkg/web/wpt/package.blood \
+    pkg/worker/bench/package.blood pkg/web/tools/package.blood workers/bench/pilot/package.blood \
     pkg/web/other/package.blood pkg/glass/releases/extra updater/pkg/updater/a workers/pkg/worker/a; do
     denied 'error' policy 'classify_paths([$p]; true)' \
         --arg p "$file" < "$tmp/future"
