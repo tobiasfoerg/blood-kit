@@ -1,0 +1,118 @@
+# Worker events
+
+Build `app.fetch` with a `@derive(worker.Start)` startup function and any
+combination of these public callbacks. The builder discovers exact sibling
+names with `blood map` and compiles direct calls in the staged entrypoint.
+The [mixed example](../examples/events/src/main.blood) uses one `State`
+and one `fetch_resume` across HTTP and scheduled sends.
+
+| Callback                                           | First argument                                     | Successful completion |
+| -------------------------------------------------- | -------------------------------------------------- | --------------------- |
+| `fetch` (derive `worker.Fetch`)                    | `worker.Request`                                   | HTTP response         |
+| `fetch_scheduled`                                  | `worker.ScheduledEvent`                            | `.Done`               |
+| `fetch_queue`                                      | `worker.MessageBatch`                              | `.Done`               |
+| `fetch_email`                                      | [`worker.EmailEvent`](../examples/events/EMAIL.md) | `.Done`               |
+| `fetch_tail`                                       | [`worker.TailBatch`](../examples/events/tail.md)   | `.Done`               |
+| `fetch_trace` (legacy alternative to `fetch_tail`) | `worker.TailBatch`                                 | `.Done`               |
+| `fetch_tail_stream` (experimental `tailStream`)    | `worker.TailFrame`                                 | `.Done` per callback  |
+| `fetch_test`                                       | `worker.TestController` (empty, `workerd test`)    | `.Done`               |
+
+Non-HTTP callbacks borrow `env: worker.Env` and `ctx: worker.Context`
+and return `worker.Step<State>`. Borrow the input except for Email, which
+takes `move message: worker.EmailEvent` to own its `web_sys.ReadableStream`.
+`.Fail`, a trap, invalid input, an HTTP reply
+or an unhandled operation rejects the event. An async operation needs a
+`fetch_resume` callback. Use `worker.QueueEvent` as its first parameter for
+producer and Email forwarding results; it includes the earlier storage, stream, Fetch and Cache
+results. A failed operation resumes with an error: return `.Fail` if the
+event should fail. Avoid returning `.Done` on an error path.
+
+Only the owned JSON state (64 KiB maximum) crosses a wait in Blood. Store
+the action and any needed message indices there. Reacquire bindings through
+`ctx.env()` on resume. The host scopes controllers, timers, readers, native
+event objects and decisions to the invocation. Operations share the Fetch
+continuation budget. Use `ctx.wait_until` for independent work; the runtime
+observes rejection of those promises too.
+
+With `--tracing`, [native handler spans](README.md#observability) cover the
+event's full promise, including resumes. Each concurrent batch has its own
+context. A logging failure must never cause a second send or delivery decision.
+Use static log messages and bounded counts, especially in Tail handlers;
+do not forward source logs or message contents into a new log stream.
+
+## Queues
+
+[Cloudflare's Queue API](https://developers.cloudflare.com/queues/configuration/javascript-apis/)
+defines the send, batch and delivery operations. The native `Message`,
+`MessageBatch`, scheduled controller and inbound email object stay in the
+host. Their actions use the current `Context` so a resume can still act on
+the original objects without serializing them or retaining Wasm borrows.
+The host calls only the matching methods on those objects. Applying a
+decision to the wrong event fails.
+
+Use the [producer binding](ENV.md) with `.Queue(jobs.send(message), state)`
+or `jobs.send_batch(messages, .Some(30))`. `QueueSend.text` preserves plain
+text and `QueueSend.json` encodes a `std.Json` value. Message-level
+`delay_seconds` overrides a batch delay; zero explicitly requests immediate
+delivery. Large integers round through JavaScript numbers; use strings for
+exact identifiers. [Limits](https://developers.cloudflare.com/queues/platform/limits/)
+also apply to the native serialization.
+
+`MessageBatch.queue` identifies the source. Each message includes `id`,
+`timestamp` (Unix milliseconds), `attempts`, `body` and `is_text`.
+Use `message.json<T>()` for typed decoding. Workers delivers deserialized
+values: a JSON string and plain text are indistinguishable. Use a tagged JSON
+object for mixed protocols. Raw binary, arbitrary structured clones and
+backlog metrics are outside this API. Unsupported bodies reject delivery.
+The adapter accepts JSON trees up to 64 levels deep, rejects cycles and
+shared subtrees before serialization, and limits encoded message records
+to 4 MiB per batch. Reduce `max_batch_size` for queues with large bodies.
+
+With `needs { worker.Delivery }`, call `ctx.ack(index)`, `ctx.retry(index,
+.Some(seconds))`, `ctx.ack_all()` or `ctx.retry_all()` on the original batch.
+Indices start at zero. Delay is optional, up to 86,400 seconds. Explicit
+decisions take effect immediately. Workers decides precedence and redelivers
+undecided work on failure; successful completion acknowledges the rest.
+Consumers must tolerate duplicates. See [delivery rules](https://developers.cloudflare.com/queues/configuration/batching-retries/).
+
+## Cron
+
+[`ScheduledEvent`](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/)
+provides `scheduled_time` (UTC Unix milliseconds) and the configured `cron`
+expression. `ctx.no_retry()` needs `worker.Delivery`. It suppresses retries
+without changing whether the scheduled job succeeded.
+
+## Other entrypoints
+
+The [handler reference](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
+includes APIs with different ownership rules. The SDK does not yet implement
+the public beta [inbound TCP/UDP `connect`](https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/)
+handler. It owns a socket or datagram flow. An HTTP `CONNECT` request or an
+outbound `cloudflare:sockets` connection cannot substitute for that event.
+
+The [Durable Object example](../examples/objects/README.md) exports a local
+class with a buffered Fetch handler and an [alarm callback](../examples/objects/STORAGE.md).
+Alarms belong to an object ID and are independent of Cron.
+The [socket example](../examples/sockets/README.md) handles ordinary
+WebSocket events and Durable Object hibernation callbacks. The [RPC server](../examples/rpc-server/)
+exports declared methods on a named `WorkerEntrypoint`.
+WorkflowEntrypoint `run` and pipeline transformation classes also need
+separate capability or state lifetimes. None are generated by these module
+callbacks. `worker.Start` initializes Wasm; it is not an incoming event.
+
+## Verification
+
+After `pnpm install --frozen-lockfile` and `vp run events#build`, run:
+
+```sh
+node pkg/web_sys/tests/events-local.mjs
+node pkg/web_sys/tests/events-workerd.mjs
+node pkg/web_sys/tests/events.mjs
+node pkg/web_sys/tests/email.mjs
+node pkg/web_sys/tests/tail.mjs
+```
+
+The first two use local Wrangler and workerd delivery. The other three
+exercise the generated adapter with synthetic inputs. `events.mjs` also
+runs the isolated native fixtures and builds both synchronous and async
+event-only Workers. No test needs an account, hosted telemetry or real mail.

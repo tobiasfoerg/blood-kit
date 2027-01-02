@@ -1,0 +1,34 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-environment",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "traces": {
+      "enabled": true,
+    },
+  },
+  "vars": {
+    "BLOOD_FIXTURE_GREETING": "hello from local fixture",
+    "BLOOD_FIXTURE_CONFIG": {
+      "label": "fixture",
+      "enabled": true,
+    },
+  },
+  "secrets": {
+    "required": ["BLOOD_FIXTURE_TOKEN"],
+  },
+  // The pinned Wrangler schema accepts only binding, store_id and secret_name
+  // for secrets_store_secrets; it has no remote field.
+  "secrets_store_secrets": [
+    {
+      "binding": "STORED",
+      "store_id": "local-only-not-a-cloudflare-secret-store-id",
+      "secret_name": "BLOOD_FIXTURE_STORED",
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": ["src", "../../worker/src", "../../package.lock", "../../worker_build"],
+  },
+}

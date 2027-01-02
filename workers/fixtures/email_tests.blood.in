@@ -1,0 +1,16 @@
+namespace worker
+
+// Stage as worker/src/email_tests.blood in a disposable workspace.
+test "email packets suppress invalid and stale destinations" {
+    let op = EmailOperation { invocation: 42, to: "team@example.invalid" }
+    assert email_packet(op.clone(), 42) == "{\"to\":\"team@example.invalid\",\"error\":0}"
+    assert email_packet(move op, 43) == "{\"to\":\"\",\"error\":15}"
+    for to in ["", "a@b@c", "a@b,c@d", "a@b\r\nBcc:x@y", "a@", "@b"] {
+        assert email_packet(EmailOperation { invocation: 42, to: to.clone() }, 42) == "{\"to\":\"\",\"error\":8}"
+    }
+    assert email_result(0) is .Forwarded
+    assert email_result(8) is .Error(.Invalid)
+    assert email_result(15) is .Error(.WrongEvent)
+    assert email_result(16) is .Error(.AlreadyHandled)
+    assert email_result(99) is .Error(.Failed)
+}

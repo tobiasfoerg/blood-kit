@@ -1,0 +1,219 @@
+# worker_build
+
+Run the builder from the **example directory**. Its working directory selects
+the consumer package and Wrangler config. For example, from `examples/r2`:
+
+```sh
+blood run worker_build -- types --check
+blood run worker_build -- r2_demo.fetch --stream --tracing --typed
+```
+
+The equivalent build from the repository root is `vp run r2#build`.
+`--stream` selects live uploads; `--tracing` enables the
+[structured std.Log subscriber](../worker/README.md#observability). `--typed` verifies the
+generated accessors before compiling.
+
+[`src/bundle.blood`](src/bundle.blood) discovers handler hooks and stages a
+temporary Blood workspace with the `.blood.in` adapters. It checks Wasm
+imports and fills in the host calls in [`entrypoint.mjs`](entrypoint.mjs).
+Wrangler loads `build/entrypoint.mjs` alongside `build/worker.wasm`.
+Use Blood 0.0.30 for both the builder and its compiler subprocesses.
+`BLOOD_BIN` can select an absolute compiler path. A version mismatch stops
+the command before generation or staging. See the [upgrade notes](../COMPATIBILITY.md#blood-0030).
+Set `BLOOD_WASM_LD` to the linker path if `wasm-ld` isn't on `PATH`.
+
+## Binding boundary
+
+The application still returns, for example, `.Kv(env.STORE().get(key), move state)`
+and receives `worker.ResourceEvent` in `fetch_resume`. The builder stages
+[KV](kv.blood.in), [R2](r2.blood.in) and [D1](d1.blood.in) according to the
+selected manifest and resume type. These files compile into Wasm.
+
+The private [Storage service and RuntimeStorage layer](ports.blood.in) plan
+one operation and interpret its outcome. Synchronous imports register fixed
+native calls for the invocation. For example, Blood registers prepare and
+bind in statement order and submits a batch once. The host starts the calls
+after Wasm returns, awaits the native promise, and resumes on a fresh stack.
+It retains native objects and live streams; only owned bytes and scalar
+identifiers cross turns. KV bytes travel separately from metadata. SQL BLOB
+arguments use numeric arrays on the wire and typed arrays in the native call.
+
+The builder checks linked import names and the new port signatures. A new
+method needs a declared receiver and fixed arguments in the
+[method table](src/bindings.blood). Keep validation, defaults, error mapping
+and decisions about retry safety in Blood. Native diagnostic text is private
+to result decoding and must never be logged or included in a resume event.
+
+## Generated bindings
+
+`queues.producers` generates [scoped Queue accessors](../worker/ENV.md).
+`queues.consumers` only subscribes the Worker. For `app.fetch`, the builder
+also checks for `fetch_queue`, `fetch_scheduled`, `fetch_email`, `fetch_tail`
+(or `fetch_trace`), `fetch_tail_stream` and `fetch_test` in the same namespace.
+Each exact sibling adds a module export. An events-only Worker can omit
+`fetch` and still use `app.fetch` as the callback prefix. See
+[event lifetimes and results](../worker/EVENTS.md).
+
+`blood run worker_build -- types` writes `src/ext/bindings.blood` in the
+app's namespace. Commit this file with the app. It defines a local
+`Bindings` trait for `worker.Env` and borrowed `Vars` and `Secrets` views
+when declared. Storage accessors such as `env.DB()` are pure. Reading
+`env.vars().API_URL()` needs `worker.Environment` and can fail with
+`worker.EnvError`. See [runtime binding semantics](../worker/README.md#bindings).
+
+`types` infers the namespace from `src/main.blood` or accepts an explicit
+name (`types d1_demo`). `types --check` compares every byte without
+regenerating. Use matching `--config` and `--env` options for generation,
+checks, the Worker build and Wrangler:
+
+```sh
+worker_build types d1_demo --config wrangler.jsonc --env staging
+worker_build types d1_demo --config wrangler.jsonc --env staging --check --strict
+worker_build d1_demo.fetch --tracing --typed --config wrangler.jsonc --env staging
+```
+
+The local parser looks for `wrangler.jsonc` then `wrangler.json`. It
+supports comments and trailing commas, excludes TOML and never loads
+dotenv, secret files or dashboard resources. Host selectors and accessors
+share one target. Without `--env` it uses the root. Named environments
+do **not** inherit root KV, R2, D1, variable or secret declarations. The target,
+effective compatibility date and flags contribute to drift detection.
+Resource IDs and variable values stay out of generated source.
+
+[`services`](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/http/)
+entries generate `worker.Service` accessors. Named environments declare their
+own services. [`assets.binding`](https://developers.cloudflare.com/workers/static-assets/binding/)
+generates a `worker.Assets` accessor. Wrangler inherits the root `assets`
+object unless the environment replaces it. Directory-only assets have no
+accessor. Set `run_worker_first` when matching files should reach your handler.
+The generated selector pairs each name with its family and exposes only
+`fetch(request)` through the existing HTTP continuation.
+
+`version_metadata`, `ratelimits` and `analytics_engine_datasets` generate
+`worker.VersionMetadata`, `worker.RateLimit` and `worker.AnalyticsEngine`
+accessors, subject to the same aliases, collision checks and named-environment
+isolation. Their declarations are validated locally (binding names, positive
+integer `namespace_id`, `simple.limit`, `period` 10 or 60, optional
+`scope: "global"`, dataset names and optional boolean `remote`) while
+configuration values such as limits, periods, scopes, namespace IDs and
+dataset names are omitted from generated source. See the
+[local telemetry example](../examples/telemetry/README.md).
+
+`durable_objects.bindings` generates `worker.DurableObjectNamespace`
+accessors. Declare the local class and its migration in Wrangler as in the
+[counter example](../examples/objects/README.md). Select one class per build.
+For a handler named `fetch`, provide `fetch_resume`, a JSON-serializable
+`ObjectState`, `fetch_object_init(id)` and
+`fetch_object(req, env, ctx, id, mut state)`. The builder exports the
+configured class. The runtime supplies its ID independently of request
+headers. The class handles buffered HTTP requests and replies synchronously.
+
+The initializer runs lazily on the first buffered request. Only the class
+instance retains its state, as at most 64 KiB of owned JSON. The handler
+reads the previous snapshot after body buffering and replaces it on a
+successful turn, including ordinary HTTP error replies. A trap or invalid
+reply discards the pending update. Eviction releases the snapshot without
+a final callback. For [persistent state and alarms](../examples/objects/STORAGE.md),
+use a SQLite-backed class. The optional `fetch_object_alarm(env, ctx, id, mut state)`
+hook returns `true` to acknowledge or `false` to request retry. Its presence
+enables the alarm service and the generated class's `alarm()` method.
+
+### Typed host Web APIs
+
+Declare `needs { web_sys.WebHost }` on a Fetch handler and build with
+`blood run worker_build -- app.fetch --web-host`. This enables access to
+the runtime's URL, URLSearchParams, Headers and TextEncoder through typed
+Wasm imports. See the [consumer](../pkg/web_sys/fixtures/web_host.blood.in)
+and [local Wrangler test](../pkg/web_sys/tests/web-host.mjs).
+
+The builder copies the pre-generated host modules into `build/web_sys/`
+and supplies the upstream `WasmWeb` layer in the generated entry. Handles
+expire when the synchronous Wasm call returns. Copy values into owned state
+before returning a `Step`. Ordinary builds omit the imports and host module
+references. The SDK keeps Fetch dispatch and Cloudflare binding policy in
+its own adapter. The staged `web_sys` package is unchanged.
+
+### Declared Service Binding RPC
+
+Place `rpc.json` beside the Wrangler config. Use the original service
+binding name on the client and `$self` on the server. For example:
+
+```json
+[{ "binding": "API", "method": "echo", "input": "str", "output": "str" }]
+```
+
+Set the client service binding's `entrypoint` to `BloodRpc`. Regenerate
+both apps with `blood run worker_build -- types` and build with `--typed`.
+This example generates `rpc_API_echo(env, arg, move state)` and requires
+`fetch_rpc_echo(arg: str) -> Option<str>` on the server. Returning `None`
+rejects the remote call. Server callbacks are synchronous.
+
+Each method takes one `str`, `i32` or `bool` and returns one such value.
+A string method may instead declare `output: "capability"`. Its factory
+returns an initial string. For a method called `open`, implement
+`fetch_rpc_open_call(saved: str, arg: str) -> Option<str>` for subsequent
+calls. The client owns a [scoped reference](../worker/README.md#service-binding-rpc)
+to that target. Encoded scalar inputs and outputs are limited to 64 KiB.
+
+### WebSocket upgrades
+
+Define `fetch_upgrade` and `fetch_socket` together to enable the
+[WebSocket adapter](../examples/sockets/README.md). Requests with
+`Upgrade: websocket` go directly to the upgrade hook. Apply authentication
+and routing there too; the regular Fetch handler does not run first.
+The hook returns `worker.Upgrade.Pair(attachment)` to accept,
+`Forward(stub)` to pass the original handshake to a local object, or
+`Reject(status)` to refuse. Inside the object the hook receives its
+serialized ID and cannot forward again.
+
+The synchronous socket callback gets a message or terminal event, the
+object ID (empty for ordinary sockets), and a mutable UTF-8 attachment
+of up to 4 KiB. It can send one text or binary reply, close, fail or
+return `None`. Close and error callbacks are terminal; their output is
+ignored. Durable Objects restore the connection attachment on each event.
+No Wasm memory or invocation handles persist between calls.
+
+Messages are limited to 64 KiB in each direction. Send buffering is
+bounded at 1 MiB, charging 16 bytes per message in addition to the payload.
+On hosts without `bufferedAmount` that budget applies to the connection's
+lifetime. Exceeding the inbound or buffering limit closes with 1009.
+Adapter or handler failure closes with 1011.
+
+### Binding aliases
+
+For punctuation, keywords or collisions, map the original name to a
+stable method in `bindings.aliases.jsonc` beside the Wrangler config,
+for example `{"my-cache":"CACHE"}`. This leaves the runtime name unchanged.
+Use unique names and a single alias file. Object and array variables generate
+generic `std.Json` reads. Numbers, booleans, null and unsupported binding
+families produce warnings; `--strict` treats them as errors.
+
+Use Wrangler's `secrets.required` array for traditional secret **names**.
+These generate redacted callback accessors. `secrets_store_secrets` generates
+scoped `worker.SecretStoreSecret` handles; store IDs, secret names inside
+stores and values are omitted from generated source. The builder reads a
+local Wrangler JSON(C) manifest even without `--typed` to guard declared
+secrets against plain reads and restrict dynamic handles. A plain HTTP
+build without a config still works. Use matching build and runtime configs:
+the host cannot infer whether an unlisted string is sensitive.
+
+### Bootstrap and migration
+
+If the app already calls missing accessors, `blood run` can fail before the
+generator starts. Build a standalone tool in a working copy of the same SDK
+revision, then use it from the affected application directory:
+
+```sh
+# From the working workspace root:
+mkdir -p "$HOME/.local/bin"
+blood build worker_build -o "$HOME/.local/bin/worker_build"
+# From the affected app:
+"$HOME/.local/bin/worker_build" types
+"$HOME/.local/bin/worker_build" types --check
+```
+
+`types` creates `src/ext/` and moves a recognized legacy `src/bindings.blood`
+there before refreshing it. `--check` and `--typed` reject the old location.
+If both files exist, inspect them and remove the redundant generated copy
+before rerunning. The generator refuses to move or overwrite unrecognized
+files. Keep custom extensions in separately named source files.

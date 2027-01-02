@@ -1,0 +1,118 @@
+namespace worker
+
+@derive(std.Json)
+priv struct Incoming {
+    method: str,
+    url: str,
+    headers: Vec<Vec<str>>,
+    has_body: bool,
+    redirect: str,
+    aborted: bool,
+}
+
+pub fn host_signal(aborted: bool) -> web_sys.AbortSignal {
+    if aborted { web_sys.AbortSignal.abort() } else { web_sys.AbortSignal.any([]) }
+}
+
+// Host-supplied header lists share Fetch validation and the immutable guard.
+pub fn host_headers(pairs: Vec<Vec<str>>) -> Option<web_sys.Headers> {
+    let .Ok(headers) = try web_sys.Headers.new() else { return .None }
+    for pair in pairs {
+        if pair.len() != 2 { return .None }
+        let .Ok(_) = try headers.append(pair[0], pair[1]) else { return .None }
+    }
+    headers.freeze()
+    .Some(move headers)
+}
+
+pub fn host_response(status: u16, status_text: str, url: str, pairs: Vec<Vec<str>>, bytes: [u8], present: bool, invocation: u64, source: u32) -> Option<web_sys.Response> {
+    let .Some(headers) = host_headers(pairs) else { return .None }
+    let body = if source != 0 { web_sys.BufferedBody.from_host(invocation, source.to_u64()) }
+        else if present { web_sys.BufferedBody.from_bytes(bytes.to_vec()) }
+        else { web_sys.BufferedBody.empty() }
+    .Some(web_sys.Response { status, status_text: status_text.clone(), url: url.clone(), headers: move headers, body: move body })
+}
+
+pub fn incoming(head: [u8], bytes: [u8], live: u64) -> Option<web_sys.Request> needs { web_sys.AbortTimer } {
+    let .Ok(input) = try std.json.decode_bytes<Incoming>(head) else { return .None }
+    let .Some(headers) = host_headers(input.headers) else { return .None }
+    let body = if !input.has_body { web_sys.BufferedBody.empty() }
+        else if live != 0 { web_sys.BufferedBody.from_host(live, 0) }
+        else { web_sys.BufferedBody.from_bytes(bytes.to_vec()) }
+    let redirect: web_sys.RequestRedirect = match input.redirect {
+        "manual" => .Manual,
+        "error" => .Error,
+        _ => .Follow,
+    }
+    let signal = web_sys.open_request(input.aborted)
+    .Some(web_sys.Request.from_host(input.method.clone(), input.url.clone(), move headers, move body, redirect, move signal))
+}
+
+pub fn outbound_parts(move request: web_sys.Request) -> (str, str, Vec<Vec<str>>, web_sys.BufferedBody, web_sys.AbortSignal, web_sys.RequestRedirect) {
+    let pairs: Vec<Vec<str>> = []
+    for pair in request.headers.raw_entries() {
+        if pair.0 == "host" || pair.0 == "content-length" || pair.0 == "connection" ||
+            pair.0 == "transfer-encoding" || pair.0 == "upgrade" || pair.0 == "proxy-authorization" { continue }
+        if request.should_omit_credential(pair.0) { continue }
+        pairs.push([pair.0.clone(), pair.1.clone()])
+    }
+    let (url, method, body, signal, redirect) = request.into_host()
+    (move url, move method, move pairs, move body, move signal, redirect)
+}
+
+// The low byte carries transforms, the upper bits select an owned host
+// source. Zero is reserved for the original incoming request.
+pub fn object_source(invocation: u64, id: u32) -> web_sys.ReadableStream {
+    web_sys.ReadableStream.from_host(invocation, id.to_u64())
+}
+
+pub fn reader_pair(move a: web_sys.ReadableStream, move b: web_sys.ReadableStream, invocation: u64) -> (Option<Vec<u8>>, u32, u32) {
+    // A transform installed before the tee must run only once. Local
+    // branches already have independent cursors and may have diverged.
+    let kind = a.host_tee(b)
+    if kind is .Invalid { return (.None, 16, 0) }
+    if !(kind is .Independent) {
+        let decode: u32 = if kind is .DecodeFirst { 64 } else if kind is .DecodeSecond { 65 } else { 0 }
+        if a.locked() { return (.None, 16, 0) }
+        let source = a.into_host()
+        if decode != 0 { source.decode_output = false }
+        let (data, mode) = pack_source(.None, move source, invocation)
+        return (move data, mode, decode)
+    }
+    let (left, first) = reader_source(move a, invocation)
+    let (right, second) = reader_source(move b, invocation)
+    if first == 16 || second == 16 { return (.None, 16, 0) }
+    let packet = std.bytes.Bytes.new()
+    let size: u32 = if left is .Some(bytes) { bytes.len().to_u32() } else { 0 }
+    packet.push_u32_le(size)
+    if left is .Some(bytes) { packet.push_bytes(bytes) }
+    if right is .Some(bytes) { packet.push_bytes(bytes) }
+    (.Some(packet.into_vec()), first, second)
+}
+
+pub fn reader_source(move source: web_sys.ReadableStream, invocation: u64) -> (Option<Vec<u8>>, u32) {
+    if source.locked() { return (.None, 16) }
+    pack_source(.None, source.into_host(), invocation)
+}
+
+pub fn outgoing(move body: web_sys.BufferedBody, invocation: u64) -> (Option<Vec<u8>>, u32) {
+    let (data, live) = body.into_host()
+    pack_source(move data, move live, invocation)
+}
+
+priv fn pack_source(move data: Option<Vec<u8>>, move live: web_sys.HostStream, invocation: u64) -> (Option<Vec<u8>>, u32) {
+    if live.local.is_some() { return (move live.local, 32) }
+    // Bits: incoming source, UTF-8 decode, tee, Blood callback.
+    let flags: u32 = 0
+    if live.invocation != 0 {
+        if live.invocation != invocation || live.source_id > 16777215 { return (.None, 16) }
+        flags = 1 + live.source_id.to_u32() * 256
+        if live.text { flags += 2 }
+    }
+    if live.branched { flags += 4 }
+    if live.callback.is_some() {
+        if live.decode_output { flags += 16 }
+        return (move live.callback, flags + 8)
+    }
+    (move data, flags)
+}

@@ -1,0 +1,71 @@
+namespace proxy
+
+// Only these public resources on the local basic Worker are shared.
+priv const ORIGIN: str = "http://127.0.0.1:18929"
+
+@derive(std.Json)
+pub struct State {
+    pub url: str,
+}
+
+@derive(worker.Start)
+pub fn start() needs { std.Log } { std.Log.info("proxy ready") }
+
+priv fn error(status: u16, message: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request) -> worker.Step<State> {
+    if req.inner.method != "GET" { return error(405, "GET only") }
+    if req.inner.url.contains("?") { return error(400, "Unexpected query") }
+    for name in ["authorization", "proxy-authorization", "cookie", "range", "if-range",
+        "if-match", "if-none-match", "if-modified-since", "if-unmodified-since"] {
+        if req.inner.headers.has(name) ?? true { return error(400, "Expected an anonymous, unconditional GET") }
+    }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return error(400, "Invalid URL") }
+    let path = url.pathname()
+    match path {
+        "/" | "/json" | "/html" | "/bytes" | "/empty" | "/redirect" | "/missing" => (),
+        _ => return error(404, "Unknown resource"),
+    }
+    let target = "$ORIGIN$path"
+    .Cache(worker.caches.open("public-basic").r#match(target), State { url: target })
+}
+
+priv fn origin(state: State) -> worker.Step<State> needs { std.Log } {
+    std.Log.info("proxy", [.Str("source", "origin")])
+    let .Ok(request) = try worker.Request.new(state.url, web_sys.RequestInit { redirect: .Some(.Manual) }) else { return error(500, "Invalid origin") }
+    .Fetch(move request, state.clone())
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> needs { std.Log } {
+    match move event {
+        .Cache(result) => match move result {
+            .Hit(response) => {
+                std.Log.info("proxy", [.Str("source", "cache")])
+                .Reply(move response)
+            },
+            .Miss => origin(state),
+            .Error(_) => origin(state),
+            _ => error(500, "Unexpected cache result"),
+        },
+        .Fetched(response) => {
+            if response.inner.status >= 300 && response.inner.status < 400 {
+                return error(502, "Origin redirect refused")
+            }
+            let headers = response.inner.headers
+            for name in ["set-cookie", "vary", "cache-control", "expires", "cdn-cache-control", "cloudflare-cdn-cache-control"] {
+                if headers.has(name) ?? true { return .Reply(move response) }
+            }
+            if response.inner.status != 200 { return .Reply(move response) }
+            // The basic Worker has no caching directives. Give its public assets a short TTL.
+            let .Ok(copy) = try web_sys.Headers.new(headers.entries()) else { return error(502, "Invalid headers") }
+            let .Ok(_) = try copy.set("Cache-Control", "public, max-age=60") else { return error(502, "Invalid cache policy") }
+            response.inner.headers = move copy
+            .Store(worker.caches.open("public-basic"), state.url, move response)
+        },
+        .Failed(err) => if err is .Timeout { error(504, "Origin timeout") } else { error(502, "Origin request failed") },
+    }
+}

@@ -1,0 +1,168 @@
+// @sockets
+@derive(std.Json)
+priv struct SocketInput {
+    kind: str,
+    attachment: str,
+    code: u16,
+    reason: str,
+    clean: bool,
+}
+
+@derive(std.Json)
+priv struct SocketReply {
+    kind: str,
+    attachment: str,
+    code: u16,
+    reason: str,
+    binding: str,
+    object_id: str,
+}
+
+priv const SOCKET_ATTACHMENT_LIMIT: u64 = 4096
+priv const SOCKET_PAYLOAD_LIMIT: u64 = 65536
+priv const SOCKET_REASON_LIMIT: u64 = 123
+
+priv fn socket_attachment_ok(value: str) -> bool {
+    value.len() <= SOCKET_ATTACHMENT_LIMIT
+}
+
+priv fn socket_reject_ok(code: u16) -> bool {
+    code >= 400 && code <= 599
+}
+
+priv fn socket_close_ok(code: u16, reason: str) -> bool {
+    (code == 1000 || (code >= 3000 && code <= 4999)) && reason.len() <= SOCKET_REASON_LIMIT
+}
+
+priv fn socket_event_close_ok(code: u16, reason: str) -> bool {
+    code <= 4999 && reason.len() <= SOCKET_REASON_LIMIT
+}
+
+priv fn socket_reply(kind: str, attachment: str, code: u16, reason: str, binding: str, object_id: str,
+    move body: Option<Vec<u8>>, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let init = std.json.encode(SocketReply {
+        kind: kind.clone(),
+        attachment: attachment.clone(),
+        code,
+        reason: reason.clone(),
+        binding: binding.clone(),
+        object_id: object_id.clone(),
+    })
+    if body is .Some(data) { length = data.len().to_u32() } else { length = 0 }
+    init_length = init.len().to_u32()
+    flags = 0
+    std.hot.box_new(Reply { body: move body, init: std.bytes.of_str(init) })
+}
+
+priv fn socket_fail(mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    socket_reply("fail", "", 0, "", "", "", .None, mut length, mut init_length, mut flags)
+}
+
+@export("worker_upgrade")
+pub fn upgrade(input: [u8], payload: [u8], id: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(object_id) = try std.text.from_utf8_slice(id) else {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    let incoming = provide { TimerHost, RuntimeTimer } { worker.incoming(input, b"", 0) }
+    let .Some(request) = move incoming else {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    let req = worker.Request { inner: move request, cf: worker.Cf.from_json(b"") }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, TimerHost, RuntimeEnv, RuntimeTimer
+// @durable
+        , ObjectHost, RuntimeObjects
+// @end
+    } {
+        let action = worker.with_invocation<worker.Upgrade>(invocation, b"{}", .None) { env, ctx =>
+            APP.HANDLER_upgrade(req, env, ctx, object_id)
+        }
+        match move action {
+            .Pair(attachment) => {
+                if !socket_attachment_ok(attachment) {
+                    return socket_fail(mut length, mut init_length, mut flags)
+                }
+                socket_reply("pair", attachment, 0, "", "", "", .None, mut length, mut init_length, mut flags)
+            },
+            .Forward(stub) => {
+                let (binding, target) = worker.socket_target(stub, invocation)
+                if binding.is_empty() || binding.len() > 256 || target.is_empty() {
+                    return socket_fail(mut length, mut init_length, mut flags)
+                }
+                socket_reply("forward", "", 0, "", binding, target, .None, mut length, mut init_length, mut flags)
+            },
+            .Reject(code) => {
+                if !socket_reject_ok(code) {
+                    return socket_fail(mut length, mut init_length, mut flags)
+                }
+                socket_reply("reject", "", code, "", "", "", .None, mut length, mut init_length, mut flags)
+            },
+        }
+    }
+}
+
+@export("worker_socket")
+pub fn socket(input: [u8], payload: [u8], id: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(object_id) = try std.text.from_utf8_slice(id) else {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    let .Ok(wire) = try std.json.decode_bytes<SocketInput>(input) else {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    if !socket_attachment_ok(wire.attachment) || payload.len() > SOCKET_PAYLOAD_LIMIT {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    let event: worker.SocketEvent = if wire.kind == "text" {
+        let .Ok(text) = try std.text.from_utf8_slice(payload) else {
+            return socket_fail(mut length, mut init_length, mut flags)
+        }
+        .Text(move text)
+    } else if wire.kind == "binary" {
+        .Binary(payload.to_vec())
+    } else if wire.kind == "close" {
+        if !socket_event_close_ok(wire.code, wire.reason) {
+            return socket_fail(mut length, mut init_length, mut flags)
+        }
+        .Close(wire.code, wire.reason.clone(), wire.clean)
+    } else if wire.kind == "error" {
+        .Error
+    } else {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    let attachment = wire.attachment.clone()
+    let action = provide { LOG_PROVIDER, Lifecycle, RuntimeContext, TimerHost, RuntimeEnv, RuntimeTimer
+// @durable
+        , ObjectHost, RuntimeObjects
+// @end
+    } {
+        APP.HANDLER_socket(event, object_id, mut attachment)
+    }
+    if !socket_attachment_ok(attachment) {
+        return socket_fail(mut length, mut init_length, mut flags)
+    }
+    match move action {
+        .Text(text) => {
+            if text.len() > SOCKET_PAYLOAD_LIMIT {
+                return socket_fail(mut length, mut init_length, mut flags)
+            }
+            let body = std.bytes.of_str(text)
+            socket_reply("text", attachment, 0, "", "", "", .Some(move body), mut length, mut init_length, mut flags)
+        },
+        .Binary(bytes) => {
+            if bytes.len() > SOCKET_PAYLOAD_LIMIT {
+                return socket_fail(mut length, mut init_length, mut flags)
+            }
+            socket_reply("binary", attachment, 0, "", "", "", .Some(move bytes), mut length, mut init_length, mut flags)
+        },
+        .Close(code, reason) => {
+            if !socket_close_ok(code, reason) {
+                return socket_fail(mut length, mut init_length, mut flags)
+            }
+            socket_reply("close", attachment, code, reason, "", "", .None, mut length, mut init_length, mut flags)
+        },
+        .None => socket_reply("none", attachment, 0, "", "", "", .None, mut length, mut init_length, mut flags),
+        .Fail => socket_fail(mut length, mut init_length, mut flags),
+    }
+}
+// @end

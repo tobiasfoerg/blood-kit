@@ -1,0 +1,113 @@
+namespace events_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+    pub remaining: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Job {
+    action: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "POST" { return reply(405, "POST only") }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "Invalid URL") }
+    let jobs = env.JOBS()
+    let op = match url.pathname() {
+        "/send" => jobs.send(worker.QueueSend.json(Job { action: "send" })),
+        "/batch" => jobs.send_batch([
+            worker.QueueSend.text("batch-text"),
+            worker.QueueSend.json(Job { action: "batch-json" }),
+        ]),
+        "/ack-all" => jobs.send_batch([worker.QueueSend.text("ack-all"), worker.QueueSend.text("ack-all")]),
+        "/retry-all" => jobs.send_batch([worker.QueueSend.text("retry-all"), worker.QueueSend.text("retry-all")]),
+        "/retry" => jobs.send(worker.QueueSend.text("retry")),
+        "/delay" => jobs.send(worker.QueueSend.text("delay")),
+        "/fail" => jobs.send(worker.QueueSend.text("fail")),
+        _ => return reply(404, "Unknown job"),
+    }
+    .Queue(move op, State { action: "http" })
+}
+
+pub fn fetch_scheduled(event: worker.ScheduledEvent, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    let .Ok(_) = try ctx.no_retry() else { return .Fail }
+    std.Log.info("events scheduled no-retry cron=${event.cron} time=${event.scheduled_time}")
+    .Queue(env.JOBS().send(worker.QueueSend.text("cron")), State { action: "scheduled" })
+}
+
+pub fn fetch_resume(move event: worker.QueueEvent, state: State, ctx: worker.Context)
+    -> worker.Step<State> needs { std.Log } {
+    let sent = match move event {
+        .Stream(result) => return read_mail(move result, state),
+        .Email(result) => return email_resume(result, state),
+        .Queue(result) => match move result {
+            .Sent => true,
+            .Error(_) => false,
+        },
+        _ => false,
+    }
+    if state.action == "scheduled" {
+        if !sent { return .Fail }
+        std.Log.info("events scheduled sent")
+        return .Done
+    }
+    if !sent { return reply(502, "Queue send failed") }
+    reply(202, "queued")
+}
+
+pub fn fetch_queue(batch: worker.MessageBatch, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } {
+    deliver(batch, ctx) ?? .Fail
+}
+
+priv fn deliver(batch: worker.MessageBatch, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, std.Log } fails { worker.DeliveryError, std.json.Bad } {
+    // A producer batch can arrive split up or alongside unrelated jobs.
+    let ack_all = true
+    let retry_all = true
+    for msg in batch.messages {
+        if !msg.is_text || msg.body != "ack-all" { ack_all = false }
+        if !msg.is_text || msg.body != "retry-all" || msg.attempts != 1 { retry_all = false }
+    }
+    if ack_all {
+        ctx.ack_all()?
+        std.Log.info("events ack-all count=${batch.messages.len()}")
+        return .Done
+    }
+    if retry_all {
+        ctx.retry_all(.Some(1))?
+        std.Log.info("events retry-all count=${batch.messages.len()}")
+        return .Done
+    }
+    let failed = false
+    for i in 0..batch.messages.len() {
+        let msg = batch.messages[i]
+        let action = if msg.is_text { msg.body.clone() } else { msg.json<Job>()?.action }
+        let index = i.to_u32()
+        if msg.attempts == 1 && action == "fail" {
+            std.Log.info("events fail attempt=1")
+            failed = true
+        } else if msg.attempts == 1 && (action == "retry" || action == "delay" || action == "retry-all") {
+            let delay: Option<u32> = if action == "retry" { .None } else { .Some(1) }
+            ctx.retry(index, delay)?
+            std.Log.info("events retry $action attempt=1")
+        } else {
+            ctx.ack(index)?
+            std.Log.info("events ack $action attempt=${msg.attempts}")
+        }
+    }
+    if failed { return .Fail }
+    .Done
+}

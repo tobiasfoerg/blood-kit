@@ -1,0 +1,45 @@
+namespace web_sys
+
+// Run in a disposable copy; see "Reproduce the IDNA differential" in ../README.md.
+test "WPT IdnaTestV2 raw JSON through Web IDL USVString conversion" {
+    let bytes = std.enc.base64_decode_vec(b"FIXTURE_BASE64", .Standard)?
+    let data = std.json.Pull.with_surrogates(bytes, .Replace)
+    data.enter_array()?
+    let checked: u64 = 0
+    while data.next_elem_kind()? is .Some(kind) {
+        if kind is .Str {
+            data.skip_value()?
+            continue
+        }
+        data.enter_object()?
+        let host: Option<str> = .None
+        let expected: Option<str> = .None
+        let has_output = false
+        while data.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "input") { host = .Some(data.read_str()?) }
+            else if std.json.key_eq(key, "output") {
+                has_output = true
+                if data.peek_kind()? is .Null { data.read_null()? }
+                else { expected = .Some(data.read_str()?) }
+            } else { data.skip_value()? }
+        }
+        assert has_output && host.is_some()
+        let name = host ?? ""
+        if name.is_empty() { continue }
+        let input = "https://${name}/x"
+        let setter = URL.new("https://x/x")?
+        setter.set_hostname(name)
+        if expected is .Some(output) {
+            let url = URL.new(input)?
+            assert url.hostname() == output && url.host() == output
+            assert url.pathname() == "/x" && url.href() == "https://${output}/x"
+            assert setter.hostname() == output
+        } else {
+            assert !URL.can_parse(input)
+            assert setter.hostname() == "x"
+        }
+        checked += 1
+    }
+    assert data.at_end()
+    assert checked == 2675
+}

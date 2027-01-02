@@ -1,0 +1,275 @@
+namespace worker_build.bundle
+
+// Run in a disposable copy: place this fixture in worker_build/src as
+// bindings_service_assets_tests.blood and run
+// `blood test worker_build/src/bindings_service_assets_tests.blood --engine native`
+// (repeat with --release).
+
+priv fn write_config(dir: str, name: str, text: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+priv fn expect_config_error(config: str, expected: str)
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bindings-error")?
+    defer dir.close_quiet()
+    write_config(dir.path(), "wrangler.jsonc", config)?
+    let m = manifest(dir.path(), "", "")?
+    assert !m.valid
+    assert m.error == expected
+    assert secret_guards(m).is_empty()
+}
+
+test "services and assets generate typed accessors and selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "demo",
+            "compatibility_date": "2026-01-01",
+            "services": [
+                { "binding": "API", "service": "api-worker" },
+                { "binding": "my-service", "service": "other", "environment": "staging" }
+            ],
+            "assets": { "binding": "WEB", "directory": "./public" }
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"// JSONC aliases
+            { "my-service": "SERVICE", }
+        "#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn API(env: Self) -> worker.Service\n")
+        assert source.contains("fn WEB(env: Self) -> worker.Assets\n")
+        assert source.contains("fn SERVICE(env: Self) -> worker.Service\n")
+        assert source.contains("fn API(env: Self) -> worker.Service { worker.Env.service(env, \"API\") }\n")
+        assert source.contains("fn WEB(env: Self) -> worker.Assets { worker.Env.assets(env, \"WEB\") }\n")
+        assert source.contains("fn SERVICE(env: Self) -> worker.Service { worker.Env.service(env, \"my-service\") }\n")
+        assert !source.contains("worker.Env.kv(")
+        assert !source.contains("struct Vars")
+
+        let services = selectors(m, "service")
+        assert services == "case \"service:\" + \"API\": return typeof env[\"API\"]?.fetch === \"function\" ? env[\"API\"] : undefined;\ncase \"service:\" + \"my-service\": return typeof env[\"my-service\"]?.fetch === \"function\" ? env[\"my-service\"] : undefined;\n"
+        assert selectors(m, "services") == services
+        let assets = selectors(m, "assets")
+        assert assets == "case \"assets:\" + \"WEB\": return typeof env[\"WEB\"]?.fetch === \"function\" ? env[\"WEB\"] : undefined;\n"
+        assert selectors(m, "kv").is_empty()
+        assert selectors(m, "r2").is_empty()
+        assert selectors(m, "d1").is_empty()
+    }
+}
+
+test "directory-only assets are valid and produce no binding or warning" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-assets")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "assets": { "directory": "./public" }
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        assert selectors(m, "assets").is_empty()
+        let source = typed_source(m, "app")
+        assert !source.contains("trait Bindings")
+        assert !source.contains("worker.Assets")
+    }
+}
+
+test "services and assets honor env isolation and assets inheritance" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-env")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "ROOT_API", "service": "root" }],
+            "assets": { "binding": "ROOT_WEB", "directory": "./root-public" },
+            "env": {
+                "inherited": {
+                    "services": [{ "binding": "STAGING_API", "service": "staging" }]
+                },
+                "replaced": {
+                    "assets": { "binding": "STAGE_WEB", "directory": "./stage-public" },
+                    "services": [{ "binding": "STAGE_API", "service": "staging" }]
+                },
+                "directory": {
+                    "assets": { "directory": "./stage-public" }
+                }
+            }
+        }"#)?
+        let root = manifest(dir.path(), "", "")?
+        assert root.valid
+
+        let inherited = manifest(dir.path(), "", "inherited")?
+        assert inherited.valid
+        let inherited_source = typed_source(inherited, "app")
+        assert inherited_source.contains("worker.Env.service(env, \"STAGING_API\")")
+        assert inherited_source.contains("worker.Env.assets(env, \"ROOT_WEB\")")
+        assert !inherited_source.contains("ROOT_API")
+        assert selectors(inherited, "service").contains("\"STAGING_API\"")
+        assert !selectors(inherited, "service").contains("ROOT_API")
+        assert selectors(inherited, "assets").contains("\"ROOT_WEB\"")
+
+        let replaced = manifest(dir.path(), "", "replaced")?
+        assert replaced.valid
+        let replaced_source = typed_source(replaced, "app")
+        assert replaced_source.contains("worker.Env.service(env, \"STAGE_API\")")
+        assert replaced_source.contains("worker.Env.assets(env, \"STAGE_WEB\")")
+        assert !replaced_source.contains("ROOT_WEB")
+        assert !replaced_source.contains("ROOT_API")
+
+        let directory = manifest(dir.path(), "", "directory")?
+        assert directory.valid
+        let directory_source = typed_source(directory, "app")
+        assert !directory_source.contains("worker.Env.assets(")
+        assert !directory_source.contains("ROOT_WEB")
+        assert selectors(directory, "assets").is_empty()
+        assert selectors(directory, "service").is_empty()
+
+        let root_source = typed_source(root, "app")
+        let inherited_stamp_source = typed_source(inherited, "app")
+        assert root_source != inherited_stamp_source
+    }
+}
+
+test "aliases apply to service and assets methods and validate collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-alias")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "services": [{ "binding": "my-api", "service": "api" }],
+            "assets": { "binding": "static-web", "directory": "./public" },
+            "env": {
+                "staging": {
+                    "blood_bindings": { "stage-api": "API", "stage-web": "WEB" },
+                    "services": [{ "binding": "stage-api", "service": "api" }],
+                    "assets": { "binding": "stage-web", "directory": "./public" }
+                }
+            }
+        }"#)?
+        write_config(dir.path(), "bindings.aliases.json", r#"{ "static-web": "WEB" }"#)?
+        let missing = manifest(dir.path(), "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("my-api")
+        assert missing.type_error.contains("requires an explicit stable alias")
+
+        let env = manifest(dir.path(), "", "staging")?
+        assert env.valid
+        assert env.type_error.is_empty()
+        let source = typed_source(env, "app")
+        assert source.contains("fn API(env: Self) -> worker.Service")
+        assert source.contains("fn WEB(env: Self) -> worker.Assets")
+        assert source.contains("worker.Env.service(env, \"stage-api\")")
+        assert source.contains("worker.Env.assets(env, \"stage-web\")")
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "blood_bindings": { "my-api": "STORE", "static-web": "service", "my-service": "HEADERS", "other": "service" }
+        }"#)?
+        // Alias validation rejects Env member names before collision checks.
+        let bad = manifest(dir.path(), "", "")?
+        assert !bad.valid
+        assert bad.error == "invalid alias for binding static-web"
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "services": [{ "binding": "API", "service": "api" }],
+            "assets": { "binding": "WEB", "directory": "./public" },
+            "blood_bindings": { "API": "STORE", "WEB": "assets" }
+        }"#)?
+        let invalid = manifest(dir.path(), "", "")?
+        assert !invalid.valid
+        assert invalid.error == "invalid alias for binding WEB"
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "blood_bindings": { "API": "WEB" },
+            "services": [{ "binding": "API", "service": "api" }],
+            "assets": { "binding": "WEB", "directory": "./public" }
+        }"#)?
+        let collision = manifest(dir.path(), "", "")?
+        assert collision.valid
+        assert collision.type_error.contains("binding method collision in env: WEB")
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "service", "service": "api" }]
+        }"#)?
+        let reserved = manifest(dir.path(), "", "")?
+        assert reserved.valid
+        assert reserved.type_error.contains("service")
+        assert reserved.type_error.contains("requires an explicit stable alias")
+    }
+}
+
+test "config validation rejects malformed services and assets" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "services": {} }"#, "services must be an array")?
+        expect_config_error(r#"{ "services": ["api"] }"#, "services entries must be objects")?
+        expect_config_error(r#"{ "services": [{ "service": "api" }] }"#, "services entry requires a string binding")?
+        expect_config_error(r#"{ "services": [{ "binding": 1, "service": "api" }] }"#, "services binding must be a string")?
+        expect_config_error(r#"{ "services": [{ "binding": "API", "binding": "API", "service": "api" }] }"#, "services entry has duplicate binding fields")?
+        expect_config_error(r#"{ "services": [{ "binding": "API", "service": "a" }], "services": [] }"#, "duplicate configuration key services")?
+        expect_config_error(r#"{ "services": [{ "binding": "API" }], "kv_namespaces": [{ "binding": "API" }] }"#, "duplicate binding name API")?
+        expect_config_error(r#"{ "assets": [] }"#, "assets must be an object")?
+        expect_config_error(r#"{ "assets": { "binding": 1 } }"#, "assets binding must be a string")?
+        expect_config_error(r#"{ "assets": { "binding": "A", "binding": "B" } }"#, "assets has duplicate binding fields")?
+        expect_config_error(r#"{ "assets": { "binding": "A" }, "assets": { "binding": "B" } }"#, "duplicate configuration key assets")?
+        expect_config_error(r#"{ "assets": { "binding": "API" }, "services": [{ "binding": "API" }] }"#, "duplicate binding name API")?
+    }
+}
+
+test "unsupported families still warn and strict mode can reject them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-strict")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "API", "service": "api" }],
+            "assets": { "binding": "WEB", "directory": "./public" },
+            "ai": { "binding": "MODEL" }
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid
+        assert m.warnings == ["unsupported binding family ai (MODEL)"]
+        assert typed_source(m, "app").contains("worker.Env.service(env, \"API\")")
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "services": [{ "binding": "API", "service": "api" }],
+            "assets": { "directory": "./public" }
+        }"#)?
+        let clean = manifest(dir.path(), "", "")?
+        assert clean.valid
+        assert clean.warnings.is_empty()
+    }
+}
+
+test "stamp changes with environment and compatibility settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-stamp")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "assets": { "binding": "WEB", "directory": "./public" },
+            "env": { "staging": { "compatibility_date": "2026-02-02" } }
+        }"#)?
+        let root = manifest(dir.path(), "", "")?
+        let staging = manifest(dir.path(), "", "staging")?
+        assert root.valid && staging.valid
+        assert typed_source(root, "app") != typed_source(staging, "app")
+        assert selectors(staging, "assets").contains("\"WEB\"")
+    }
+}

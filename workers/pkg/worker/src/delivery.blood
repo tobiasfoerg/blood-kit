@@ -1,0 +1,67 @@
+namespace worker
+
+/// Empty controller supplied by workerd test.
+@derive(Copy, std.Json)
+pub struct TestController {}
+
+@derive(std.Json)
+pub struct ScheduledEvent {
+    /// UTC Unix milliseconds supplied by the trigger.
+    pub scheduled_time: i64,
+    pub cron: str,
+}
+
+@derive(std.Json)
+pub struct MessageBatch {
+    pub queue: str,
+    pub messages: Vec<Message>,
+}
+
+@derive(std.Json)
+pub struct Message {
+    pub id: str,
+    pub timestamp: i64,
+    pub attempts: u32,
+    /// Plain text for strings, encoded JSON for other JSON values.
+    pub body: str,
+    pub is_text: bool,
+}
+
+/// Workers exposes the deserialized body. A JSON string arrives as text too.
+pub fn Message.json<T: std.Json>(message: Message) -> T fails { std.json.Bad } {
+    if message.is_text { return std.json.decode<T>(std.json.encode(message.body))? }
+    std.json.decode<T>(message.body)?
+}
+
+@derive(Copy)
+pub enum DeliveryError { WrongEvent, InvalidIndex, InvalidDelay }
+
+@derive(Copy)
+pub enum Decision { Ack(u32), Retry(u32), AckAll, RetryAll, NoRetry }
+
+pub service Delivery {
+    fn decide(ctx: Context, decision: Decision, delay: Option<u32>) fails { DeliveryError }
+}
+
+/// Indices refer to the original batch and remain valid on resume.
+pub fn Context.ack(ctx: Context, index: u32) needs { Delivery } fails { DeliveryError } {
+    Delivery.decide(ctx, .Ack(index), .None)?
+}
+
+pub fn Context.retry(ctx: Context, index: u32, delay: Option<u32> = .None)
+    needs { Delivery } fails { DeliveryError } {
+    Delivery.decide(ctx, .Retry(index), delay)?
+}
+
+pub fn Context.ack_all(ctx: Context) needs { Delivery } fails { DeliveryError } {
+    Delivery.decide(ctx, .AckAll, .None)?
+}
+
+pub fn Context.retry_all(ctx: Context, delay: Option<u32> = .None)
+    needs { Delivery } fails { DeliveryError } {
+    Delivery.decide(ctx, .RetryAll, delay)?
+}
+
+pub fn Context.no_retry(ctx: Context) needs { Delivery } fails { DeliveryError } {
+    Delivery.decide(ctx, .NoRetry, .None)?
+}

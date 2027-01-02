@@ -1,0 +1,51 @@
+// Stall a local sink, then exercise failure and cancellation before handing
+// the live request to the invocation-scoped transport.
+priv fn check_pipes() fails { web_sys.StreamError } {
+    let sink = web_sys.WritableStream.new(2)
+    defer sink.release()
+    let writer = sink.get_writer()?
+    defer writer.release_lock()
+    assert sink.locked() && writer.desired_size() == 2
+    writer.write([1u8, 2])?
+    for _i in 0..1000 {
+        assert !writer.ready() && writer.desired_size() == 0
+        assert writer.try_write([3u8]) is .Err(.WouldBlock(_))
+    }
+    assert sink.buffered_bytes() == 2 && sink.buffered_chunks() == 1
+    assert sink.take_chunk() == .Some([1u8, 2])
+    assert writer.ready()
+    writer.close()?
+    assert sink.is_closed() && !sink.locked()
+
+    let source = web_sys.ReadableStream.from_bytes([3u8])
+    let transform = web_sys.TransformStream.new(web_sys.TransformStream.failing, 2, 2)
+    let piped = source.pipe_through_transform(transform)?
+    defer piped.release()
+    let failed = web_sys.WritableStream.new(2)
+    defer failed.release()
+    let destination = failed.get_writer()?
+    defer destination.release_lock()
+    assert piped.pipe_to(destination, 2) is .Err(.Errored)
+    assert failed.error_reason() == .Some("transform failed") && !failed.locked()
+
+    let upstream = web_sys.ReadableStream.from_bytes([4u8])
+    let stopped = web_sys.WritableStream.new(2)
+    defer stopped.release()
+    let aborted = stopped.get_writer()?
+    defer aborted.release_lock()
+    aborted.abort("sink stop")
+    assert upstream.pipe_to(aborted, 2) is .Err(.Aborted)
+    assert upstream.is_cancelled() && !upstream.locked() && !stopped.locked()
+}
+
+priv fn pipe_request(req: worker.Request) -> worker.Response {
+    let .Ok(_) = try check_pipes() else { return worker.Response.error() }
+    let .Ok(source) = try req.stream() else { return worker.Response.error() }
+    let .Ok(filtered) = try source.pipe_through([33, 42]) else { return worker.Response.error() }
+    worker.Response.new(.Stream(move filtered)) ?? worker.Response.error()
+}
+
+pub fn fetch_pull(mut state: Vec<u8>, input: [u8], done: bool, _signal: web_sys.AbortSignal) -> Option<Vec<u8>> {
+    if done { return .Some(state.clone()) }
+    .Some(input.to_vec())
+}

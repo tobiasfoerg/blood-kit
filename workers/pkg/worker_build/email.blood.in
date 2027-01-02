@@ -1,0 +1,35 @@
+@derive(std.Json)
+priv struct EmailInput {
+    from: str,
+    to: str,
+    headers: Vec<Vec<str>>,
+    raw_size: u64,
+    source: u32,
+    can_be_forwarded: Option<bool>,
+}
+
+priv fn decode_email(input: [u8], invocation: u64) -> Option<worker.EmailEvent> {
+    let .Ok(mail) = try std.json.decode_bytes<EmailInput>(input) else { return .None }
+    let .Some(headers) = worker.host_headers(mail.headers) else { return .None }
+    let raw = worker.object_source(invocation, mail.source).with_length(mail.raw_size)
+    .Some(worker.EmailEvent {
+        from: mail.from.clone(), to: mail.to.clone(), headers: move headers,
+        raw: move raw, raw_size: mail.raw_size, can_be_forwarded: mail.can_be_forwarded,
+    })
+}
+
+priv extern service EmailHost {
+    fn reject(id: u64, reason: [u8]) -> u32 = "blood_email_reject"
+}
+
+priv layer RuntimeEmail: worker.EmailDelivery needs { EmailHost } {
+    fn reject(ctx: worker.Context, reason: str) fails { worker.EmailError } {
+        match EmailHost.reject(worker.invocation_id(ctx), reason) {
+            0 => (),
+            8 => fail .Invalid,
+            15 => fail .WrongEvent,
+            16 => fail .AlreadyHandled,
+            _ => fail .Failed,
+        }
+    }
+}

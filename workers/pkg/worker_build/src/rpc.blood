@@ -1,0 +1,285 @@
+namespace worker_build.bundle
+
+// Optional rpc.json sidecar beside the selected Wrangler configuration.
+// Entries describe explicit client methods on service bindings or methods
+// exposed by the local named server ("$self"). The generated host and Blood
+// dispatch stay closed over this table.
+
+priv struct RpcEntry {
+    priv binding: str,
+    priv alias: str,
+    priv method: str,
+    priv input: str,
+    priv output: str,
+}
+
+priv fn rpc_inherited_method(name: str) -> bool {
+    for reserved in ["constructor", "__proto__", "prototype", "toString", "toLocaleString",
+        "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+        "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+        "then", "fetch", "connect", "queue", "scheduled", "email", "tail", "tailStream",
+        "trace", "test", "env", "ctx"] {
+        if name == reserved { return true }
+    }
+    false
+}
+
+priv fn rpc_valid_method(name: str) -> bool {
+    valid_class_name(name) && !rpc_inherited_method(name)
+}
+
+// Single-quoted JavaScript literal for a JSON fragment. The runtime value must
+// remain exactly the JSON text, so backslashes from JSON escapes stay escaped.
+priv fn js_single_quoted(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\'' {
+            out.push_str("\\'")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20 || c == 0x7f {
+            out.push_str("\\x")
+            push_hex_byte(mut out, c)
+        } else if c == 0xe2 && i + 2 < raw.len() && raw.byte(i + 1) == 0x80 &&
+            (raw.byte(i + 2) == 0xa8 || raw.byte(i + 2) == 0xa9) {
+            out.push_str(if raw.byte(i + 2) == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 2
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte('\'')
+    out.to_str() catch { std.Malformed { .. } => "''" }
+}
+
+priv fn js_string(value: str) -> str {
+    std.json.encode(value).replace("/", "\\/")
+}
+
+priv fn rpc_pair_key(binding: str, method: str) -> str {
+    let pair: Vec<str> = [binding.clone(), method.clone()]
+    js_single_quoted(std.json.encode(pair))
+}
+
+priv fn rpc_server_type(output: str) -> str {
+    if output == "capability" { return "str" }
+    output.clone()
+}
+
+// Drift marker contribution. Empty without RPC entries so existing targets keep
+// their original stamp bytes exactly.
+priv fn rpc_stamp(entries: Vec<RpcEntry>) -> str {
+    if entries.is_empty() { return "" }
+    let out = ""
+    for entry in entries {
+        let fields: Vec<str> = [entry.binding.clone(), entry.method.clone(),
+            entry.input.clone(), entry.output.clone()]
+        out.push(std.json.encode(fields))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn rpc_load(dir: str, bindings: Vec<Binding>) -> (Vec<RpcEntry>, str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "rpc.json")
+    if !std.sys.Fs.exists(path)? { return ([], "") }
+    let bytes = std.sys.Fs.read(path)?
+    let doc: std.json.Doc = std.json.Doc.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => return ([], "invalid rpc.json"),
+    }
+    rpc_parse(doc.root(), bindings)
+}
+
+priv fn rpc_parse(node: std.json.DocNode, bindings: Vec<Binding>) -> (Vec<RpcEntry>, str) {
+    let entries: Vec<RpcEntry> = []
+    if !node.is_array() { return (entries, "rpc.json must be an array") }
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        if !elem.is_object() { return (entries, "rpc.json entries must be objects") }
+        let binding: Option<str> = .None
+        let method: Option<str> = .None
+        let input: Option<str> = .None
+        let output: Option<str> = .None
+        let seen_binding = false
+        let seen_method = false
+        let seen_input = false
+        let seen_output = false
+        let fields = elem.fields()
+        while fields.next(elem) is .Some(field) {
+            let key = field.key_str()
+            if key == "binding" {
+                if seen_binding { return (entries, "rpc.json entry has duplicate binding fields") }
+                seen_binding = true
+                let value = field.value.as_str()
+                let .Some(text) = value else { return (entries, "rpc.json entry binding must be a string") }
+                binding = .Some(move text)
+            } else if key == "method" {
+                if seen_method { return (entries, "rpc.json entry has duplicate method fields") }
+                seen_method = true
+                let value = field.value.as_str()
+                let .Some(text) = value else { return (entries, "rpc.json entry method must be a string") }
+                method = .Some(move text)
+            } else if key == "input" {
+                if seen_input { return (entries, "rpc.json entry has duplicate input fields") }
+                seen_input = true
+                let value = field.value.as_str()
+                let .Some(text) = value else { return (entries, "rpc.json entry input must be a string") }
+                input = .Some(move text)
+            } else if key == "output" {
+                if seen_output { return (entries, "rpc.json entry has duplicate output fields") }
+                seen_output = true
+                let value = field.value.as_str()
+                let .Some(text) = value else { return (entries, "rpc.json entry output must be a string") }
+                output = .Some(move text)
+            } else {
+                return (entries, "unsupported rpc.json field ${safe_label(key)}")
+            }
+        }
+        let .Some(binding_name) = binding else {
+            return (entries, "rpc.json entry requires a string binding")
+        }
+        let .Some(method_name) = method else {
+            return (entries, "rpc.json entry requires a string method")
+        }
+        let .Some(input_type) = input else {
+            return (entries, "rpc.json entry requires a string input")
+        }
+        let .Some(output_type) = output else {
+            return (entries, "rpc.json entry requires a string output")
+        }
+        if binding_name.is_empty() {
+            return (entries, "rpc.json entry requires a non-empty binding")
+        }
+        if !rpc_valid_method(method_name) {
+            if rpc_inherited_method(method_name) {
+                return (entries, "rpc method ${safe_label(method_name)} is reserved")
+            }
+            return (entries, "rpc method ${safe_label(method_name)} must be a valid identifier")
+        }
+        if input_type != "str" && input_type != "bool" && input_type != "i32" {
+            return (entries, "unsupported rpc input type ${safe_label(input_type)}")
+        }
+        if output_type != "str" && output_type != "bool" && output_type != "i32" &&
+            output_type != "capability" {
+            return (entries, "unsupported rpc output type ${safe_label(output_type)}")
+        }
+        if output_type == "capability" && input_type != "str" {
+            return (entries, "rpc capability output requires a str input")
+        }
+        let alias = "$$self"
+        if binding_name != "$$self" {
+            let matched = false
+            let non_service = false
+            for candidate in bindings {
+                if candidate.name == binding_name {
+                    if candidate.family == "service" {
+                        alias = candidate.alias.clone()
+                        matched = true
+                    } else {
+                        non_service = true
+                    }
+                }
+            }
+            if !matched {
+                if non_service {
+                    return (entries, "rpc binding ${safe_label(binding_name)} is not a service binding")
+                }
+                return (entries, "rpc binding ${safe_label(binding_name)} not found in services")
+            }
+        }
+        for existing in entries {
+            if existing.binding == binding_name && existing.method == method_name {
+                return (entries, "duplicate rpc method ${safe_label(method_name)} on binding ${safe_label(binding_name)}")
+            }
+            if binding_name == "$$self" && existing.binding == binding_name {
+                if (existing.output == "capability" && method_name == "${existing.method}_call") ||
+                    (output_type == "capability" && existing.method == "${method_name}_call") {
+                    return (entries, "rpc method conflicts with a capability callback")
+                }
+            } else if "${existing.alias}_${existing.method}" == "${alias}_$method_name" {
+                return (entries, "rpc methods generate the same accessor; use a binding alias")
+            }
+        }
+        entries.push(RpcEntry {
+            binding: binding_name.clone(),
+            alias: move alias,
+            method: move method_name,
+            input: move input_type,
+            output: move output_type,
+        })
+    }
+    (entries, "")
+}
+
+// Client typed functions for explicit service bindings. Server-only "$self"
+// entries have no environment binding to call.
+priv fn rpc_typed(m: Manifest) -> str {
+    if !m.valid { return "" }
+    let out = ""
+    for entry in m.rpcs {
+        if entry.binding == "$$self" { continue }
+        out.push("\npub fn rpc_${entry.alias}_${entry.method}<S>(env:worker.Env, arg:${entry.input}, move state:S)->worker.Step<S> { worker.rpc_call(env,${blood_string(entry.binding)},${blood_string(entry.method)},std.json.encode(arg),move state) }\n")
+    }
+    out
+}
+
+// Generated JS switch cases for the host's closed RPC client dispatcher.
+priv fn rpc_client(m: Manifest) -> str {
+    if !m.valid { return "" }
+    let out = ""
+    for entry in m.rpcs {
+        if entry.binding == "$$self" { continue }
+        let key = rpc_pair_key(entry.binding, entry.method)
+        out.push("case ${key}: return await invoke(env[${js_string(entry.binding)}], ${js_string(entry.input)}, ${js_string(entry.output)}, (service,arg)=>service.${entry.method}(arg));\n")
+    }
+    out
+}
+
+// Generated JS methods for the exported local named server class.
+priv fn rpc_server(m: Manifest) -> str {
+    if !m.valid { return "" }
+    let out = ""
+    for entry in m.rpcs {
+        if entry.binding != "$$self" { continue }
+        out.push("${entry.method}(arg) { return rpcServe(${js_string(entry.method)}, ${js_string(entry.input)}, ${js_string(entry.output)}, arg) }\n")
+    }
+    out
+}
+
+// Generated Blood match arms for the named server's Wasm dispatcher. Handler
+// results are type-annotated so a handler cannot serve the wrong output type.
+priv fn rpc_handlers(m: Manifest) -> str {
+    if !m.valid { return "" }
+    let out = ""
+    for entry in m.rpcs {
+        if entry.binding != "$$self" { continue }
+        let output = rpc_server_type(entry.output)
+        out.push("\"${entry.method}\" => {\n")
+        out.push("    let .Ok(arg) = try std.json.decode_bytes<${entry.input}>(payload) else { return 0 }\n")
+        out.push("    let .Some(value): Option<${output}> = APP.HANDLER_rpc_${entry.method}(arg) else { return 0 }\n")
+        out.push("    return rpc_reply(value, mut length, mut init_length, mut flags)\n")
+        out.push("},\n")
+        if entry.output == "capability" {
+            out.push("\"${entry.method}.call\" => {\n")
+            out.push("    let .Ok(parts) = try std.json.decode_bytes<Vec<str>>(payload) else { return 0 }\n")
+            out.push("    if parts.len() != 2 { return 0 }\n")
+            out.push("    let saved = parts[0].clone()\n")
+            out.push("    let arg = parts[1].clone()\n")
+            out.push("    let .Some(value): Option<str> = APP.HANDLER_rpc_${entry.method}_call(saved, arg) else { return 0 }\n")
+            out.push("    return rpc_reply(value, mut length, mut init_length, mut flags)\n")
+            out.push("},\n")
+        }
+    }
+    out
+}

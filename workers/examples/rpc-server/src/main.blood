@@ -1,0 +1,49 @@
+namespace rpc_server
+
+@derive(std.Json)
+priv struct Health {
+    ok: bool,
+    service: str,
+}
+
+priv fn plain(status: u16, message: str) -> worker.Response {
+    worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+/// Regular HTTP health route; RPC methods are separate named exports on BloodRpc.
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request) -> worker.Response {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return plain(400, "Invalid URL") }
+    if req.inner.method != "GET" { return plain(405, "Method not allowed") }
+    match url.pathname() {
+        "/health" => worker.Response.json(Health { ok: true, service: "rpc_server" }) ?? plain(500, "Response error"),
+        _ => plain(404, "Not found"),
+    }
+}
+
+pub fn fetch_rpc_echo(arg: str) -> Option<str> {
+    .Some(arg.clone())
+}
+
+pub fn fetch_rpc_double(arg: i32) -> Option<i32> {
+    if arg < -1073741824 || arg > 1073741823 { return .None }
+    .Some(arg * 2)
+}
+
+/// Returning None makes the generated RPC method throw to the caller.
+pub fn fetch_rpc_reject(arg: str) -> Option<str> {
+    .None
+}
+
+/// The returned string is the saved initial value for the capability target.
+pub fn fetch_rpc_open(arg: str) -> Option<str> {
+    .Some(arg.clone())
+}
+
+/// Calls on the capability receive its saved value followed by the new argument.
+pub fn fetch_rpc_open_call(saved: str, arg: str) -> Option<str> {
+    .Some("$saved/$arg")
+}

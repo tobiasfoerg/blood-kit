@@ -1,0 +1,14 @@
+Package {
+    name: "worker"
+    deps: [Dep {
+        name: "web_sys"
+        source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "e771ef73be1bd21f41006431857fc04dca7814f5", path: "pkg/web_sys" }
+        caps: []
+    }, Dep {
+        name: "router"
+        source: .Git { url: "https://github.com/tobiasfoerg/bloods.git", rev: "e771ef73be1bd21f41006431857fc04dca7814f5", path: "pkg/router" }
+        caps: []
+    }]
+    caps: []
+    src: "src"
+}

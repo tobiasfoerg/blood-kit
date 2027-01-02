@@ -1,0 +1,258 @@
+namespace worker_build.bundle
+
+// Stage together with bindings_service_assets_tests.blood.in for shared
+// configuration helpers. Fixtures are synthetic and contain no binding values.
+
+test "version metadata rate limits and analytics generate typed accessors and selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-telemetry")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "name": "telemetry",
+            "compatibility_date": "2026-01-01",
+            "version_metadata": { "binding": "VERSION" },
+            "ratelimits": [
+                {
+                    "name": "LIMITER",
+                    "namespace_id": "1001",
+                    "simple": { "limit": 2, "period": 10 },
+                    "scope": "global"
+                },
+                {
+                    "name": "rate-limit",
+                    "namespace_id": "1002",
+                    "simple": { "limit": 100, "period": 60 }
+                }
+            ],
+            "analytics_engine_datasets": [
+                { "binding": "ANALYTICS", "dataset": "DO_NOT_EMIT_DATASET" },
+                {
+                    "binding": "analytics-stream",
+                    "dataset": "OTHER_DO_NOT_EMIT",
+                    "remote": false
+                }
+            ]
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "rate-limit": "BURST",
+            "analytics-stream": "STREAM"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn VERSION(env: Self) -> worker.VersionMetadata\n")
+        assert source.contains("fn LIMITER(env: Self) -> worker.RateLimit\n")
+        assert source.contains("fn BURST(env: Self) -> worker.RateLimit\n")
+        assert source.contains("fn ANALYTICS(env: Self) -> worker.AnalyticsEngine\n")
+        assert source.contains("fn STREAM(env: Self) -> worker.AnalyticsEngine\n")
+        assert source.contains("worker.Env.version_metadata(env, \"VERSION\")")
+        assert source.contains("worker.Env.rate_limit(env, \"LIMITER\")")
+        assert source.contains("worker.Env.rate_limit(env, \"rate-limit\")")
+        assert source.contains("worker.Env.analytics_engine(env, \"ANALYTICS\")")
+        assert source.contains("worker.Env.analytics_engine(env, \"analytics-stream\")")
+        assert !source.contains("DO_NOT_EMIT_DATASET")
+        assert !source.contains("OTHER_DO_NOT_EMIT")
+        assert !source.contains("1001")
+        assert !source.contains("1002")
+        assert !source.contains("global")
+        assert !source.contains("period")
+
+        let version = selectors(m, "version_metadata")
+        assert version == "case \"version_metadata:\" + \"VERSION\": return env[\"VERSION\"] && typeof env[\"VERSION\"] === \"object\" && !Array.isArray(env[\"VERSION\"]) && typeof env[\"VERSION\"].id === \"string\" && typeof env[\"VERSION\"].tag === \"string\" && typeof env[\"VERSION\"].timestamp === \"string\" ? env[\"VERSION\"] : undefined;\n"
+        assert selectors(m, "version") == version
+        let limits = selectors(m, "ratelimit")
+        assert limits == "case \"ratelimit:\" + \"LIMITER\": return typeof env[\"LIMITER\"]?.limit === \"function\" ? env[\"LIMITER\"] : undefined;\ncase \"ratelimit:\" + \"rate-limit\": return typeof env[\"rate-limit\"]?.limit === \"function\" ? env[\"rate-limit\"] : undefined;\n"
+        assert selectors(m, "ratelimits") == limits
+        let analytics = selectors(m, "analytics")
+        assert analytics == "case \"analytics:\" + \"ANALYTICS\": return typeof env[\"ANALYTICS\"]?.writeDataPoint === \"function\" ? env[\"ANALYTICS\"] : undefined;\ncase \"analytics:\" + \"analytics-stream\": return typeof env[\"analytics-stream\"]?.writeDataPoint === \"function\" ? env[\"analytics-stream\"] : undefined;\n"
+        assert selectors(m, "analytics_engine") == analytics
+        assert selectors(m, "analytics_engine_datasets") == analytics
+        assert selectors(m, "kv").is_empty()
+    }
+}
+
+test "telemetry bindings require stable aliases and reject collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-telemetry-alias")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "version_metadata": { "binding": "version_metadata" },
+            "ratelimits": [{
+                "name": "rate_limit",
+                "namespace_id": "1001",
+                "simple": { "limit": 1, "period": 10 }
+            }],
+            "analytics_engine_datasets": [{ "binding": "analytics_engine" }]
+        }"#)?
+        let missing = manifest(root, "", "")?
+        assert missing.valid
+        assert missing.type_error.contains("analytics_engine")
+        assert missing.type_error.contains("requires an explicit stable alias")
+        write_config(root, "bindings.aliases.json", r#"{
+            "version_metadata": "VERSION",
+            "rate_limit": "LIMIT",
+            "analytics_engine": "TELEMETRY"
+        }"#)?
+        let aliased = manifest(root, "", "")?
+        assert aliased.valid
+        assert aliased.type_error.is_empty()
+        let source = typed_source(aliased, "app")
+        assert source.contains("fn VERSION(env: Self) -> worker.VersionMetadata { worker.Env.version_metadata(env, \"version_metadata\") }")
+        assert source.contains("fn LIMIT(env: Self) -> worker.RateLimit { worker.Env.rate_limit(env, \"rate_limit\") }")
+        assert source.contains("fn TELEMETRY(env: Self) -> worker.AnalyticsEngine { worker.Env.analytics_engine(env, \"analytics_engine\") }")
+
+        write_config(root, "bindings.aliases.json", r#"{ "version_metadata": "rate_limit" }"#)?
+        let invalid = manifest(root, "", "")?
+        assert !invalid.valid
+        assert invalid.error == "invalid alias for binding version_metadata"
+
+        write_config(root, "bindings.aliases.json", r#"{}"#)?
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "version_metadata": { "binding": "my-version" },
+            "blood_bindings": { "my-version": "STORE" }
+        }"#)?
+        let collision = manifest(root, "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: STORE"
+
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "version_metadata": { "binding": "rate_limit" },
+            "analytics_engine_datasets": [{ "binding": "analytics_engine" }]
+        }"#)?
+        let reserved = manifest(root, "", "")?
+        assert reserved.valid
+        assert reserved.type_error.contains("requires an explicit stable alias")
+    }
+}
+
+test "named environments do not inherit telemetry bindings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-telemetry-env")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "version_metadata": { "binding": "ROOT_VERSION" },
+            "ratelimits": [{
+                "name": "ROOT_LIMIT",
+                "namespace_id": "1001",
+                "simple": { "limit": 2, "period": 10 }
+            }],
+            "analytics_engine_datasets": [{ "binding": "ROOT_ANALYTICS" }],
+            "env": {
+                "clean": {},
+                "stage": {
+                    "version_metadata": { "binding": "STAGE_VERSION" },
+                    "ratelimits": [{
+                        "name": "STAGE_LIMIT",
+                        "namespace_id": "1002",
+                        "simple": { "limit": 60, "period": 60 }
+                    }],
+                    "analytics_engine_datasets": [{ "binding": "STAGE_ANALYTICS" }]
+                }
+            }
+        }"#)?
+        let root_manifest = manifest(root, "", "")?
+        assert root_manifest.valid && root_manifest.warnings.is_empty()
+        let root_source = typed_source(root_manifest, "app")
+        assert root_source.contains("ROOT_VERSION")
+        assert root_source.contains("ROOT_LIMIT")
+        assert root_source.contains("ROOT_ANALYTICS")
+
+        let clean = manifest(root, "", "clean")?
+        assert clean.valid
+        assert clean.warnings.is_empty()
+        assert clean.type_error.is_empty()
+        assert !typed_source(clean, "app").contains("trait Bindings")
+        assert selectors(clean, "version_metadata").is_empty()
+        assert selectors(clean, "ratelimit").is_empty()
+        assert selectors(clean, "analytics").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty()
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("STAGE_VERSION")
+        assert stage_source.contains("STAGE_LIMIT")
+        assert stage_source.contains("STAGE_ANALYTICS")
+        assert !stage_source.contains("ROOT_VERSION")
+        assert !stage_source.contains("ROOT_LIMIT")
+        assert !stage_source.contains("ROOT_ANALYTICS")
+        assert selectors(stage, "analytics").contains("STAGE_ANALYTICS")
+        assert !selectors(stage, "analytics").contains("ROOT_ANALYTICS")
+    }
+}
+
+test "version metadata configuration validation" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "version_metadata": [] }"#, "version_metadata must be an object")?
+        expect_config_error(r#"{ "version_metadata": null }"#, "version_metadata must be an object")?
+        expect_config_error(r#"{ "version_metadata": {} }"#, "version_metadata requires a string binding")?
+        expect_config_error(r#"{ "version_metadata": { "binding": 1 } }"#, "version_metadata binding must be a string")?
+        expect_config_error(r#"{ "version_metadata": { "binding": "A", "binding": "B" } }"#, "version_metadata has duplicate binding fields")?
+        expect_config_error(r#"{ "version_metadata": { "binding": "A", "extra": true } }"#, "unsupported version_metadata field extra")?
+        expect_config_error(r#"{ "version_metadata": { "binding": "A" }, "version_metadata": { "binding": "B" } }"#, "duplicate configuration key version_metadata")?
+        expect_config_error(r#"{ "version_metadata": { "binding": "A" }, "kv_namespaces": [{ "binding": "A" }] }"#, "duplicate binding name A")?
+    }
+}
+
+test "rate limit configuration validation" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "ratelimits": {} }"#, "ratelimits must be an array")?
+        expect_config_error(r#"{ "ratelimits": [1] }"#, "ratelimits entries must be objects")?
+        expect_config_error(r#"{ "ratelimits": [{ "namespace_id": "1001", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits entry requires a string name")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": 1, "namespace_id": "1001", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits name must be a string")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "name": "B", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits entry has duplicate name fields")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits entry requires a string namespace_id")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": 1001, "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a string")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "0", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "-1", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1.5", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "abc", "simple": { "limit": 1, "period": 10 } }] }"#, "ratelimits namespace_id must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001" }] }"#, "ratelimits entry requires a simple object")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": [] }] }"#, "ratelimits simple must be an object")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "period": 10 } }] }"#, "ratelimits simple requires a limit")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": "1", "period": 10 } }] }"#, "ratelimits simple.limit must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 0, "period": 10 } }] }"#, "ratelimits simple.limit must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": -1, "period": 10 } }] }"#, "ratelimits simple.limit must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1.5, "period": 10 } }] }"#, "ratelimits simple.limit must be a positive integer")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "limit": 2, "period": 10 } }] }"#, "ratelimits.simple has duplicate limit fields")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1 } }] }"#, "ratelimits simple requires a period")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 30 } }] }"#, "ratelimits simple.period must be 10 or 60")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": "10" } }] }"#, "ratelimits simple.period must be 10 or 60")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10, "period": 60 } }] }"#, "ratelimits.simple has duplicate period fields")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10, "extra": 1 } }] }"#, "unsupported ratelimits.simple field extra")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 }, "scope": "regional" }] }"#, "ratelimits scope must be \"global\"")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 }, "scope": 1 }] }"#, "ratelimits scope must be \"global\"")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 }, "extra": 1 }] }"#, "unsupported ratelimits field extra")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 } }], "ratelimits": [] }"#, "duplicate configuration key ratelimits")?
+        expect_config_error(r#"{ "ratelimits": [{ "name": "A", "namespace_id": "1001", "simple": { "limit": 1, "period": 10 } }], "vars": { "A": "synthetic" } }"#, "duplicate binding name A")?
+    }
+}
+
+test "analytics engine configuration validation" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{ "analytics_engine_datasets": {} }"#, "analytics_engine_datasets must be an array")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [1] }"#, "analytics_engine_datasets entries must be objects")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{}] }"#, "analytics_engine_datasets entry requires a string binding")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": 1 }] }"#, "analytics_engine_datasets binding must be a string")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "binding": "B" }] }"#, "analytics_engine_datasets entry has duplicate binding fields")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "dataset": 1 }] }"#, "analytics_engine_datasets dataset must be a non-empty string")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "dataset": "" }] }"#, "analytics_engine_datasets dataset must be a non-empty string")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "dataset": "x", "dataset": "y" }] }"#, "analytics_engine_datasets entry has duplicate dataset fields")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "remote": "yes" }] }"#, "analytics_engine_datasets remote must be a boolean")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "remote": true, "remote": false }] }"#, "analytics_engine_datasets entry has duplicate remote fields")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A", "extra": 1 }] }"#, "unsupported analytics_engine_datasets field extra")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A" }], "analytics_engine_datasets": [] }"#, "duplicate configuration key analytics_engine_datasets")?
+        expect_config_error(r#"{ "analytics_engine_datasets": [{ "binding": "A" }], "services": [{ "binding": "A" }] }"#, "duplicate binding name A")?
+    }
+}

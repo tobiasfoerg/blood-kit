@@ -1,0 +1,45 @@
+// Synchronous imports register fixed native calls, never pointers. The native
+// promise starts after the exported handler has returned and released its stack.
+PORT_IMPORTS
+
+priv service Storage {
+    fn plan(move action: worker.KvOperation, invocation: u64) -> (u32, str, Option<Vec<u8>>)
+    fn result(code: u32, info: [u8], bytes: [u8], family: u32, env: worker.Env, invocation: u64) -> EVENT_TYPE
+}
+
+priv layer RuntimeStorage: Storage needs { PORT_PROVIDER TimeHost } {
+    fn plan(move action: worker.KvOperation, invocation: u64) -> (u32, str, Option<Vec<u8>>) {
+        let (family, plan, payload, bound) = worker.storage_packet(move action, invocation, TimeHost.now_ms())
+        let command = std.json.encode(plan)
+        if command.len > 131072 { return (family, move command, .None) }
+        if plan.reject != 0 { return (family, move command, .None) }
+// @objects
+        if plan.acquire == "r2.resumeMultipartUpload" {
+            NativePort.r2_resumeMultipartUpload(invocation)
+        }
+// @end
+// @statements
+        if plan.acquire == "d1.withSession" {
+            NativePort.d1_withSession(invocation)
+            NativePort.d1_getBookmark(invocation)
+        }
+        for i in 0..bound.len() {
+            NativePort.d1_prepare(invocation, i.to_u32())
+            if bound[i] { NativePort.d1_bind(invocation, i.to_u32()) }
+        }
+// @end
+        match plan.call {
+            PORT_HANDOFF
+            _ => (),
+        }
+        (family, move command, move payload)
+    }
+
+    fn result(code: u32, info: [u8], bytes: [u8], family: u32, env: worker.Env, invocation: u64) -> EVENT_TYPE {
+        SECRET_EVENT
+        D1_EVENT
+        R2_EVENT
+        let value = worker.native_kv(code, info, bytes, invocation)
+        .Kv(move value)
+    }
+}

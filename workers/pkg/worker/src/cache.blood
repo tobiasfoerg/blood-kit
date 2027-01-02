@@ -1,0 +1,100 @@
+namespace worker
+
+/// A namespace selector. The runtime opens named caches on use.
+pub struct Cache {
+    pub name: Option<str> = .None,
+}
+
+@derive(Copy)
+pub struct CacheQueryOptions {
+    /// Applies to match and delete. Search and Vary rules still apply.
+    pub ignore_method: bool = false,
+    /// A hit transfers a live body for immediate use in this invocation.
+    pub stream_response: bool = false,
+}
+
+/// Key metadata is independent of the request body and its disturbance flag.
+/// Request keys copy URL, method and headers. Supply an explicit CacheKey for
+/// cache-specific `cf` options; incoming `cf` and `cf-cache-namespace` are omitted.
+pub struct CacheKey {
+    pub url: str,
+    pub method: str = "GET",
+    pub headers: web_sys.Headers = empty_headers(),
+    pub cf: Option<std.json.Value> = .None,
+}
+
+// A cache lookup projects metadata only. Request.new transfers the body and
+// would wrongly reject an already-read request.
+@sealed
+pub trait CacheKeyInput {
+    fn cache_key(value: Self) -> CacheKey
+}
+
+impl CacheKeyInput for str {
+    fn cache_key(value: Self) -> CacheKey { CacheKey { url: value.clone() } }
+}
+
+impl CacheKeyInput for CacheKey {
+    fn cache_key(value: Self) -> CacheKey { value.clone() }
+}
+
+impl CacheKeyInput for Request {
+    fn cache_key(value: Self) -> CacheKey {
+        value.inner.cache_key()
+    }
+}
+
+impl CacheKeyInput for web_sys.Request {
+    fn cache_key(value: Self) -> CacheKey {
+        CacheKey { url: value.url.clone(), method: value.method.clone(), headers: value.headers.clone() }
+    }
+}
+
+impl CacheKeyInput for web_sys.URL {
+    fn cache_key(value: Self) -> CacheKey {
+        CacheKey { url: value.href() }
+    }
+}
+
+pub struct CacheOperation {
+    pub cache: Cache,
+    pub key: CacheKey,
+    pub action: CacheAction,
+}
+
+pub enum CacheAction {
+    Match(CacheQueryOptions),
+    Put(Response),
+    Delete(CacheQueryOptions),
+}
+
+pub enum CacheResult {
+    Hit(Response),
+    Miss,
+    Put,
+    Deleted(bool),
+    Error(CacheError),
+}
+
+pub enum CacheError {
+    Invalid(str),
+    Host(str),
+    BodyUsed,
+    UnsupportedStream,
+    LimitExceeded,
+}
+
+/// Cache.match; `match` is a Blood keyword.
+pub fn Cache.r#match<K: CacheKeyInput>(cache: Cache, key: K, options: CacheQueryOptions = CacheQueryOptions {}) -> CacheOperation {
+    CacheOperation { cache: cache.clone(), key: key.cache_key(), action: .Match(options) }
+}
+
+/// Consume an unused buffered or live response. `.Put` acknowledges completion;
+/// cache policy can still prevent a subsequent hit.
+pub fn Cache.put<K: CacheKeyInput>(cache: Cache, key: K, move response: Response) -> CacheOperation {
+    CacheOperation { cache: cache.clone(), key: key.cache_key(), action: .Put(move response) }
+}
+
+pub fn Cache.delete<K: CacheKeyInput>(cache: Cache, key: K, options: CacheQueryOptions = CacheQueryOptions {}) -> CacheOperation {
+    CacheOperation { cache: cache.clone(), key: key.cache_key(), action: .Delete(options) }
+}

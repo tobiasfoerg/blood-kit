@@ -1,0 +1,81 @@
+namespace worker_build.bundle
+
+// Stage with bindings_service_assets_tests.blood.in for the shared helpers.
+test "only selected queue producers generate accessors and selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-queue")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "queues": {
+                "producers": [{ "binding": "JOBS", "queue": "jobs-private" }],
+                "consumers": [{ "queue": "jobs-private", "max_batch_size": 5 }]
+            },
+            "env": {
+                "stage": { "queues": { "producers": [{ "binding": "stage-jobs", "queue": "other" }] } },
+                "reader": { "queues": { "consumers": [{ "queue": "jobs-private" }] } },
+                "empty": {}
+            }
+        }"#)?
+        write_config(dir.path(), "bindings.aliases.jsonc", r#"{ "stage-jobs": "STAGE" }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid && m.type_error.is_empty() && m.warnings.is_empty()
+        let source = typed_source(m, "app")
+        assert source.contains("fn JOBS(env: Self) -> worker.Queue { worker.Env.queue(env, \"JOBS\") }")
+        assert !source.contains("jobs-private")
+        assert !source.contains("STAGE")
+        let cases = selectors(m, "queue")
+        assert cases == "case \"queue:\" + \"JOBS\": return typeof env[\"JOBS\"]?.send === \"function\" ? env[\"JOBS\"] : undefined;\n"
+        assert selectors(m, "queues.producers") == cases
+        assert selectors(m, "queues.consumers").is_empty()
+        assert selectors(m, "service").is_empty()
+        let stage = manifest(dir.path(), "", "stage")?
+        assert stage.valid && stage.type_error.is_empty() && stage.warnings.is_empty()
+        assert typed_source(stage, "app").contains("fn STAGE(env: Self) -> worker.Queue { worker.Env.queue(env, \"stage-jobs\") }")
+        assert selectors(stage, "queues").contains("\"stage-jobs\"")
+        assert !selectors(stage, "queues").contains("JOBS")
+        for target in ["reader", "empty"] {
+            let other = manifest(dir.path(), "", target)?
+            assert other.valid && other.warnings.is_empty()
+            assert selectors(other, "queue").is_empty()
+            assert !typed_source(other, "app").contains("trait Bindings")
+        }
+    }
+}
+
+test "queue declarations reject malformed or duplicate bindings" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{"queues":[]}"#, "queues must be an object")?
+        expect_config_error(r#"{"queues":{},"queues":{}}"#, "duplicate configuration key queues")?
+        expect_config_error(r#"{"queues":{"producers":[],"producers":[]}}"#, "duplicate queues.producers")?
+        expect_config_error(r#"{"queues":{"producers":{}}}"#, "queues.producers must be an array")?
+        expect_config_error(r#"{"queues":{"producers":[1]}}"#, "queues.producers entries must be objects")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs"}]}}"#, "queues.producers entry requires a string binding")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs","binding":1}]}}"#, "queues.producers binding must be a string")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs","binding":"A","binding":"B"}]}}"#, "queues.producers entry has duplicate binding fields")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs","binding":"A","queue":"b"}]}}"#, "queues.producers entry has duplicate queue fields")?
+        expect_config_error(r#"{"queues":{"producers":[{"binding":"A"}]}}"#, "queues.producers entry requires a non-empty string queue")?
+        expect_config_error(r#"{"queues":{"producers":[{"binding":"A","queue":" "}]}}"#, "queues.producers entry requires a non-empty string queue")?
+        expect_config_error(r#"{"queues":{"consumers":[{"queue":false}]}}"#, "queues.consumers entry requires a non-empty string queue")?
+        expect_config_error(r#"{"queues":{"consumers":[{"queue":"jobs","binding":"A"}]}}"#, "queues.consumers entries cannot declare a binding")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs","binding":"A"}]},"vars":{"A":"x"}}"#, "duplicate binding name A")?
+        expect_config_error(r#"{"queues":{"producers":[{"queue":"jobs","binding":"A"},{"queue":"other","binding":"A"}]}}"#, "duplicate binding name A")?
+        expect_config_error(r#"{"blood_bindings":{"JOBS":"queue"}}"#, "invalid alias for binding JOBS")?
+    }
+}
+
+test "queue methods respect Env names and strict config warnings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-queue-alias")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "queues": { "producers": [{"queue":"jobs","binding":"queue"}], "producer": [] },
+            "kv_namespaces": [{"binding":"DATA"}]
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid && m.type_error.contains("requires an explicit stable alias")
+        assert m.warnings == ["unsupported queues field producer"]
+        write_config(dir.path(), "bindings.aliases.json", r#"{"queue":"DATA"}"#)?
+        let collision = manifest(dir.path(), "", "")?
+        assert collision.valid && collision.type_error == "binding method collision in env: DATA"
+    }
+}

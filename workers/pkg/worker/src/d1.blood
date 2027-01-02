@@ -1,0 +1,778 @@
+namespace worker
+
+/// A scoped D1 database handle. The binding is resolved when an operation
+/// reaches the runtime, so construction itself has no effect.
+pub struct D1 {
+    priv target: BindingRef,
+    priv session: Option<str>,
+}
+
+/// A D1 session anchor. A bookmark returned in [[D1Response]] can be supplied
+/// to `with_session` to continue reading from a consistent replica. A session
+/// applies to one operation, including all statements in a batch; keep
+/// bookmarks opaque.
+pub enum D1Session {
+    /// Start with a primary-anchored first query.
+    FirstPrimary,
+    /// Allow the first query to run unconstrained.
+    FirstUnconstrained,
+    /// Continue from an opaque bookmark.
+    Bookmark(str),
+}
+
+/// JSON-serializable session continuation captured from a successful response.
+/// `bookmark` is `.None` when D1 supplied no token; pass an explicit fallback
+/// anchor to [[D1.with_session_token]] in that case.
+@derive(std.Json)
+pub struct D1SessionToken {
+    pub bookmark: Option<str> = .None,
+}
+
+/// One prepared SQL statement staged for `all`, `run`, `batch`, or the raw and
+/// first query forms. Use fixed SQL with `?` or numbered `?1` placeholders and
+/// bind values separately. D1 allows 100 parameters per statement, 100,000
+/// bytes of SQL and 2,000,000 bytes per string, BLOB or row. A prepared
+/// statement belongs to one invocation, binding and session; batch members
+/// must match it.
+pub struct D1Statement {
+    priv target: BindingRef,
+    priv session: Option<str>,
+    priv sql: str,
+    priv params: Vec<D1Value>,
+}
+
+/// One typed D1 request staged for an asynchronous turn. `kind` is `all`,
+/// `run`, `raw`, `rawColumns`, `first`, `firstColumn`, `batch`, `exec`,
+/// `scope`, `limit` or `invalid`; `options` is the host JSON payload.
+pub struct D1Operation {
+    priv target: BindingRef,
+    priv kind: str,
+    priv options: str,
+    // Keep the validated sequence alongside the native JSON arguments. Never
+    // reconstruct a batch by reparsing a partially consumed argument buffer.
+    priv session_scoped: bool = false,
+    priv bound: Vec<bool> = [],
+}
+
+/// A SQLite parameter or result cell. `Int` only carries exact safe integers.
+/// As a parameter, `Real` accepts any finite IEEE-754 double, including
+/// integral values above the safe-integer range. On results, unsafe integral
+/// JSON numbers are rejected rather than rounded; `.Real` otherwise carries
+/// finite doubles. Because JavaScript represents both SQL numeric types as
+/// numbers, integral REAL cells within the safe range can arrive as `.Int`.
+/// `Blob` crosses the host boundary as a byte array; a zero-byte `Blob` remains
+/// distinct from `.Null`. Bind booleans as 0 or 1.
+pub enum D1Value {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// Native D1 query metadata with snake_case field names. `sql_duration_ms` is
+/// milliseconds.
+@derive(Copy, std.Json)
+pub struct D1Timings {
+    pub sql_duration_ms: f64,
+}
+
+/// Native D1 query metadata. Optional fields are absent on some runtimes.
+@derive(std.Json)
+pub struct D1Meta {
+    pub duration: f64,
+    pub size_after: u64,
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub last_row_id: i64,
+    pub changed_db: bool,
+    pub changes: u64,
+    pub served_by: Option<str> = .None,
+    pub served_by_region: Option<str> = .None,
+    pub served_by_colo: Option<str> = .None,
+    pub served_by_primary: Option<bool> = .None,
+    pub timings: Option<D1Timings> = .None,
+    pub total_attempts: Option<u64> = .None,
+}
+
+/// Positional raw result rows for a `raw` or `raw_with_column_names` query.
+/// `columns` is absent when the runtime supplied no header (for example an
+/// empty named result). Duplicate names remain separate cells here. Raw queries
+/// do not populate `response.results` and carry no per-statement metadata.
+@derive(std.Json)
+pub struct D1Raw {
+    pub columns: Option<Vec<str>> = .None,
+    pub rows: Vec<Vec<D1Value>>,
+}
+
+/// One result row with named, typed getters. Columns keep their JSON order;
+/// duplicate column names cannot be distinguished in a `D1Row`, so alias joined
+/// columns explicitly or use a positional raw query when duplicates or exact
+/// column order matter.
+pub struct D1Row {
+    priv columns: Map<str, D1Value>,
+}
+
+/// Reason a fallible typed column getter could not return a value.
+@derive(Copy)
+pub enum D1ColumnError {
+    /// The column is absent from the row.
+    Missing,
+    /// The cell is SQL NULL.
+    Null,
+    /// The cell is present and non-NULL but has another type.
+    Mismatch,
+}
+
+/// One statement result: its result rows (empty for writes) and metadata.
+@derive(std.Json)
+pub struct D1Output {
+    pub rows: Vec<D1Row>,
+    pub meta: D1Meta,
+}
+
+/// Result of database `exec`: number of submitted statements and summed
+/// duration in milliseconds.
+@derive(Copy, std.Json)
+pub struct D1Exec {
+    pub count: u64,
+    pub duration: f64,
+}
+
+/// Native single-row or single-column selection. `.row` is populated by
+/// `first()`, `.value` by `first_column()`. For a column selection, `.None`
+/// means no row or SQL NULL (the runtime API returns null for both).
+@derive(std.Json)
+pub struct D1First {
+    pub row: Option<D1Row> = .None,
+    pub value: Option<D1Value> = .None,
+}
+
+/// The complete D1 response, including the session bookmark when a session was used.
+/// Ordinary `all`, `run` and `batch` queries populate `results`. `raw` is
+/// populated only by positional raw queries (which have no metadata). `exec`
+/// is populated only by database `exec`; `first` only by native first queries.
+@derive(std.Json)
+pub struct D1Response {
+    pub results: Vec<D1Output>,
+    pub bookmark: Option<str>,
+    pub raw: Option<D1Raw> = .None,
+    pub exec: Option<D1Exec> = .None,
+    pub first: Option<D1First> = .None,
+}
+
+/// Safe per-statement metadata and bookmark recovered when D1 executed
+/// successfully but one or more result rows could not be returned. If metadata
+/// itself exceeds the response cap, `metadata` may be empty while `bookmark`
+/// remains.
+@derive(std.Json)
+pub struct D1Partial {
+    /// Safe prefix in statement order; indices never shift past a missing entry.
+    pub metadata: Vec<D1Meta>,
+    pub bookmark: Option<str> = .None,
+}
+
+/// Sanitized D1 failure categories; no raw SQL, parameters or runtime messages
+/// are carried. `Invalid`, `LimitExceeded`, and `Unavailable` may be reported
+/// after the request reached the runtime (for example a bind/count or statement
+/// validation failure), so none guarantees that nothing executed and callers
+/// should not blindly retry. `.Constraint` and `.Sql` represent a failed
+/// statement/batch that rolled back; an unclassified or multi-line `exec`
+/// failure is `.OutcomeUnknown`.
+pub enum D1Error {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared or of the wrong kind.
+    WrongBinding,
+    /// The handle belongs to a stale invocation.
+    Scope,
+    /// Bad SQL, binding or options, reported locally or by the runtime.
+    Invalid,
+    /// A parameter, SQL, row or result limit was exceeded.
+    LimitExceeded,
+    /// The database or host was otherwise unavailable.
+    Unavailable,
+    /// A constraint failed and the statement or batch rolled back.
+    Constraint,
+    /// A SQL failure rolled back the statement or batch.
+    Sql,
+    /// D1 completed, but a result was unrepresentable or exceeded the response
+    /// limit. Safe metadata and bookmark are retained; writes may have committed.
+    ResultUnavailable(D1Partial),
+    /// Execution may have been dispatched but its completion could not be
+    /// established. A write may have committed; do not blindly retry.
+    OutcomeUnknown,
+    /// A native first-column selection found a present row without the column.
+    /// The statement already reached D1, so a write may have committed.
+    MissingColumn,
+}
+
+/// Outcome of a staged D1 operation.
+pub enum D1Result {
+    Success(D1Response),
+    Error(D1Error),
+}
+
+priv const MAX_SAFE_INT: i64 = 9007199254740991
+priv const MAX_SAFE_REAL: f64 = 9007199254740991.0
+
+@derive(std.Json)
+priv struct D1WireStatement {
+    sql: str,
+    params: Vec<D1Value>,
+}
+
+@derive(std.Json)
+priv struct D1WireOptions {
+    session: Option<str>,
+    statements: Vec<D1WireStatement>,
+}
+
+@derive(std.Json)
+priv struct D1FirstOptions {
+    session: Option<str>,
+    statements: Vec<D1WireStatement>,
+    column: Option<str>,
+}
+
+/// Bind an explicitly named D1 database for the current invocation.
+pub fn Env.d1(env: Env, name: str) -> D1 {
+    D1 {
+        target: BindingRef { invocation: env.invocation, name: name.clone() },
+        session: .None,
+    }
+}
+
+/// Derive a scoped handle anchored to a first-query constraint or bookmark. The
+/// session applies to one operation, including every statement in a batch; keep
+/// bookmarks opaque.
+pub fn D1.with_session(db: D1, session: D1Session) -> D1 {
+    let value: Option<str> = match session {
+        .FirstPrimary => .Some("first-primary"),
+        .FirstUnconstrained => .Some("first-unconstrained"),
+        .Bookmark(bookmark) => .Some(bookmark.clone()),
+    }
+    D1 { target: db.target.clone(), session: move value }
+}
+
+/// Continue a saved session when its token carries a bookmark. If the token
+/// has no bookmark, the explicitly supplied fallback anchor is used instead.
+pub fn D1.with_session_token(db: D1, token: D1SessionToken, fallback: D1Session) -> D1 {
+    match token.bookmark {
+        .Some(bookmark) => D1 {
+            target: db.target.clone(),
+            session: .Some(bookmark.clone()),
+        },
+        .None => db.with_session(fallback),
+    }
+}
+
+/// Capture the bookmark state for continuation in JSON application state.
+/// Continue with `D1.with_session_token`, supplying an explicit fallback anchor
+/// when no bookmark was returned.
+pub fn D1Response.session_token(response: D1Response) -> D1SessionToken {
+    D1SessionToken { bookmark: response.bookmark.clone() }
+}
+
+/// Prepare one SQL statement without contacting D1. Use fixed SQL with `?` or
+/// numbered `?1` placeholders and bind values separately; the statement is
+/// scoped to this handle's invocation, binding and session.
+pub fn D1.prepare(db: D1, sql: str) -> D1Statement {
+    D1Statement {
+        target: db.target.clone(),
+        session: db.session.clone(),
+        sql: sql.clone(),
+        params: Vec.new<D1Value>(),
+    }
+}
+
+/// Replace the statement's bound parameters.
+pub fn D1Statement.bind(stmt: D1Statement, params: Vec<D1Value>) -> D1Statement {
+    D1Statement {
+        target: stmt.target.clone(),
+        session: stmt.session.clone(),
+        sql: stmt.sql.clone(),
+        params: params.clone(),
+    }
+}
+
+priv fn valid_session_value(value: Option<str>) -> bool {
+    match value {
+        .None => true,
+        .Some(text) => !text.trim().is_empty(),
+    }
+}
+
+priv fn valid_value(value: D1Value) -> bool {
+    match value {
+        .Null => true,
+        .Int(number) => number >= -MAX_SAFE_INT && number <= MAX_SAFE_INT,
+        .Real(number) => std.f64.is_finite(number),
+        .Text(_) => true,
+        .Blob(_) => true,
+    }
+}
+
+priv fn valid_params(params: Vec<D1Value>) -> bool {
+    for i in 0..params.len() {
+        if !valid_value(params[i]) { return false }
+    }
+    true
+}
+
+priv fn valid_sql(sql: str) -> bool {
+    if sql.trim().is_empty() { return false }
+    for i in 0..sql.len() {
+        if sql.byte(i) == 0 { return false }
+    }
+    true
+}
+
+priv fn value_too_large(value: D1Value) -> bool {
+    match value {
+        .Text(text) => text.len() > 2000000,
+        .Blob(bytes) => bytes.len() > 2000000,
+        _ => false,
+    }
+}
+
+// 0: valid, 1: invalid preflight, 2: limit preflight. The old host checked
+// every value's validity before any size limit, so an invalid parameter wins
+// over a limit in the same statement.
+priv fn statement_status(sql: str, params: Vec<D1Value>) -> u8 {
+    if !valid_sql(sql) || !valid_params(params) { return 1 }
+    if params.len() > 100 || sql.len() > 100000 { return 2 }
+    for i in 0..params.len() {
+        if value_too_large(params[i]) { return 2 }
+    }
+    0
+}
+
+priv fn same_session(left: Option<str>, right: Option<str>) -> bool {
+    match left {
+        .None => right.is_none(),
+        .Some(left_value) => match right {
+            .Some(right_value) => left_value == right_value,
+            .None => false,
+        },
+    }
+}
+
+priv fn empty_options(session: Option<str>) -> str {
+    let statements: Vec<D1WireStatement> = []
+    std.json.encode(D1WireOptions { session: session.clone(), statements: move statements })
+}
+
+priv fn invalid_operation(db: D1, kind: str, options: str) -> D1Operation {
+    D1Operation { target: db.target.clone(), kind: kind.clone(), options: options.clone() }
+}
+
+priv fn blocked_operation(target: BindingRef, session: Option<str>, kind: str) -> D1Operation {
+    D1Operation { target: target.clone(), kind: kind.clone(), options: empty_options(session) }
+}
+
+/// Build an `all` operation for this prepared statement. Executes one statement
+/// and populates `response.results`; writes have empty result rows.
+pub fn D1Statement.all(stmt: D1Statement) -> D1Operation {
+    single_operation(stmt, "all")
+}
+
+/// Build a `run` operation for this prepared statement. Executes one statement
+/// and populates `response.results` with metadata; writes have empty result
+/// rows.
+pub fn D1Statement.run(stmt: D1Statement) -> D1Operation {
+    single_operation(stmt, "run")
+}
+
+/// Build a positional `raw` query returning cell arrays without a header.
+/// Populates `response.raw`; does not populate `response.results` and carries
+/// no per-statement metadata.
+pub fn D1Statement.raw(stmt: D1Statement) -> D1Operation {
+    single_operation(stmt, "raw")
+}
+
+/// Build a positional `raw` query requesting column names when available.
+/// Populates `response.raw`; does not populate `response.results` and carries
+/// no per-statement metadata.
+pub fn D1Statement.raw_with_column_names(stmt: D1Statement) -> D1Operation {
+    single_operation(stmt, "rawColumns")
+}
+
+/// Build a native first-row query. The response carries `.first.row` rather
+/// than a full `results` array, so extra rows cannot exhaust the result limit.
+/// `.first.row` is `.None` when the query returned no row.
+pub fn D1Statement.first(stmt: D1Statement) -> D1Operation {
+    first_operation(stmt, .None)
+}
+
+/// Build a native first-column query. Only the selected cell crosses the result
+/// boundary. A present row missing `name` reports `.MissingColumn`;
+/// `.first.value` is `.None` for no row or SQL NULL.
+pub fn D1Statement.first_column(stmt: D1Statement, name: str) -> D1Operation {
+    first_operation(stmt, .Some(name.clone()))
+}
+
+/// Build a database `exec` operation for newline-separated SQL statements.
+/// Takes no bound parameters and populates `response.exec` with the statement
+/// count and total duration. Session-scoped handles and blank SQL are rejected
+/// locally with `.Invalid`. A dispatched `exec` that fails returns
+/// `.OutcomeUnknown` because its statements are not one atomic batch.
+pub fn D1.exec(db: D1, sql: str) -> D1Operation {
+    if db.session is .Some(_) || !valid_sql(sql) {
+        return invalid_operation(db, "invalid", empty_options(.None))
+    }
+    if sql.len() > 100000 {
+        return invalid_operation(db, "limit", empty_options(.None))
+    }
+    let statements: Vec<D1WireStatement> = [
+        D1WireStatement { sql: sql.clone(), params: Vec.new<D1Value>() },
+    ]
+    D1Operation {
+        target: db.target.clone(),
+        kind: "exec",
+        options: std.json.encode(D1WireOptions { session: .None, statements: move statements }),
+    }
+}
+
+priv fn first_operation(stmt: D1Statement, column: Option<str>) -> D1Operation {
+    if !valid_session_value(stmt.session) {
+        return blocked_operation(stmt.target, stmt.session, "invalid")
+    }
+    let status = statement_status(stmt.sql, stmt.params)
+    if status == 1 { return blocked_operation(stmt.target, stmt.session, "invalid") }
+    if status == 2 { return blocked_operation(stmt.target, stmt.session, "limit") }
+    let kind = if column is .Some(_) { "firstColumn" } else { "first" }
+    let statements: Vec<D1WireStatement> = [
+        D1WireStatement { sql: stmt.sql.clone(), params: stmt.params.clone() },
+    ]
+    D1Operation {
+        target: stmt.target.clone(),
+        kind,
+        session_scoped: stmt.session.is_some(), bound: [!stmt.params.is_empty()],
+        options: std.json.encode(D1FirstOptions {
+            session: stmt.session.clone(),
+            statements: move statements,
+            column: column.clone(),
+        }),
+    }
+}
+
+priv fn single_operation(stmt: D1Statement, kind: str) -> D1Operation {
+    if !valid_session_value(stmt.session) {
+        return blocked_operation(stmt.target, stmt.session, "invalid")
+    }
+    let status = statement_status(stmt.sql, stmt.params)
+    if status == 1 { return blocked_operation(stmt.target, stmt.session, "invalid") }
+    if status == 2 { return blocked_operation(stmt.target, stmt.session, "limit") }
+    let statements: Vec<D1WireStatement> = [
+        D1WireStatement { sql: stmt.sql.clone(), params: stmt.params.clone() },
+    ]
+    D1Operation {
+        target: stmt.target.clone(),
+        kind: kind.clone(),
+        session_scoped: stmt.session.is_some(), bound: [!stmt.params.is_empty()],
+        options: std.json.encode(D1WireOptions { session: stmt.session.clone(), statements: move statements }),
+    }
+}
+
+/// Build a batched operation that executes related writes in order as one
+/// transaction and rolls back on a statement failure; separate steps do not
+/// share a transaction. Every statement must belong to the same invocation,
+/// binding and session as `db`; mismatches become a local `scope` or `invalid`
+/// operation and never reach the host. The adapter does not retry failed
+/// operations.
+pub fn D1.batch(db: D1, statements: Vec<D1Statement>) -> D1Operation {
+    if !valid_session_value(db.session) || statements.len() == 0 {
+        return invalid_operation(db, "invalid", empty_options(db.session))
+    }
+    for i in 0..statements.len() {
+        let item = statements[i]
+        if item.target.invocation != db.target.invocation {
+            return invalid_operation(db, "scope", empty_options(db.session))
+        }
+        if item.target.name != db.target.name || !same_session(item.session, db.session) {
+            return invalid_operation(db, "invalid", empty_options(db.session))
+        }
+        let status = statement_status(item.sql, item.params)
+        if status == 1 { return invalid_operation(db, "invalid", empty_options(db.session)) }
+        if status == 2 { return invalid_operation(db, "limit", empty_options(db.session)) }
+    }
+    let wire: Vec<D1WireStatement> = []
+    let bound: Vec<bool> = []
+    for i in 0..statements.len() {
+        let item = statements[i]
+        bound.push(!item.params.is_empty())
+        wire.push(D1WireStatement { sql: item.sql.clone(), params: item.params.clone() })
+    }
+    D1Operation {
+        target: db.target.clone(),
+        kind: "batch",
+        session_scoped: db.session.is_some(), bound: move bound,
+        options: std.json.encode(D1WireOptions { session: db.session.clone(), statements: move wire }),
+    }
+}
+
+/// Decode the host's JSON response (`results` + `bookmark`).
+pub fn D1Response.decode(bytes: [u8]) -> D1Response fails { std.json.Bad } {
+    std.json.decode_bytes<D1Response>(bytes)?
+}
+
+/// Decode safe per-statement metadata and bookmark from a result-unavailable
+/// host payload.
+pub fn D1Partial.decode(bytes: [u8]) -> D1Partial fails { std.json.Bad } {
+    std.json.decode_bytes<D1Partial>(bytes)?
+}
+
+/// Whether D1 reported a SQL or constraint failure that left no write from
+/// this statement/batch committed. An unclassified or multi-line `exec`
+/// failure is reported as `OutcomeUnknown`, not `Sql`. Do not automatically
+/// retry other failures.
+pub fn D1Error.is_rolled_back(error: D1Error) -> bool {
+    match error {
+        .Constraint | .Sql => true,
+        _ => false,
+    }
+}
+
+/// Whether D1 reported that a write may have committed: true for
+/// `ResultUnavailable`, `OutcomeUnknown` and `MissingColumn`. A false result
+/// does not prove rollback: `Invalid`, `LimitExceeded` and `Unavailable` can
+/// also be reported after the request reached the runtime, so do not blindly
+/// retry failures unless `is_rolled_back` is true.
+pub fn D1Error.may_have_committed(error: D1Error) -> bool {
+    match error {
+        .ResultUnavailable(_) | .OutcomeUnknown | .MissingColumn => true,
+        _ => false,
+    }
+}
+
+/// The safe partial metadata and bookmark, when a successful execution could
+/// not return its rows.
+pub fn D1Error.partial(error: D1Error) -> Option<D1Partial> {
+    match error {
+        .ResultUnavailable(partial) => .Some(partial.clone()),
+        _ => .None,
+    }
+}
+
+/// The first result row, if the query returned any.
+pub fn D1Output.first(output: D1Output) -> Option<D1Row> {
+    output.rows.get_cloned(0)
+}
+
+/// One positional row from a raw result, if present.
+pub fn D1Raw.row(raw: D1Raw, index: u64) -> Option<Vec<D1Value>> {
+    raw.rows.get_cloned(index)
+}
+
+/// One positional cell from a raw result, if present.
+pub fn D1Raw.cell(raw: D1Raw, row: u64, column: u64) -> Option<D1Value> {
+    let .Some(cells) = raw.rows.get_view(row) else { return .None }
+    cells.get_cloned(column)
+}
+
+/// First header index matching `name`; duplicate names remain available via
+/// [[D1Raw.cell]].
+pub fn D1Raw.column_index(raw: D1Raw, name: str) -> Option<u64> {
+    let .Some(columns) = raw.columns else { return .None }
+    for i in 0..columns.len() {
+        if columns[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// A text column; `.None` for a missing, SQL NULL or wrong-type cell.
+pub fn D1Row.text(row: D1Row, name: str) -> Option<str> {
+    row.try_text(name).ok()
+}
+
+/// An integer column, when the cell is a safe integer; `.None` for a missing,
+/// SQL NULL or wrong-type cell.
+pub fn D1Row.int(row: D1Row, name: str) -> Option<i64> {
+    match row.columns.get_view_str(name) {
+        .Some(.Int(value)) => .Some(value),
+        _ => .None,
+    }
+}
+
+/// A numeric column as an IEEE-754 float; integer cells convert exactly.
+/// `.None` for a missing, SQL NULL or wrong-type cell.
+pub fn D1Row.real(row: D1Row, name: str) -> Option<f64> {
+    match row.columns.get_view_str(name) {
+        .Some(.Real(value)) => .Some(value),
+        .Some(.Int(value)) => .Some(value.to_f64()),
+        _ => .None,
+    }
+}
+
+/// Whether the named column exists and is SQL NULL.
+pub fn D1Row.null(row: D1Row, name: str) -> bool {
+    row.columns.get_view_str(name) is .Some(.Null)
+}
+
+/// Alias for [[D1Row.null]].
+pub fn D1Row.is_null(row: D1Row, name: str) -> bool {
+    row.null(name)
+}
+
+/// A blob column as raw bytes; `.None` for a missing, SQL NULL or wrong-type
+/// cell.
+pub fn D1Row.blob(row: D1Row, name: str) -> Option<Vec<u8>> {
+    row.try_blob(name).ok()
+}
+
+/// The typed value of one named column, if present.
+pub fn D1Row.value(row: D1Row, name: str) -> Option<D1Value> {
+    row.columns.lookup(name)
+}
+
+/// Whether the row contains the named column.
+pub fn D1Row.has(row: D1Row, name: str) -> bool {
+    row.columns.contains(name)
+}
+
+/// A text column, distinguishing missing, NULL and wrong-type cells.
+pub fn D1Row.try_text(row: D1Row, name: str) -> Result<str, D1ColumnError> {
+    let .Some(cell) = row.columns.get_view_str(name) else { return .Err(.Missing) }
+    if cell is .Null { return .Err(.Null) }
+    // Test the tag while borrowed, then copy the matching cell once.
+    if !(cell is .Text(_)) { return .Err(.Mismatch) }
+    let .Text(value) = cell.to_owned() else { return .Err(.Mismatch) }
+    .Ok(move value)
+}
+
+/// An integer column, distinguishing missing, NULL and wrong-type cells.
+pub fn D1Row.try_int(row: D1Row, name: str) -> Result<i64, D1ColumnError> {
+    match row.columns.get_view_str(name) {
+        .Some(.Int(value)) => .Ok(value),
+        .Some(.Null) => .Err(.Null),
+        .Some(_) => .Err(.Mismatch),
+        .None => .Err(.Missing),
+    }
+}
+
+/// A numeric column as an IEEE-754 float, distinguishing missing, NULL and
+/// wrong-type cells; integer cells convert exactly.
+pub fn D1Row.try_real(row: D1Row, name: str) -> Result<f64, D1ColumnError> {
+    match row.columns.get_view_str(name) {
+        .Some(.Real(value)) => .Ok(value),
+        .Some(.Int(value)) => .Ok(value.to_f64()),
+        .Some(.Null) => .Err(.Null),
+        .Some(_) => .Err(.Mismatch),
+        .None => .Err(.Missing),
+    }
+}
+
+/// A blob column, distinguishing missing, NULL and wrong-type cells.
+pub fn D1Row.try_blob(row: D1Row, name: str) -> Result<Vec<u8>, D1ColumnError> {
+    let .Some(cell) = row.columns.get_view_str(name) else { return .Err(.Missing) }
+    if cell is .Null { return .Err(.Null) }
+    if !(cell is .Blob(_)) { return .Err(.Mismatch) }
+    let .Blob(value) = cell.to_owned() else { return .Err(.Mismatch) }
+    .Ok(move value)
+}
+
+priv fn json_bad_value(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at: at, field: .None, expected: expected.clone(), found }
+}
+
+priv fn parse_real_number(raw: [u8], start: u64) -> f64 fails { std.json.Bad } {
+    let real_result = try std.json.decode_bytes<f64>(raw)
+    let value: f64 = match real_result {
+        .Ok(number) => number,
+        .Err(_) => fail json_bad_value(start, "a finite number", .Number),
+    }
+    if !std.f64.is_finite(value) {
+        fail json_bad_value(start, "a finite number", .Number)
+    }
+    value
+}
+
+priv fn parse_number_value(bytes: [u8], start: u64, end: u64) -> D1Value fails { std.json.Bad } {
+    let raw = bytes[start..end]
+    let int_result = try std.json.decode_bytes<i64>(raw)
+    match int_result {
+        .Ok(value) => {
+            if value < -MAX_SAFE_INT || value > MAX_SAFE_INT {
+                fail json_bad_value(start, "a safe integer", .Number)
+            }
+            .Int(value)
+        },
+        .Err(_) => {
+            let value = parse_real_number(raw, start)?
+            if std.f64.fract(value) == 0.0 && value.abs() > MAX_SAFE_REAL {
+                fail json_bad_value(start, "a safe integer", .Number)
+            }
+            .Real(value)
+        },
+    }
+}
+
+impl std.Json for D1Value {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Null => std.json.put(mut out, mut at, "null"),
+            .Int(number) => std.Json.to_json(number, mut out, mut at),
+            .Real(number) => std.Json.to_json(number, mut out, mut at),
+            .Text(text) => std.json.put_str(mut out, mut at, text),
+            .Blob(bytes) => std.Json.to_json(bytes, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> D1Value fails { std.json.Bad } {
+        std.Json.from_json_at<D1Value>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> D1Value fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        if start >= bytes.len {
+            fail json_bad_value(start, "a D1 value", .End)
+        }
+        let end: u64 = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let first: u8 = bytes[start]
+        let value: D1Value = if first == 'n' {
+            .Null
+        } else if first == '"' {
+            let pos: u64 = start
+            let text = std.json.get_str(bytes, mut pos)?
+            .Text(move text)
+        } else if first == '[' {
+            let blob: Vec<u8> = std.json.decode_bytes<Vec<u8>>(bytes[start..end])?
+            .Blob(move blob)
+        } else if first == '-' || (first >= '0' && first <= '9') {
+            parse_number_value(bytes, start, end)?
+        } else {
+            let token: std.json.Token = if first == 't' { .True }
+                else if first == 'f' { .False }
+                else if first == '{' { .Open }
+                else { .Other }
+            fail json_bad_value(start, "null, string, safe number or byte array", token)
+        }
+        at = end
+        value
+    }
+
+    fn absent() -> D1Value fails { std.json.Bad } {
+        fail json_bad_value(0, "D1Value", .Missing)
+    }
+}
+
+impl std.Json for D1Row {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.columns, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> D1Row fails { std.json.Bad } {
+        std.Json.from_json_at<D1Row>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> D1Row fails { std.json.Bad } {
+        let columns: Map<str, D1Value> = std.Json.from_json_at<Map<str, D1Value>>(bytes, mut at, depth)?
+        D1Row { columns: move columns }
+    }
+
+    fn absent() -> D1Row fails { std.json.Bad } {
+        fail json_bad_value(0, "D1Row", .Missing)
+    }
+}

@@ -1,0 +1,11 @@
+                if url.params.get("guard").is_some() {
+                    // The expected-size override is for a correctly framed short/long test.
+                    let header = req.inner.headers.get("content-length") ?? .None
+                    let raw = url.params.get("expect") ?? (header ?? "")
+                    let parsed: Option<u64> = try std.num.parse_u64(raw)
+                    let .Some(length) = parsed else {
+                        return .Reply(plain(400, "Invalid Content-Length"))
+                    }
+                    let exact = source.with_length(length)
+                    return .Kv(kv.put_stream(STREAM_KEY, move exact, options), State { action: "stream" })
+                }

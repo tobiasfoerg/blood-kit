@@ -1,0 +1,47 @@
+namespace worker
+
+/// A deployment version metadata binding. Values describe the deployed
+/// Worker version, not the current invocation context (`Context.version`).
+pub struct VersionMetadata {
+    priv target: BindingRef,
+}
+
+pub fn Env.version_metadata(env: Env, name: str) -> VersionMetadata {
+    VersionMetadata { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// Version metadata for the deployed Worker version. `tag` may be empty.
+@derive(std.Json)
+pub struct VersionMetadataValue {
+    pub id: str,
+    pub tag: str,
+    pub timestamp: str,
+}
+
+@derive(Copy)
+pub enum VersionMetadataError {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or not a version metadata object.
+    WrongBinding,
+    /// The host returned a malformed metadata value.
+    Invalid,
+    /// A binding name or metadata field exceeded SDK limits.
+    LimitExceeded,
+    /// The host could not read the binding.
+    Unavailable,
+}
+
+/// Read the deployment metadata bound under the configured name. This needs
+/// `worker.Environment` and is separate from `Context.version`.
+pub fn VersionMetadata.read(meta: VersionMetadata) -> VersionMetadataValue
+    needs { Environment } fails { VersionMetadataError } {
+    if meta.target.name.is_empty() { fail .MissingBinding }
+    if meta.target.name.len > 256 { fail .LimitExceeded }
+    let raw = Environment.read_version_metadata(meta)?
+    let decoded = try std.json.decode<VersionMetadataValue>(raw)
+    match decoded {
+        .Ok(value) => value,
+        .Err(_) => fail .Invalid,
+    }
+}

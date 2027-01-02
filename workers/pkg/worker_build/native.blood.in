@@ -1,0 +1,131 @@
+namespace worker
+
+// Private, single-turn requests. Calls are closed over the selected manifest;
+// no application-supplied method name or host object crosses this boundary.
+@derive(std.Json)
+pub struct NativePlan {
+    binding: str = "",
+    pub call: str = "",
+    tag: str = "",
+    pub reject: u32 = 0,
+    key: str = "",
+    options: str = "{}",
+    mode: u32 = 0,
+    exact_length: Option<u64> = .None,
+    live: bool = false,
+    upload: bool = false,
+    payload_json: bool = false,
+    key_json: bool = false,
+    resource_id: str = "",
+    read_body: bool = false,
+    wrapped: bool = false,
+    projection: str = "",
+    dates: bool = false,
+    pub acquire: str = "",
+    single: bool = false,
+}
+
+@derive(std.Json)
+priv struct NativeFacts {
+    tag: str,
+    binding: str,
+    source: u32 = 0,
+    present: bool = false,
+    detail: str = "{}",
+    outcomes: str = "[]",
+    error_name: str = "",
+    message: str = "",
+    number: str = "",
+    r#unsafe: bool = false,
+    overflow: bool = false,
+    dispatched: bool = false,
+    completed: bool = false,
+    bookmark: Option<str> = .None,
+}
+
+// @statements
+priv fn d1_packet(move op: D1Operation, current: u64) -> (NativePlan, Option<Vec<u8>>) {
+    let D1Operation { target, kind, options, session_scoped, .. } = move op
+    let plan = NativePlan {
+        binding: move target.name,
+        tag: kind.clone(), payload_json: true,
+    }
+    if target.invocation != current || kind == "scope" { plan.reject = 15 }
+    else if kind == "limit" || options.len() > 4194304 { plan.reject = 7 }
+    else if kind == "invalid" || plan.binding.is_empty() || plan.binding.len > 256 { plan.reject = 8 }
+    if plan.reject != 0 { return (move plan, .None) }
+    let data = std.bytes.of_str(options)
+    if session_scoped { plan.acquire = "d1.withSession" }
+    plan.single = kind != "batch"
+    if kind == "all" || kind == "run" || kind == "batch" { plan.projection = "metadata" }
+    plan.call = match kind {
+        "first" => "d1.first",
+        "firstColumn" => "d1.first",
+        "raw" => {
+            plan.options = "{\"columnNames\":false}"
+            "d1.raw"
+        },
+        "rawColumns" => {
+            plan.options = "{\"columnNames\":true}"
+            "d1.raw"
+        },
+        "all" => "d1.all",
+        "run" => "d1.run",
+        "batch" => "d1.batch",
+        "exec" => "d1.exec",
+        _ => {
+            plan.reject = 8
+            ""
+        },
+    }
+    (move plan, .Some(move data))
+}
+// @end
+
+pub fn native_secret(code: u32, bytes: [u8]) -> SecretResult {
+    match code {
+        0 => {
+            if bytes.len() > 65536 { return .Error(.LimitExceeded) }
+            let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .Error(.Unavailable) }
+            .Value(std.Redacted.new<str>(move text))
+        },
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        _ => .Error(.Unavailable),
+    }
+}
+
+// A dynamic handle can name a family absent from the selected manifest.
+// Only existence and scope can be checked; no native method is emitted.
+priv fn unbound(target: BindingRef, current: u64) -> (NativePlan, Option<Vec<u8>>) {
+    let reject: u32 = if target.invocation != current { 15 }
+        else if target.name.is_empty() || target.name.len > 256 { 8 } else { 0 }
+    (NativePlan { binding: target.name.clone(), reject }, .None)
+}
+
+pub fn storage_packet(move op: KvOperation, current: u64, now: i64) -> (u32, NativePlan, Option<Vec<u8>>, Vec<bool>) {
+    let KvOperation { request } = move op
+    match move request {
+        .Namespace(action) => {
+            let (command, bytes) = KV_PACKET
+            (128, move command, move bytes, [])
+        },
+        .Bucket(action) => {
+            let (command, bytes) = R2_PACKET
+            (192, move command, move bytes, [])
+        },
+        .Database(action) => {
+            let bound = std.mem.take(mut action.bound)
+            let (command, bytes) = D1_PACKET
+            (224, move command, move bytes, move bound)
+        },
+        .Secret(target) => {
+            let (command, bytes) = unbound(target, current)
+            command.call = "secret.get"
+            (240, move command, move bytes, [])
+        },
+    }
+}

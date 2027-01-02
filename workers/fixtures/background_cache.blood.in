@@ -1,0 +1,127 @@
+namespace background_cache
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(std.Json)
+pub struct State {
+    before: Option<Identity> = .None,
+}
+
+@derive(std.Json)
+pub struct Identity {
+    props: str,
+    version: Option<str>,
+}
+
+priv fn identity(ctx: worker.Context) -> Identity fails { std.json.Bad } {
+    Identity { props: ctx.props<str>()?, version: ctx.version<str>()? }
+}
+
+priv fn reply(status: u16) -> worker.Step<State> {
+    let response = worker.Response.new(.Text("done"), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State>
+    needs { worker.ExecutionContext } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400) }
+    let path = url.pathname()
+    let cache = worker.caches.open("background-test")
+    let key = "https://example.org/shared"
+    match path {
+        "/validation" => {
+            if !((try worker.Response.new(.Empty, web_sys.ResponseInit { status: 199 })).err() is .Some(.InvalidStatus(199))) { return reply(500) }
+            if !((try worker.Response.new(.Empty, web_sys.ResponseInit { status_text: "bad\nline" })).err() is .Some(.InvalidStatusText)) { return reply(500) }
+            if !((try worker.Response.json(true, web_sys.ResponseInit { status: 204 })).err() is .Some(.BodyNotAllowed(204))) { return reply(500) }
+            let .Ok(response) = try worker.Response.new(.Empty, web_sys.ResponseInit { status: 299, status_text: "Ready" }) else { return reply(500) }
+            if !response.is_ok() { return reply(500) }
+            .Reply(move response)
+        },
+        "/request-key" => {
+            let .Ok(input) = try web_sys.Request.new(key, web_sys.RequestInit {
+                method: .Some("POST"), body: .Text("payload"),
+            }) else { return reply(500) }
+            let options = worker.CacheQueryOptions { ignore_method: true }
+            let _before = cache.r#match(input, options)
+            let .Ok(text) = try input.text() else { return reply(500) }
+            if text != "payload" { return reply(500) }
+            .Cache(cache.r#match(input, options), State {})
+        },
+        "/url-key" => {
+            let .Ok(input) = try web_sys.URL.new(key) else { return reply(500) }
+            .Cache(cache.r#match(input), State {})
+        },
+        "/partial" | "/vary" => {
+            let init = web_sys.ResponseInit { status: if path == "/partial" { 206 } else { 200 } }
+            if path == "/vary" {
+                let .Ok(_) = try init.headers.set("Vary", "Accept, *") else { return reply(500) }
+            }
+            let .Ok(response) = try worker.Response.new(.Text("rejected"), move init) else { return reply(500) }
+            .Cache(cache.put(key, move response), State {})
+        },
+        "/identity" => {
+            let .Ok(before) = try identity(ctx) else { return reply(500) }
+            .Cache(cache.r#match(key), State { before: .Some(move before) })
+        },
+        "/first" | "/second" => {
+            // JSON string quotes occupy the last two bytes of the 64 KiB budget.
+            let large = std.text.repeat(if path == "/first" { "x" } else { "y" }, 65534)
+            let .Err(.LimitExceeded) = try ctx.wait_until("${large}x") else { return reply(500) }
+            let .Err(.LimitExceeded) = try ctx.wait_until("late", 30001) else { return reply(500) }
+            let .Ok(_) = try ctx.wait_until(large) else { return reply(500) }
+            for i in 1..16 {
+                let .Ok(_) = try ctx.wait_until("$path:$i") else { return reply(500) }
+            }
+            let .Err(.LimitExceeded) = try ctx.wait_until(16u64) else { return reply(500) }
+            reply(200)
+        },
+        "/store" => {
+            let init = web_sys.ResponseInit {}
+            let .Ok(_) = try init.headers.set("Cache-Control", "public, max-age=3600") else { return reply(500) }
+            let bytes = Vec.filled<u8>(1048576, 120)
+            let .Ok(response) = try worker.Response.new(.Bytes(move bytes), move init) else { return reply(500) }
+            .Store(cache, key, move response)
+        },
+        "/buffered" | "/stream" => {
+            let options = worker.CacheQueryOptions { stream_response: path == "/stream" }
+            .Cache(cache.r#match(key, options), State {})
+        },
+        _ => reply(404),
+    }
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> needs { std.Log } {
+    match move event {
+        .Cache(result) => match move result {
+            .Hit(response) => .Reply(move response),
+            .Error(error) => if error is .Invalid(_) { reply(400) } else { reply(502) },
+            .Miss => {
+                let .Some(before) = state.before else { return reply(404) }
+                let .Ok(after) = try identity(ctx) else { return reply(500) }
+                if before.props != after.props || before.version != after.version { return reply(500) }
+                let span = std.Log.span("identity", [.Bool("versioned", after.version.is_some())])
+                std.Log.log(.Info, "cache", "resume", [.Uint("count", 1)], span.context())
+                span.end()
+                .Reply(worker.Response.new(.Text(std.json.encode(after))) ?? worker.Response.error())
+            },
+            _ => reply(502),
+        },
+        _ => reply(502),
+    }
+}
+
+pub fn fetch_wait_until(payload: str) needs { std.Log } {
+    if payload.len == 65536 {
+        for letter in ["x", "y"] {
+            if payload == std.json.encode(std.text.repeat(letter, 65534)) {
+                std.Log.info(letter)
+                return
+            }
+        }
+        std.Log.info("corrupt")
+        return
+    }
+    std.Log.info(payload)
+}

@@ -1,0 +1,46 @@
+namespace worker
+
+/// A Worker service's HTTP interface. No RPC methods are exposed.
+pub struct Service {
+    priv target: BindingRef,
+}
+
+/// The configured static asset handler.
+pub struct Assets {
+    priv target: BindingRef,
+}
+
+pub fn Env.service(env: Env, name: str) -> Service {
+    Service { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+pub fn Env.assets(env: Env, name: str) -> Assets {
+    Assets { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+@derive(Copy)
+priv enum FetchFamily { Service, Assets, Durable }
+
+/// Opaque until the runtime checks the invocation and selects the receiver.
+pub struct BoundFetch {
+    priv family: FetchFamily,
+    priv target: BindingRef,
+    priv request: Request,
+    priv object_id: str,
+}
+
+priv fn bound_fetch<S>(family: FetchFamily, target: BindingRef, move request: Request, move state: S, object_id: str = "") -> Step<S> {
+    request.inner.signal = request.inner.signal.for_host()
+    let op = BoundFetch { family, target: target.clone(), request: move request, object_id: object_id.clone() }
+    .Pending(Pending { operation: .BoundFetch(move op), state: move state })
+}
+
+/// Resume as Fetched or Failed, just like Step.Fetch.
+pub fn Service.fetch<S>(service: Service, move request: Request, move state: S) -> Step<S> {
+    bound_fetch(.Service, service.target, move request, move state)
+}
+
+/// Fetch an asset by URL path. A missing file can return a normal HTTP 404.
+pub fn Assets.fetch<S>(assets: Assets, move request: Request, move state: S) -> Step<S> {
+    bound_fetch(.Assets, assets.target, move request, move state)
+}

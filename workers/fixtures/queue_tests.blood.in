@@ -1,0 +1,51 @@
+namespace worker
+
+// Stage as worker/src/queue_tests.blood in a disposable workspace.
+priv fn test_queue() -> Queue {
+    Queue { target: BindingRef { invocation: 42, name: "JOBS" } }
+}
+
+test "queue packets distinguish text and JSON and preserve delay overrides" {
+    let queue = test_queue()
+    let single = queue_packet(queue.send(QueueSend.text("null")), 42)
+    assert single == "{\"binding\":\"JOBS\",\"batch\":false,\"delay\":null,\"messages\":[{\"body\":\"null\",\"json\":false,\"delay\":null}],\"error\":0}"
+    let batch = queue.send_batch([QueueSend.json("hello"), QueueSend.text("é").delay_seconds(0)], .Some(86400))
+    let packet = queue_packet(move batch, 42)
+    let .Ok(command) = try std.json.decode<QueueCommand>(packet) else { assert false; return }
+    assert command.batch && command.error == 0 && command.delay is .Some(86400)
+    assert command.messages.len() == 2
+    assert command.messages[0].json && command.messages[0].body == "\"hello\""
+    assert command.messages[0].delay.is_none()
+    assert !command.messages[1].json && command.messages[1].delay is .Some(0)
+}
+
+test "queue rejects stale scopes and invalid delays without serializing bodies" {
+    let queue = test_queue()
+    let stale = queue_packet(queue.send(QueueSend.text("private").delay_seconds(86401)), 43)
+    assert stale.contains("\"error\":15") && !stale.contains("private") && !stale.contains("JOBS")
+    assert queue_packet(queue.send(QueueSend.text("x").delay_seconds(86401)), 42).contains("\"error\":8")
+    assert queue_packet(queue.send_batch([QueueSend.text("x")], .Some(86401)), 42).contains("\"error\":8")
+    assert queue_packet(queue.send_batch([]), 42).contains("\"error\":8")
+}
+
+test "queue limits count UTF-8 bytes before packet escaping" {
+    let queue = test_queue()
+    let body = std.text.join(Vec.filled(64000, "é"), "")
+    let full = QueueSend.text(body)
+    assert queue_packet(queue.send_batch([full.clone(), full.clone()]), 42).contains("\"error\":0")
+    assert queue_packet(queue.send_batch([full.clone(), move full, QueueSend.text("x")]), 42).contains("\"error\":7")
+    assert queue_packet(queue.send(QueueSend.text("${body}x")), 42).contains("\"error\":7")
+    assert queue_packet(queue.send_batch(Vec.filled(100, QueueSend.text("x"))), 42).contains("\"error\":0")
+    assert queue_packet(queue.send_batch(Vec.filled(101, QueueSend.text("x"))), 42).contains("\"error\":7")
+}
+
+test "queue result maps binding and host errors" {
+    assert queue_result(0) is .Sent
+    assert queue_result(7) is .Error(.LimitExceeded)
+    assert queue_result(8) is .Error(.Invalid)
+    assert queue_result(9) is .Error(.Failed)
+    assert queue_result(12) is .Error(.MissingBinding)
+    assert queue_result(13) is .Error(.WrongBinding)
+    assert queue_result(15) is .Error(.Scope)
+    assert queue_result(99) is .Error(.Failed)
+}

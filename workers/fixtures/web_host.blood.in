@@ -1,0 +1,34 @@
+namespace app
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn inspect(input: str) -> str needs { web_sys.WebHost } fails { web_sys.HostError } {
+    let url = web_sys.HostURL.new(input)?
+    let params = url.search_params()?
+    let value = params.get("value")? ?? ""
+    params.append("copy", value)?
+    let headers = web_sys.HostHeaders.new()?
+    headers.set("X-Example", "  one ")?
+    headers.append("x-example", "two")?
+    let combined = headers.get("X-EXAMPLE")? ?? ""
+    let encoder = web_sys.HostTextEncoder.new()?
+    let bytes = encoder.encode(value)?
+    let href = url.href()?
+    let origin = url.origin()?
+    "$origin\n$href\n$combined\n${bytes.len()}"
+}
+
+priv fn inspect_route(move ctx: router.Context<str>) -> web_sys.Response {
+    let id = ctx.param_or("id", "missing")
+    web_sys.Response.new(.Text("$id\n${ctx.state}")) ?? web_sys.Response.error()
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request) -> worker.Response needs { web_sys.WebHost } {
+    let .Ok(text) = try inspect(req.inner.url) else { return worker.Response.error() }
+    let routes: router.Router<str> = router.Router.new()
+    routes.get("/inspect/:id", inspect_route)
+    let request = req.inner.try_clone() ?? return worker.Response.error()
+    worker.Response { inner: routes.fetch(move request, move text) }
+}

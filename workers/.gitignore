@@ -1,0 +1,11 @@
+.blood/
+.DS_Store
+out/
+build/
+.worker_build.lock
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+*.wasm
+*.log

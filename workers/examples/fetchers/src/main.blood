@@ -1,0 +1,75 @@
+namespace fetchers_demo
+
+@derive(Copy, std.Json)
+pub struct State {
+    chain: bool = false,
+    service_status: u16 = 0,
+    expect_invalid: bool = false,
+}
+
+@derive(std.Json)
+priv struct ChainReply {
+    service_status: u16,
+    asset_status: u16,
+    asset: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn error(status: u16, message: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn request(path: str, stream: bool) -> Option<worker.Request> {
+    let .Ok(request) = try worker.Request.new("https://local.invalid$path", web_sys.RequestInit {
+        redirect: .Some(.Manual),
+    }) else { return .None }
+    request.stream_response = stream
+    .Some(move request)
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    if req.inner.method != "GET" { return error(405, "Method not allowed") }
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return error(400, "Invalid URL") }
+    let pathname = url.pathname()
+    let path = match pathname {
+        "/service/hello" | "/chain" | "/dynamic/missing" | "/dynamic/cross-family" => "/",
+        "/service/stream" => "/json",
+        "/service/missing" => "/missing",
+        "/assets/hello" | "/assets/stream" => "/hello.txt",
+        "/assets/missing" => "/missing.txt",
+        _ => return error(404, "Not found"),
+    }
+    let .Some(out) = request(path, pathname.ends_with("/stream")) else { return error(500, "Invalid request") }
+    if pathname.starts_with("/assets/") { return env.ASSETS().fetch(move out, State {}) }
+    if pathname.starts_with("/dynamic/") {
+        let name = if pathname == "/dynamic/missing" { "MISSING" } else { "ASSETS" }
+        return env.service(name).fetch(move out, State { expect_invalid: true })
+    }
+    env.ORIGIN().fetch(move out, State { chain: pathname == "/chain" })
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> {
+    let response = match move event {
+        .Failed(reason) => {
+            if state.expect_invalid && reason is .Invalid(_) { return error(400, "Binding rejected: .Failed(.Invalid)") }
+            return error(502, "Fetch failed")
+        },
+        .Cache(_) => return error(500, "Unexpected cache event"),
+        .Fetched(value) => move value,
+    }
+    if state.expect_invalid { return error(500, "Expected invalid binding") }
+    if state.chain && response.inner.status == 200 {
+        let .Some(next) = request("/hello.txt", false) else { return error(500, "Invalid request") }
+        return ctx.env().ASSETS().fetch(move next, State { service_status: response.inner.status })
+    }
+    if state.service_status != 0 {
+        let .Ok(asset) = try response.text() else { return error(502, "Invalid asset") }
+        .Reply(worker.Response.json(ChainReply {
+            service_status: state.service_status, asset_status: response.inner.status, asset: move asset,
+        }) ?? worker.Response.error())
+    } else { .Reply(move response) }
+}

@@ -1,0 +1,401 @@
+namespace worker_entry
+
+priv extern service TimeHost {
+    fn now_ms() -> i64 = "blood_now_ms"
+}
+
+priv layer RuntimeClock: web_sys.FileClock needs { TimeHost } {
+    fn now_ms() -> i64 { TimeHost.now_ms() }
+}
+
+ABORT_LAYER
+
+priv shareable extern service ConsoleOutput {
+    fn write(level: i32, bytes: [u8]) = "blood_console_write"
+}
+
+priv extern service Lifecycle {
+    fn decide(id: u64, action: u32, index: u32, delay: i32) -> i32 = "blood_delivery"
+    fn pass(id: u64) = "blood_pass_through"
+    fn schedule(id: u64, payload: [u8], delay_ms: u32) -> i32 = "blood_wait_until"
+    fn env_read(id: u64, name: [u8], kind: u32, mut out: [u8]) -> i32 = "blood_env_read"
+    fn analytics_write(id: u64, name: [u8], payload: [u8]) -> i32 = "blood_analytics_write"
+}
+
+// @durable
+priv extern service ObjectHost {
+    fn resolve(invocation: u64, name: [u8], kind: u32, value: [u8], mut out: [u8]) -> i32 = "blood_object_id"
+    fn save(invocation: u64, state: [u8]) -> bool = "blood_object_save"
+}
+
+priv layer RuntimeObjects: worker.DurableObjects needs { ObjectHost } {
+    fn resolve(ns: worker.DurableObjectNamespace, source: worker.ObjectIdSource, value: str) -> str
+        fails { worker.DurableObjectError } {
+        let (invocation, name) = worker.object_target(ns)
+        if name.is_empty() || name.len > 256 { fail .MissingBinding }
+        let kind: u32 = match source {
+            .Named => {
+                if value.is_empty() || value.len > 2048 { fail .InvalidName }
+                0
+            },
+            .Unique => 1,
+            .Serialized => {
+                if value.len != 64 { fail .InvalidId }
+                2
+            },
+        }
+        let bytes = Vec.zeroed_u8(64)
+        match ObjectHost.resolve(invocation, name, kind, value, mut bytes) {
+            64 => std.text.from_utf8(bytes) catch { _ => fail .Unavailable },
+            -1 => fail .MissingBinding,
+            -2 => fail .InvalidId,
+            _ => fail .Unavailable,
+        }
+    }
+}
+
+// The host supplies the state of this object only, at the synchronous turn
+// boundary. A failed turn never replaces the last committed snapshot.
+@export("worker_object")
+pub fn object_fetch(head: [u8], bytes: [u8], cf: [u8], previous: [u8], raw_id: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(id) = try std.text.from_utf8_slice(raw_id) else { return 0 }
+    let input = provide { TimerHost, RuntimeTimer } { worker.incoming(head, bytes, 0) }
+    let .Some(request) = move input else { return 0 }
+    let req = worker.Request { inner: move request, cf: worker.Cf.from_json(cf) }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer OBJECT_STORAGE_PROVIDER
+// @end
+// @alarm
+    , ObjectAlarmHost, RuntimeObjectAlarms
+// @end
+// @durable
+    } {
+        let state = if previous.len == 0 { OBJECT_CALLBACK_init(id) } else {
+            let .Ok(decoded) = try std.json.decode_bytes<APP.ObjectState>(previous) else { return 0 }
+            move decoded
+        }
+        let response = worker.with_invocation<worker.Response>(invocation, b"{}", .None) { env, ctx =>
+            OBJECT_CALLBACK(req, env, ctx, id, mut state)
+        }
+        let snapshot = std.json.encode(state)
+        if snapshot.len > 65536 || !ObjectHost.save(invocation, snapshot) { return 0 }
+        finish_response(move response, invocation, req.inner.method == "HEAD", mut length, mut init_length, mut flags)
+    }
+}
+// @end
+// @alarm
+priv extern service ObjectAlarmHost {
+    fn stage(invocation: u64, action: u32, at_ms: i64) -> i32 = "blood_object_alarm"
+}
+
+priv layer RuntimeObjectAlarms: worker.ObjectAlarms needs { ObjectAlarmHost } {
+    fn set(ctx: worker.Context, at_ms: i64) fails { worker.ObjectAlarmError } {
+        match ObjectAlarmHost.stage(worker.invocation_id(ctx), 0, at_ms) {
+            0 => (),
+            1 => fail .AlreadyStaged,
+            2 => fail .InvalidTime,
+            _ => fail .Unavailable,
+        }
+    }
+    fn cancel(ctx: worker.Context) fails { worker.ObjectAlarmError } {
+        match ObjectAlarmHost.stage(worker.invocation_id(ctx), 1, 0) {
+            0 => (),
+            1 => fail .AlreadyStaged,
+            _ => fail .Unavailable,
+        }
+    }
+}
+
+@export("worker_alarm")
+pub fn object_alarm(previous: [u8], raw_id: [u8], invocation: u64) -> u32 {
+    let .Ok(id) = try std.text.from_utf8_slice(raw_id) else { return 0 }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, ObjectHost, RuntimeObjects, TimerHost, RuntimeTimer,
+        ObjectAlarmHost, RuntimeObjectAlarms OBJECT_STORAGE_PROVIDER } {
+        let state = if previous.len == 0 { OBJECT_CALLBACK_init(id) } else {
+            let .Ok(decoded) = try std.json.decode_bytes<APP.ObjectState>(previous) else { return 0 }
+            move decoded
+        }
+        let accepted = worker.with_invocation<bool>(invocation, b"{}", .None) { env, ctx =>
+            OBJECT_CALLBACK_alarm(env, ctx, id, mut state)
+        }
+        if !accepted { return 0 }
+        let snapshot = std.json.encode(state)
+        if snapshot.len > 65536 || !ObjectHost.save(invocation, snapshot) { return 0 }
+        1
+    }
+}
+// @end
+
+priv layer RuntimeDelivery: worker.Delivery needs { Lifecycle } {
+    fn decide(ctx: worker.Context, decision: worker.Decision, delay: Option<u32>) fails { worker.DeliveryError } {
+        let seconds: i32 = match delay {
+            .None => -1,
+            .Some(n) if n <= 86400 => n.to_i32(),
+            _ => fail .InvalidDelay,
+        }
+        let (action, index): (u32, u32) = match decision {
+            .Ack(i) => (0, i),
+            .Retry(i) => (1, i),
+            .AckAll => (2, 0),
+            .RetryAll => (3, 0),
+            .NoRetry => (4, 0),
+        }
+        match Lifecycle.decide(worker.invocation_id(ctx), action, index, seconds) {
+            0 => (),
+            1 => fail .InvalidIndex,
+            _ => fail .WrongEvent,
+        }
+    }
+}
+
+priv layer RuntimeEnv: worker.Environment needs { Lifecycle } {
+    fn read(env: worker.Env, name: str, kind: u32) -> str fails { worker.EnvError } {
+        if kind > 1 { fail .WrongType }
+        env_value(worker.env_id(env), name, kind)?
+    }
+    fn read_secret(env: worker.Env, name: str) -> std.Redacted<str> fails { worker.EnvError } {
+        let value = env_value(worker.env_id(env), name, 2)?
+        std.Redacted.new<str>(move value)
+    }
+    fn read_version_metadata(meta: worker.VersionMetadata) -> str fails { worker.VersionMetadataError } {
+        let (invocation, name) = worker.metadata_target(meta)
+        if name.is_empty() { fail .MissingBinding }
+        if name.len > 256 { fail .LimitExceeded }
+        match try env_value(invocation, name, 3) {
+            .Ok(value) => value.clone(),
+            .Err(.Missing) => fail .MissingBinding,
+            .Err(.WrongType) => fail .WrongBinding,
+            .Err(.InvalidJson) => fail .Invalid,
+            .Err(.LimitExceeded) => fail .LimitExceeded,
+            .Err(.Unavailable) => fail .Unavailable,
+        }
+    }
+    fn write_analytics(engine: worker.AnalyticsEngine, point: worker.AnalyticsDataPoint) fails { worker.AnalyticsError } {
+        let (invocation, name, payload) = worker.analytics_packet(engine, point)?
+        match Lifecycle.analytics_write(invocation, name, payload) {
+            0 => (),
+            7 => fail .LimitExceeded,
+            8 => fail .Invalid,
+            12 => fail .MissingBinding,
+            13 => fail .WrongBinding,
+            15 => fail .Scope,
+            _ => fail .Unavailable,
+        }
+    }
+}
+
+priv fn env_value(invocation: u64, name: str, kind: u32) -> str needs { Lifecycle } fails { worker.EnvError } {
+    if name.is_empty() { fail .Missing }
+    if name.len > 256 { fail .LimitExceeded }
+    let buf = Vec.zeroed_u8(512)
+    defer { if kind == 2 { for i in 0..buf.len() { buf[i] = 0 } } }
+    let n = Lifecycle.env_read(invocation, name, kind, mut buf)
+    if n == -1 { fail .Missing }
+    if n == -2 { fail .WrongType }
+    if n == -5 { fail .InvalidJson }
+    if n == -3 || n > 65536 { fail .LimitExceeded }
+    if n < 0 { fail .Unavailable }
+    let size = n.to_u64()
+    if size > buf.len() {
+        buf.resize_u8(size, 0)
+        if Lifecycle.env_read(invocation, name, kind, mut buf) != n { fail .Unavailable }
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..size]) catch { _ => fail .Unavailable }
+}
+
+priv layer RuntimeContext: worker.ExecutionContext needs { Lifecycle } {
+    fn pass_through_on_exception(ctx: worker.Context) {
+        Lifecycle.pass(worker.invocation_id(ctx))
+    }
+    fn wait_until(ctx: worker.Context, payload: str, delay_ms: u32) fails { worker.WaitError } {
+        match Lifecycle.schedule(worker.invocation_id(ctx), payload, delay_ms) {
+            0 => (),
+            1 => fail .MissingHandler,
+            _ => fail .LimitExceeded,
+        }
+    }
+}
+
+priv struct Metadata {
+    props: [u8],
+    version: Option<[u8]>,
+}
+
+// u32 little-endian props length, version-present byte, then both JSON texts.
+// Borrow this turn's input only. The host retains its own packet across waits.
+priv fn read_metadata(bytes: [u8]) -> Metadata from { bytes } fails { std.Malformed } {
+    if bytes.len < 5 { fail std.Malformed { at: bytes.len } }
+    let end = 5 + std.bytes.load_u32_le(bytes, 0).to_u64()
+    if end > bytes.len { fail std.Malformed { at: bytes.len } }
+    let version: Option<[u8]> = match bytes[4] {
+        0 if end == bytes.len => .None,
+        1 => {
+            let raw = bytes[end..bytes.len]
+            std.bytes.validate_utf8(raw)?
+            .Some(raw)
+        },
+        _ => fail std.Malformed { at: 4 },
+    }
+    let props = bytes[5..end]
+    std.bytes.validate_utf8(props)?
+    Metadata { props, version: move version }
+}
+
+BACKGROUND_HANDLER
+
+CONSOLE_LAYER
+
+priv struct Reply {
+    body: Option<Vec<u8>>,
+    init: Vec<u8>,
+}
+
+@derive(std.Json)
+priv struct ResponseInit {
+    @std.Json(rename: "encodeBody") encoding: str,
+    exact_length: Option<u64>,
+    @std.Json(omit_empty: true) length_changed: Option<bool> = .None,
+    status: u16,
+    @std.Json(rename: "statusText", omit_empty: true) status_text: str,
+    headers: HeaderPairs,
+    @std.Json(omit_empty: true) cf: Option<Map<str, std.json.Value>>,
+}
+
+@export("worker_start")
+pub fn start() {
+    provide { LOG_PROVIDER } { APP.Start_for_start() }
+}
+
+BODY_SELECTOR
+
+CACHE_HANDLER
+
+priv fn delivery_done(mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    length = 0
+    init_length = 0
+    flags = 23
+    std.hot.box_new(Reply { body: .None, init: [] })
+}
+
+priv fn missing_delivery(mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let handle = delivery_done(mut length, mut init_length, mut flags)
+    flags = 24
+    handle
+}
+
+EVENT_HANDLERS
+
+priv fn header_pairs(move headers: web_sys.Headers) -> HeaderPairs {
+    HeaderPairs { pairs: headers.into_pairs() }
+}
+
+priv struct HeaderPairs {
+    priv pairs: Vec<(str, str)>,
+}
+
+impl std.Json for HeaderPairs {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        for i in 0u64..x.pairs.len() {
+            if i > 0u64 { std.json.put(mut out, mut at, ",") }
+            std.json.put(mut out, mut at, "[")
+            std.json.put_str(mut out, mut at, x.pairs[i].0)
+            std.json.put(mut out, mut at, ",")
+            std.json.put_str(mut out, mut at, x.pairs[i].1)
+            std.json.put(mut out, mut at, "]")
+        }
+        std.json.put(mut out, mut at, "]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> HeaderPairs fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> HeaderPairs fails { std.json.Bad } {
+        let rows: Vec<Vec<str>> = std.Json.from_json_at(bytes, mut at, depth)?
+        let pairs: Vec<(str, str)> = []
+        for row in rows {
+            if row.len() != 2u64 {
+                fail std.json.Bad { at, field: .None, expected: "a two-string header pair", found: std.json.Token.CloseList }
+            }
+            pairs.push((row[0].clone(), row[1].clone()))
+        }
+        HeaderPairs { pairs: move pairs }
+    }
+    fn absent() -> HeaderPairs fails { std.json.Bad } { HeaderPairs { pairs: [] } }
+}
+
+// @http
+@export("worker_fetch")
+pub fn fetch(head: [u8], bytes: [u8], cf: [u8], metadata: [u8], invocation: u64, live: bool, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    let input = provide { TimerHost, RuntimeTimer } {
+        worker.incoming(head, bytes, if live { invocation } else { 0 })
+    }
+    let .Some(request) = move input else { return 0 }
+    let req = worker.Request { inner: move request, cf: worker.Cf.from_json(cf) }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer STORAGE_PROVIDER } {
+        let response = worker.with_invocation<OUTPUT_TYPE>(invocation, meta.props, meta.version) { env, ctx =>
+            APP.Fetch_for_HANDLER(req, env, ctx)
+        }
+        FINISH_FETCH(move response, invocation, req.inner.method == "HEAD", mut length, mut init_length, mut flags)
+    }
+}
+
+// @end
+priv fn finish_response(move response: worker.Response, invocation: u64, head_only: bool, mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    if response.inner.type_ == .Error || response.inner.body_used() { return 0 }
+    let worker.Response { inner, cf: metadata, manual_encoding } = move response
+    let web_sys.Response { status, status_text, headers, body, .. } = move inner
+    let init = std.json.encode(ResponseInit {
+        length_changed: if body.length_changed() { .Some(true) } else { .None },
+        encoding: if manual_encoding { "manual" } else { "automatic" }, exact_length: body.stream_length(),
+        status, status_text: move status_text, headers: header_pairs(move headers), cf: move metadata,
+    })
+    let (payload, mode) = worker.outgoing(move body, invocation)
+    if mode == 16 { return 0 }
+    flags = mode
+    if head_only && mode == 0 { payload = .None }
+    if payload is .Some(data) { length = data.len().to_u32() } else { length = 0 }
+    init_length = init.len().to_u32()
+    std.hot.box_new(Reply { body: move payload, init: std.bytes.of_str(init) })
+}
+
+@export("worker_pull")
+pub fn pull(previous: [u8], bytes: [u8], done: bool, cancelled: bool, mut length: u32, mut state_length: u32) -> u64 {
+    PULL_BODY
+}
+
+@export("worker_read")
+pub fn read(handle: u64, mut out: [u8], mut init: [u8]) -> bool {
+    std.hot.with_box_mut<Reply, bool>(handle) { response =>
+        for i in 0..response.init.len() { init[i] = response.init[i] }
+        if response.body is .Some(bytes) {
+            for i in 0..bytes.len() { out[i] = bytes[i] }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+@export("worker_read_chunk")
+pub fn read_chunk(handle: u64, offset: u32, mut out: [u8], mut init: [u8], include_init: bool) -> bool {
+    std.hot.with_box_mut<Reply, bool>(handle) { response =>
+        if include_init {
+            if init.len() != response.init.len() { return false }
+            for i in 0..response.init.len() { init[i] = response.init[i] }
+        }
+        if response.body is .Some(bytes) {
+            let start = offset.to_u64()
+            if start > bytes.len() || out.len() > bytes.len() - start { return false }
+            for i in 0..out.len() { out[i] = bytes[start + i] }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+@export("worker_drop")
+pub fn release(handle: u64) {
+    std.hot.box_drop<Reply>(handle)
+}

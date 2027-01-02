@@ -1,0 +1,39 @@
+namespace worker
+
+/// Opt-in body decision for a Fetch handler. The selected reader resumes in
+/// the sibling `fetch_body` function.
+/// `Reply` can transfer the untouched stream or discard it in the background.
+/// Buffer and Read both default to 1 MiB. Over-limit uploads return 413.
+pub enum BodyPlan<S> {
+    Reply(Response),
+    Buffer((S, u32)),
+    Read((S, u32)),
+}
+
+/// Deliver one `Buffered` request, including for a bodyless request. Maximum 4 MiB.
+pub fn BodyPlan.buffer<S>(move state: S, max_bytes: u32 = 1048576) -> BodyPlan<S> {
+    .Buffer((move state, max_bytes))
+}
+
+/// Inspect up to 64 MiB. Count each entire host chunk before delivering slices.
+/// A bodyless request delivers End directly. Cancellation is best effort.
+pub fn BodyPlan.read<S>(move state: S, max_bytes: u32 = 1048576) -> BodyPlan<S> {
+    .Read((move state, max_bytes))
+}
+
+/// One body turn. `Buffered` arrives once with the complete request.
+/// `Chunk` carries a nonempty chunk of at most 64 KiB, followed by `End`.
+pub enum BodyEvent {
+    Buffered(Request),
+    Chunk(Vec<u8>),
+    End,
+    Cancelled,
+}
+
+/// The next decision after a `BodyEvent`. `Continue` is valid only on `Chunk`.
+/// `Async` hands the decision to `worker.Step<State>` via `fetch_resume`.
+pub enum BodyStep<S> {
+    Continue(S),
+    Reply(Response),
+    Async(Step<S>),
+}

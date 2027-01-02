@@ -1,0 +1,262 @@
+namespace objects_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+pub struct ObjectState {
+    pub id: str,
+    pub count: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct IdReply {
+    id: str,
+}
+
+@derive(std.Json)
+priv struct RoundTripReply {
+    name: str,
+    first: str,
+    second: str,
+    same: bool,
+}
+
+@derive(std.Json)
+priv struct CounterReply {
+    id: str,
+    state_id: str,
+    count: u64,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn error(status: u16, message: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn json_reply<T: std.Json>(value: T) -> worker.Step<State> {
+    .Reply(worker.Response.json(value) ?? worker.Response.error())
+}
+
+priv fn durable_error(err: worker.DurableObjectError) -> worker.Step<State> {
+    match err {
+        .InvalidId => error(400, "Invalid Durable Object ID"),
+        .InvalidName => error(400, "Invalid Durable Object name"),
+        .WrongNamespace => error(409, "Durable Object ID belongs to another namespace"),
+        .MissingBinding => error(500, "Durable Object binding unavailable"),
+        .Unavailable => error(503, "Durable Object namespace unavailable"),
+    }
+}
+
+priv fn counter_step(ns: worker.DurableObjectNamespace, id: worker.DurableObjectId,
+    target: str = "https://counter.invalid/next") -> worker.Step<State> {
+    let stub = match try ns.get(id) {
+        .Ok(stub) => stub,
+        .Err(err) => return durable_error(err),
+    }
+    let .Ok(object_request) = try worker.Request.new(target, web_sys.RequestInit {}) else {
+        return error(500, "Invalid object request")
+    }
+    stub.fetch(move object_request, State { action: "counter" })
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State>
+    needs { worker.DurableObjects } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return error(400, "Invalid URL") }
+    let ns = env.COUNTERS()
+    if url.pathname() == "/objects/storage" || url.pathname() == "/objects/alarm" {
+        if req.inner.method != "POST" { return error(405, "Method not allowed") }
+        let .Some(name) = url.params.get("name") else { return error(400, "Missing name") }
+        let id = match try ns.id_from_name(name) {
+            .Ok(id) => id,
+            .Err(err) => return durable_error(err),
+        }
+        return counter_step(ns, id, req.inner.url)
+    }
+    if req.inner.method != "GET" { return error(405, "Method not allowed") }
+    match url.pathname() {
+        "/objects/id/name" => {
+            let .Some(name) = url.params.get("name") else { return error(400, "Missing name") }
+            match try ns.id_from_name(name) {
+                .Ok(id) => json_reply(IdReply { id: id.to_string() }),
+                .Err(err) => durable_error(err),
+            }
+        },
+        "/objects/id/unique" => match try ns.new_unique_id() {
+            .Ok(id) => json_reply(IdReply { id: id.to_string() }),
+            .Err(err) => durable_error(err),
+        },
+        "/objects/id/parse" => {
+            let .Some(raw) = url.params.get("id") else { return error(400, "Missing id") }
+            match try ns.id_from_string(raw) {
+                .Ok(id) => json_reply(IdReply { id: id.to_string() }),
+                .Err(err) => durable_error(err),
+            }
+        },
+        "/objects/id/roundtrip" => {
+            let .Some(name) = url.params.get("name") else { return error(400, "Missing name") }
+            let id = match try ns.id_from_name(name) {
+                .Ok(id) => id,
+                .Err(err) => return durable_error(err),
+            }
+            let first = id.to_string()
+            let parsed = match try ns.id_from_string(first) {
+                .Ok(parsed) => parsed,
+                .Err(err) => return durable_error(err),
+            }
+            let second = parsed.to_string()
+            let same = first == second
+            json_reply(RoundTripReply { name: name, first: first, second: second, same: same })
+        },
+        "/objects/counter/by-name" => {
+            let .Some(name) = url.params.get("name") else { return error(400, "Missing name") }
+            let id = match try ns.id_from_name(name) {
+                .Ok(id) => id,
+                .Err(err) => return durable_error(err),
+            }
+            counter_step(ns, id)
+        },
+        "/objects/counter/by-id" => {
+            let .Some(raw) = url.params.get("id") else { return error(400, "Missing id") }
+            let id = match try ns.id_from_string(raw) {
+                .Ok(id) => id,
+                .Err(err) => return durable_error(err),
+            }
+            counter_step(ns, id)
+        },
+        _ => error(404, "Not found"),
+    }
+}
+
+pub fn fetch_resume(move event: worker.Event, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => .Reply(move response),
+        .Failed(_) => error(502, "Durable Object request failed"),
+        .Cache(_) => error(500, "Unexpected cache event"),
+    }
+}
+
+pub fn fetch_object_init(id: str) -> ObjectState {
+    ObjectState { id: id.clone(), count: 0 }
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    delivered: str,
+}
+
+@derive(std.Json)
+priv struct Stored {
+    value: str,
+}
+
+pub fn fetch_object_alarm(env: worker.Env, ctx: worker.Context, id: str, mut state: ObjectState) -> bool
+    needs { worker.ObjectStorage } {
+    (try worker.ObjectStorage.kv_put(ctx, "receipt", .Text(id.clone()))).is_ok()
+}
+
+priv fn read_receipt(ctx: worker.Context) -> str needs { worker.ObjectStorage } fails { worker.ObjectStorageError } {
+    let value = worker.ObjectStorage.kv_get(ctx, "receipt")?
+    match value {
+        .None => "",
+        .Some(.Text(id)) => id,
+        _ => fail .Invalid,
+    }
+}
+
+priv fn stored_value(ctx: worker.Context, action: str, value: str) -> Stored
+    needs { worker.ObjectStorage } fails { worker.ObjectStorageError } {
+    let _ = worker.ObjectStorage.sql(ctx, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, value TEXT NOT NULL)", [])?
+    if action != "read" {
+        if action != "commit" && action != "rollback" && action != "fail" && action != "oversize" && action != "insert" { fail .Invalid }
+        let result = try worker.ObjectStorage.transaction<bool, str>(ctx) { tx =>
+            if action == "insert" {
+                // Force output-buffer growth. Replaying would violate the primary key.
+                tx.sql("INSERT INTO notes VALUES (1, ?) RETURNING hex(zeroblob(800)) AS padding", [.Text(value.clone())])
+            } else {
+                tx.sql("INSERT OR REPLACE INTO notes VALUES (1, ?)", [.Text(value.clone())])
+            }
+            tx.kv_put("mirror", .Text(value.clone()))
+            if action == "rollback" { tx.sql("INSERT INTO notes VALUES (1, 'duplicate')", []) }
+            if action == "oversize" {
+                tx.sql("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<5) SELECT hex(zeroblob(450000)) AS padding FROM seq", [])
+            }
+            if action == "fail" { .Err("discard") } else { .Ok(true) }
+        }
+        match result {
+            .Ok(.Ok(true)) if action == "commit" || action == "insert" => (),
+            .Ok(.Err("discard")) if action == "fail" => (),
+            .Err(.Constraint) if action == "rollback" => (),
+            .Err(.LimitExceeded) if action == "oversize" => (),
+            _ => fail .Invalid,
+        }
+    }
+    let rows = worker.ObjectStorage.sql(ctx, "SELECT value FROM notes WHERE id = ?", [.Int(1)])?
+    let mirror = worker.ObjectStorage.kv_get(ctx, "mirror")?
+    if action == "insert" {
+        worker.ObjectStorage.kv_put(ctx, "probe", .Bool(true))?
+        let entries = worker.ObjectStorage.kv_list(ctx, worker.ObjectKvList { prefix: .Some("pro") })?
+        if entries.len() != 1 || entries[0].key != "probe" || !(entries[0].value is .Bool(true)) { fail .Invalid }
+        if !worker.ObjectStorage.kv_delete(ctx, "probe")? { fail .Invalid }
+        if worker.ObjectStorage.kv_get(ctx, "probe")?.is_some() { fail .Invalid }
+    }
+    if rows.rows.is_empty() && mirror.is_none() { return Stored { value: "" } }
+    let .Some(.Text(expected)) = mirror else { fail .Invalid }
+    let .Some(row) = rows.rows.get_view(0) else { fail .Invalid }
+    let .Some(actual) = row.text("value") else { fail .Invalid }
+    if actual != expected { fail .Invalid }
+    Stored { value: expected }
+}
+
+priv fn storage_request(url: web_sys.URL, ctx: worker.Context) -> worker.Response needs { worker.ObjectStorage } {
+    let .Some(action) = url.params.get("action") else { return worker.Response.error() }
+    let value = url.params.get("value").unwrap_or("")
+    let .Ok(reply) = try stored_value(ctx, action, value) else { return worker.Response.error() }
+    worker.Response.json(reply) ?? worker.Response.error()
+}
+
+priv fn alarm_request(url: web_sys.URL, ctx: worker.Context) -> worker.Response
+    needs { worker.ObjectAlarms, worker.ObjectStorage, web_sys.FileClock } {
+    let .Some(action) = url.params.get("action") else { return worker.Response.error() }
+    match action {
+        "set" => {
+            let .Some(raw) = url.params.get("delay") else { return worker.Response.error() }
+            let delay = std.num.parse_i64(raw) ?? 0
+            if delay < 1 || delay > 60000 { return worker.Response.error() }
+            let at = web_sys.FileClock.now_ms() + delay
+            if !(try worker.ObjectAlarms.set(ctx, at)).is_ok() { return worker.Response.error() }
+        },
+        "cancel" => {
+            if !(try worker.ObjectAlarms.cancel(ctx)).is_ok() { return worker.Response.error() }
+        },
+        "read" => {},
+        _ => return worker.Response.error(),
+    }
+    let .Ok(delivered) = try read_receipt(ctx) else { return worker.Response.error() }
+    worker.Response.json(Receipt { delivered: move delivered }) ?? worker.Response.error()
+}
+
+pub fn fetch_object(
+    req: worker.Request,
+    env: worker.Env,
+    ctx: worker.Context,
+    id: str,
+    mut state: ObjectState,
+) -> worker.Response needs { worker.ObjectStorage, worker.ObjectAlarms, web_sys.FileClock } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return worker.Response.error() }
+    if url.pathname() == "/objects/alarm" { return alarm_request(url, ctx) }
+    if url.pathname() == "/objects/storage" { return storage_request(url, ctx) }
+    state.count += 1
+    let reply = CounterReply {
+        id: id.clone(),
+        state_id: state.id.clone(),
+        count: state.count,
+    }
+    worker.Response.json(reply) ?? worker.Response.error()
+}

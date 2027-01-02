@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "workers-blood-d1",
+  "main": "build/entrypoint.mjs",
+  "compatibility_date": "2026-12-29",
+  "observability": {
+    "traces": {
+      "enabled": true,
+    },
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "local-only-not-a-cloudflare-d1-database",
+      "database_id": "local-only-not-a-cloudflare-d1-database-id",
+      "remote": false,
+    },
+  ],
+  "build": {
+    "command": "vp run build",
+    "watch_dir": ["src", "../../worker/src", "../../package.lock", "../../worker_build"],
+  },
+}

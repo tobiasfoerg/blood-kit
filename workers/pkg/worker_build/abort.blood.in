@@ -1,0 +1,42 @@
+// Host timer and request-source bridge for web_sys.AbortTimer.
+// Only numeric IDs cross the boundary.
+priv extern service TimerHost {
+    fn schedule(milliseconds: u64, id: u64) = "blood_abort_schedule"
+    fn request_id() -> u64 = "blood_request_id"
+    fn watch_request(id: u64) = "blood_watch_request"
+    fn retain_controller(id: u64) = "blood_retain_controller"
+}
+
+priv layer RuntimeTimer: web_sys.AbortTimer needs { TimerHost } {
+    fn schedule(milliseconds: u64, id: u64) {
+        TimerHost.schedule(milliseconds, id)
+    }
+    fn request_id() -> u64 { TimerHost.request_id() }
+    fn watch_request(id: u64) { TimerHost.watch_request(id) }
+    fn retain_controller(id: u64) { TimerHost.retain_controller(id) }
+}
+
+@export("worker_release_controller")
+pub fn release_controller(id: u64) {
+    web_sys.release_controller(id)
+}
+
+@export("worker_abort_timer")
+pub fn abort_timer(id: u64) {
+    web_sys.fire_timeout(id)
+}
+
+@export("worker_release_timer")
+pub fn release_timer(id: u64) {
+    web_sys.release_timeout(id)
+}
+
+@export("worker_abort_request")
+pub fn abort_request(id: u64) {
+    web_sys.fire_request(id)
+}
+
+@export("worker_release_request")
+pub fn release_request(id: u64) {
+    web_sys.release_request(id)
+}

@@ -1,0 +1,226 @@
+@derive(std.Json)
+priv struct Outbound {
+    kind: str,
+    family: str,
+    binding: str,
+    object_id: str,
+    method: str,
+    url: str,
+    headers: Vec<Vec<str>>,
+    redirect: str,
+    cache: str,
+    mode: u32,
+    exact_length: Option<u64>,
+    stream_response: bool,
+    timer_ids: Vec<str>,
+    follows_request: bool,
+}
+
+priv fn outbound(move request: worker.Request, move family: str, move binding: str, move object_id: str, state: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32) -> u64 {
+    // All Fetch targets share this path. Reject before transferring the body
+    // or looking up a binding. Integrity stays rejected until the host can
+    // verify responses; unsupported cache modes have no host representation.
+    if !request.inner.integrity.is_empty() {
+        return pack_operation(state, "{\"kind\":\"unsupportedIntegrity\"}", .None, mut length, mut init_length)
+    }
+    let cache = match request.inner.cache {
+        .Default => "",
+        .NoStore => "no-store",
+        .NoCache => "no-cache",
+        _ => return pack_operation(state, "{\"kind\":\"unsupportedCache\"}", .None, mut length, mut init_length),
+    }
+    let used = request.inner.body_used()
+    let worker.Request { inner, stream_response, .. } = move request
+    let (url, method, headers, body, signal, redirect) = worker.outbound_parts(move inner)
+    let exact_length = body.stream_length()
+    let (bytes, mode) = worker.outgoing(move body, invocation)
+    let timed_out = signal.timed_out()
+    let timer_ids: Vec<str> = []
+    for timer in signal.timer_ids() { timer_ids.push("${timer}") }
+    let follows_request = signal.follows_request()
+    let kind = if signal.aborted() {
+        if timed_out { "timeout" } else { "aborted" }
+    } else if used { "used" }
+        else if mode == 16 { "stream" } else if bytes is .Some(data) && data.len() > 4194304 { "limit" }
+        else { "fetch" }
+    let command = std.json.encode(Outbound { kind: kind.clone(), family: move family, binding: move binding, method: move method, url: move url,
+        headers: move headers, redirect: match redirect { .Follow => "follow", .Manual => "manual", .Error => "error" },
+        cache, mode, exact_length, stream_response, object_id: move object_id,
+        timer_ids: move timer_ids, follows_request })
+    let payload: Option<Vec<u8>> = if kind == "fetch" { move bytes } else { .None }
+    pack_operation(state, command, move payload, mut length, mut init_length)
+}
+
+priv fn branch_number(branch: worker.Branch) -> u32 {
+    match branch { .Source => 0, .Left => 1, .Right => 2, .Child(id) => id }
+}
+
+@derive(std.Json)
+priv struct StreamCommand {
+    kind: str,
+    slot: u32 = 0,
+    mode: u32 = 0,
+    second: u32 = 0,
+    exact_length: Option<u64> = .None,
+    second_length: Option<u64> = .None,
+    reason: str = "",
+}
+
+priv fn stream_packet(move op: worker.StreamOperation, state: [u8], invocation: u64,
+    mut length: u32, mut init_length: u32) -> u64 {
+    let payload: Option<Vec<u8>> = .None
+    let cmd = match move op {
+        .Open(source) => {
+            let exact_length = source.length()
+            let (data, mode) = worker.reader_source(move source, invocation)
+            payload = move data
+            StreamCommand { kind: "open", mode, exact_length }
+        },
+        .Pair(pair) => {
+            let (left, right) = move pair
+            let exact_length = left.length()
+            let second_length = right.length()
+            let (data, mode, second) = worker.reader_pair(move left, move right, invocation)
+            payload = move data
+            StreamCommand { kind: "pair", mode, second, exact_length, second_length }
+        },
+        .Tee => StreamCommand { kind: "tee" },
+        .Split(branch) => StreamCommand { kind: "split", slot: branch_number(branch) },
+        .Acquire(reader) => StreamCommand { kind: if reader.1 is .Byob { "byob" } else { "acquire" }, slot: branch_number(reader.0) },
+        .Read(branch) => {
+            // Reads only need the operation and a numeric branch. Keep the
+            // same JSON wire format without serializing unused stream fields.
+            let slot = branch_number(branch)
+            return pack_operation(state, "{\"kind\":\"read\",\"slot\":${slot}}", .None, mut length, mut init_length)
+        },
+        .ReadInto(read) => {
+            let (branch, buffer, min) = move read
+            payload = .Some(move buffer)
+            StreamCommand { kind: "into", slot: branch_number(branch), mode: min }
+        },
+        .Release(branch) => StreamCommand { kind: "release", slot: branch_number(branch) },
+        .Status(branch) => StreamCommand { kind: "status", slot: branch_number(branch) },
+        .Cancel(cancel) => StreamCommand { kind: "cancel", slot: branch_number(cancel.0), reason: move cancel.1 },
+        .CancelReader(cancel) => StreamCommand { kind: "readerCancel", slot: branch_number(cancel.0), reason: move cancel.1 },
+        .Cancellation(branch) => StreamCommand { kind: "settled", slot: branch_number(branch) },
+    }
+    let bound: u64 = if cmd.second != 0 { 8388612 } else { 4194304 }
+    if payload is .Some(data) && data.len() > bound {
+        cmd.kind = "limit"
+        payload = .None
+    }
+    pack_operation(state, std.json.encode(cmd), move payload, mut length, mut init_length)
+}
+
+priv fn stream_result(code: u32, bytes: [u8]) -> worker.StreamResult {
+    match code {
+        0 => .Ready,
+        1 => .Chunk(bytes.to_vec()),
+        2 => .End,
+        3 => .Locked(true),
+        4 => .Locked(false),
+        5 => .Cancelling,
+        6 => .Cancelled,
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        10 => .Error(.Aborted),
+        11 => {
+            let .Ok(first) = try std.json.decode_bytes<u32>(bytes) else { return .Error(.Failed) }
+            .Split((.Child(first), .Child(first + 1)))
+        },
+        12 => .Error(.Locked),
+        13 => .Error(.NoReader),
+        15 => .Error(.Scope),
+        _ => .Error(.Failed),
+    }
+}
+
+priv fn finish_step(move step: worker.Step<APP.State>, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 needs { CachePort STORAGE_EFFECT } {
+    match move step {
+        .Done => delivery_done(mut length, mut init_length, mut flags),
+        .Fail => 0,
+        .Reply(response) => finish_response(move response, invocation, head_only, mut length, mut init_length, mut flags),
+        .StoreAndReply(write) => {
+            let worker.CacheWrite { cache, key, response } = move write
+            flags = 96
+            command("store", cache, key, worker.CacheQueryOptions {}, .Some(move response), b"", invocation, mut length, mut init_length)
+        },
+        .Pending(task) => {
+            let worker.Pending { operation: op, state } = move task
+            let json = std.json.encode(state)
+            if json.len() > 65536 {
+                let error = worker.Response.new(.Text("Continuation state exceeds 64 KiB"), web_sys.ResponseInit { status: 500 }) ?? worker.Response.error()
+                return finish_response(move error, invocation, head_only, mut length, mut init_length, mut flags)
+            }
+            match move op {
+                .Rpc(action) => {
+                    RPC_STEP
+                },
+                .RateLimit(action) => {
+                    RATE_LIMIT_STEP
+                },
+                .Email(action) => {
+                    EMAIL_STEP
+                },
+                .Queue(action) => {
+                    QUEUE_STEP
+                },
+                .Stream(action) => {
+                    STREAM_STEP
+                },
+                .Kv(action) => {
+                    KV_STEP
+                },
+                .Cache(action) => {
+                    flags = 32
+                    operation(move action, json, invocation, mut length, mut init_length)
+                },
+                .Fetch(request) => {
+                    flags = 64
+                    outbound(move request, "", "", "", json, invocation, mut length, mut init_length)
+                },
+                .BoundFetch(action) => {
+                    flags = 64
+                    let (request, family, binding, object_id) = worker.bound_request(move action, invocation)
+                    outbound(move request, move family, move binding, move object_id, json, invocation, mut length, mut init_length)
+                },
+            }
+        },
+    }
+}
+
+priv fn event(code: u32, info: [u8], bytes: [u8], family: u32, env: worker.Env, invocation: u64) -> EVENT_TYPE STORAGE_NEEDS {
+    EMAIL_EVENT
+    QUEUE_EVENT
+    RATE_LIMIT_EVENT
+    KV_EVENT
+    if family == 32 { return .Cache(cache_result(code, info, bytes, invocation)) }
+    match code {
+        1 => {
+            let .Some(response) = host_response(info, bytes, invocation) else { return .Failed(.Network("Invalid HTTP response")) }
+            .Fetched(move response)
+        },
+        5 => .Failed(.BodyUsed),
+        6 => .Failed(.UnsupportedStream),
+        7 => .Failed(.LimitExceeded),
+        8 => .Failed(.Invalid(std.text.from_utf8_slice(info) ?? "Invalid HTTP request")),
+        10 => .Failed(.Aborted),
+        11 => .Failed(.Timeout),
+        _ => .Failed(.Network(std.text.from_utf8_slice(info) ?? "HTTP request failed")),
+    }
+}
+
+@export("worker_resume")
+pub fn resume(state: [u8], info: [u8], bytes: [u8], metadata: [u8], code: u32, family: u32, invocation: u64, head_only: bool,
+    mut length: u32, mut init_length: u32, mut flags: u32) -> u64 {
+    let .Ok(meta) = try read_metadata(metadata) else { return 0 }
+    let .Ok(value) = try std.json.decode_bytes<APP.State>(state) else { return 0 }
+    provide { LOG_PROVIDER, Lifecycle, RuntimeContext, RuntimeEnv, TimerHost, RuntimeTimer STORAGE_PROVIDER } {
+        let step = worker.with_invocation<worker.Step<APP.State>>(invocation, meta.props, meta.version) { env, ctx =>
+            RESUME_CALLBACK(DECODE_EVENT, value, ctx)
+        }
+        finish_step(move step, invocation, head_only, mut length, mut init_length, mut flags)
+    }
+}

@@ -1,0 +1,40 @@
+namespace worker
+
+/// Result of a WebSocket upgrade hook.
+///
+/// The attachment is UTF-8 and may be at most 4096 bytes. `Forward` is valid
+/// only for an ordinary Worker upgrade; a Durable Object hook receives its own
+/// serialized ID and cannot forward again.
+pub enum Upgrade {
+    /// Accept the connection, optionally storing an initial hibernation attachment.
+    Pair(str),
+    /// Forward the original handshake to another local Durable Object stub.
+    Forward(DurableObjectStub),
+    /// Reject the handshake with an HTTP error status (400..=599).
+    Reject(u16),
+}
+
+/// One inbound WebSocket callback delivered to the socket hook.
+///
+/// `Close` carries the peer close code, reason (at most 123 UTF-8 bytes) and
+/// whether the connection closed cleanly.
+pub enum SocketEvent {
+    Text(str),
+    Binary(Vec<u8>),
+    Close(u16, str, bool),
+    Error,
+}
+
+/// One synchronous reply from the socket hook.
+///
+/// Text and binary payloads may be at most 64 KiB each. `Close` requires a
+/// close code accepted by `WebSocket.close` (1000 or 3000..=4999) and a reason
+/// of at most 123 UTF-8 bytes. `None` sends nothing and keeps the connection
+/// open. `Fail` rejects the callback; the adapter closes with 1011.
+pub enum SocketAction {
+    Text(str),
+    Binary(Vec<u8>),
+    Close(u16, str),
+    None,
+    Fail,
+}

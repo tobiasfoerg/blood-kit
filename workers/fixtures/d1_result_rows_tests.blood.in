@@ -1,0 +1,89 @@
+namespace worker
+
+// Run with the generated adapter as described in d1_result_rows.md.
+
+priv const ROWS_META: str = "{\"duration\":0,\"size_after\":4096,\"rows_read\":12,\"rows_written\":0,\"last_row_id\":0,\"changed_db\":false,\"changes\":0}"
+priv const ROWS_ALL_INFO: str = "{\"tag\":\"all\",\"binding\":\"DB\",\"bookmark\":\"bookmark\"}"
+priv const ROWS_BATCH_INFO: str = "{\"tag\":\"batch\",\"binding\":\"DB\",\"bookmark\":\"bookmark\"}"
+
+@budget(max_heap_allocs: 0)
+priv fn check_cell_mismatches(row: D1Row) {
+    assert row.try_text("bin") is .Err(.Mismatch)
+    assert row.try_blob("t") is .Err(.Mismatch)
+    assert row.text("bin").is_none() && row.blob("t").is_none()
+    assert row.try_blob("maybe") is .Err(.Null)
+    assert row.try_text("maybe") is .Err(.Null)
+    assert row.try_blob("missing") is .Err(.Missing)
+    assert row.try_text("missing") is .Err(.Missing)
+}
+
+test "D1 named row getters only copy matching text and blob cells" {
+    let text = std.text.repeat("snow雪", 128)
+    let row = std.json.decode<D1Row>("{\"bin\":[0,255],\"t\":\"$text\",\"maybe\":null}")?
+    check_cell_mismatches(row)
+    assert row.text("t") == .Some(text.clone())
+    assert row.blob("bin") == .Some([0, 255])
+}
+
+test "D1 named rows keep order and distinguish absent, NULL, type, and duplicate names" {
+    let result = "{\"meta\":$ROWS_META,\"results\":[{\"n\":1,\"maybe\":null,\"\\u006e\":2,\"t\":\"snow雪\",\"bin\":[0,255]},{}]}"
+    let .Success(response) = native_d1(0, std.bytes.of_str(ROWS_ALL_INFO), std.bytes.of_str(result)) else { assert false; return }
+    assert response.bookmark == .Some("bookmark")
+    let .Some(output) = response.results.get_view(0) else { assert false; return }
+    assert output.meta.rows_read == 12 && output.rows.len() == 2
+    let .Some(row) = output.rows.get_view(0) else { assert false; return }
+    assert std.json.encode(row) == "{\"n\":2,\"maybe\":null,\"t\":\"snow雪\",\"bin\":[0,255]}"
+    assert row.try_int("n") is .Ok(2)
+    assert row.try_int("maybe") is .Err(.Null)
+    assert row.try_int("missing") is .Err(.Missing)
+    assert row.try_int("t") is .Err(.Mismatch)
+    let .Some(empty) = output.rows.get_view(1) else { assert false; return }
+    assert std.json.encode(empty) == "{}"
+}
+
+test "D1 named rows preserve the numeric variant and validate overwritten values" {
+    let info = std.bytes.of_str(ROWS_ALL_INFO)
+    let bytes = std.bytes.of_str("{\"meta\":$ROWS_META,\"results\":[{\"i\":7,\"d\":7.0,\"e\":7e0,\"f\":-0.25,\"b\":[]}]}")
+    let .Success(response) = native_d1(0, info, bytes) else { assert false; return }
+    let .Some(row) = response.results[0].rows.get_view(0) else { assert false; return }
+    assert row.value("i") is .Some(.Int(7))
+    for key in ["d", "e"] {
+        let .Some(.Real(value)) = row.value(key) else { assert false; return }
+        assert value == 7.0
+        assert row.try_int(key) is .Err(.Mismatch)
+    }
+    let .Some(.Real(fraction)) = row.value("f") else { assert false; return }
+    assert fraction == -0.25
+    assert row.blob("b") == .Some([])
+    for invalid in ["9007199254740992", "1e999", "[256]", "[null]", "{}", "true"] {
+        let bad = "{\"meta\":$ROWS_META,\"results\":[{\"n\":$invalid,\"\\u006e\":2}]}"
+        let .Error(.ResultUnavailable(partial)) = native_d1(0, info, std.bytes.of_str(bad)) else { assert false; return }
+        assert partial.metadata.len() == 1 && partial.bookmark == .Some("bookmark")
+    }
+}
+
+test "D1 batch retains safe prefix metadata on bad rows, bad metadata and overflow" {
+    let info = std.bytes.of_str(ROWS_BATCH_INFO)
+    let good = "{\"meta\":$ROWS_META,\"results\":[{\"n\":1}]}"
+    let bad_row = "{\"meta\":$ROWS_META,\"results\":[{\"n\":true,\"n\":2}]}"
+    let bad_meta = "{\"meta\":null,\"results\":null}"
+    let .Error(.ResultUnavailable(dropped_rows)) = native_d1(0, info, std.bytes.of_str("[$good,$bad_row,$good]")) else { assert false; return }
+    assert dropped_rows.metadata.len() == 3 && dropped_rows.bookmark == .Some("bookmark")
+    let .Error(.ResultUnavailable(dropped_meta)) = native_d1(0, info, std.bytes.of_str("[$good,$bad_meta,$good]")) else { assert false; return }
+    assert dropped_meta.metadata.len() == 1 && dropped_meta.bookmark == .Some("bookmark")
+    let detail = std.json.encode("[$ROWS_META,null,$ROWS_META]")
+    let overflow = std.bytes.of_str("{\"tag\":\"batch\",\"binding\":\"DB\",\"bookmark\":\"bookmark\",\"overflow\":true,\"detail\":$detail}")
+    let .Error(.ResultUnavailable(dropped_payload)) = native_d1(0, overflow, []) else { assert false; return }
+    assert dropped_payload.metadata.len() == 1 && dropped_payload.bookmark == .Some("bookmark")
+    assert native_d1(0, info, std.bytes.of_str("[$good,$good]")) is .Success(_)
+}
+
+test "D1 public response decode keeps its typed wire shape and strict cell checks" {
+    let bytes = std.bytes.of_str("{\"results\":[{\"rows\":[{\"n\":8,\"empty\":[],\"n\":9,\"nil\":null}],\"meta\":$ROWS_META}],\"bookmark\":null}")
+    let .Ok(response) = try D1Response.decode(bytes) else { assert false; return }
+    let .Some(output) = response.results.get_view(0) else { assert false; return }
+    let .Some(row) = output.rows.get_view(0) else { assert false; return }
+    assert std.json.encode(row) == "{\"n\":9,\"empty\":[],\"nil\":null}"
+    let bad = std.bytes.of_str("{\"results\":[{\"rows\":[{\"n\":true}],\"meta\":$ROWS_META}],\"bookmark\":null}")
+    assert (try D1Response.decode(bad)) is .Err(_)
+}

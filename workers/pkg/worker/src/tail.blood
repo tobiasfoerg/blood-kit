@@ -1,0 +1,50 @@
+namespace worker
+
+/// Metadata for one streaming Tail callback, including onset and outcome.
+/// The source invocation ID is opaque and is not a tracing parent.
+@derive(std.Json)
+pub struct TailFrame {
+    pub invocation_id: str,
+    pub sequence: u64,
+    pub timestamp: i64,
+    pub kind: str,
+    pub source: Option<str>,
+    pub outcome: Option<str>,
+    pub level: Option<str>,
+}
+
+/// Completed producer invocations, in delivery order.
+@derive(std.Json)
+pub struct TailBatch {
+    pub events: Vec<TailEvent>,
+}
+
+@derive(std.Json)
+pub struct TailEvent {
+    pub script_name: Option<str>,
+    /// Unix milliseconds, when known.
+    pub event_timestamp: Option<i64>,
+    /// Producer execution outcome, independent of HTTP response status.
+    pub outcome: str,
+    pub method: Option<str>,
+    pub status: Option<u16>,
+    /// Whether Cloudflare truncated the producer trace.
+    pub truncated: bool,
+    pub logs: Vec<TailLog>,
+    pub exceptions: Vec<TailException>,
+}
+
+@derive(std.Json)
+pub struct TailLog {
+    pub timestamp: i64,
+    pub level: str,
+    /// Console arguments in order. Non-scalar values become "[omitted]".
+    pub message: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct TailException {
+    pub timestamp: i64,
+    pub name: str,
+    pub message: str,
+}

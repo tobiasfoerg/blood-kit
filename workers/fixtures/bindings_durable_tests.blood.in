@@ -1,0 +1,249 @@
+namespace worker_build.bundle
+
+// Stage with bindings_service_assets_tests.blood.in for the shared helpers.
+
+@overflow(wrap)
+priv fn durable_expected_stamp(target: str, date: str, flags: Vec<str>) -> u64 {
+    let fields: Vec<str> = [target.clone(), date.clone(), std.json.encode(flags)]
+    let encoded = std.json.encode(fields)
+    let hash: u64 = 5381
+    for i in 0..encoded.len { hash = hash * 33 + encoded.byte(i).to_u64() }
+    hash
+}
+
+test "durable object bindings generate namespace accessors and closed selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-durable")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        write_config(root, "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "code_update_strategy": "ignored-top-level",
+            "durable_objects": {
+                "code_update_strategy": { "mode": "immediate" },
+                "bindings": [
+                    { "name": "COUNTER", "class_name": "Counter" },
+                    { "name": "room-bind", "class_name": "Counter" }
+                ]
+            },
+            "env": {
+                "stage": {
+                    "durable_objects": {
+                        "bindings": [{ "name": "stage-room", "class_name": "StageRoom" }]
+                    }
+                },
+                "empty": {}
+            }
+        }"#)?
+        write_config(root, "bindings.aliases.jsonc", r#"{
+            "room-bind": "ROOM",
+            "stage-room": "STAGE_ROOM"
+        }"#)?
+        let m = manifest(root, "", "")?
+        assert m.valid
+        assert m.error.is_empty()
+        assert m.warnings.is_empty()
+        assert m.type_error.is_empty()
+        assert durable_class(m) == "Counter"
+        let source = typed_source(m, "app")
+        assert source.contains("fn COUNTER(env: Self) -> worker.DurableObjectNamespace\n")
+        assert source.contains("fn ROOM(env: Self) -> worker.DurableObjectNamespace\n")
+        assert source.contains("fn COUNTER(env: Self) -> worker.DurableObjectNamespace { worker.Env.durable_object(env, \"COUNTER\") }\n")
+        assert source.contains("fn ROOM(env: Self) -> worker.DurableObjectNamespace { worker.Env.durable_object(env, \"room-bind\") }\n")
+        assert !source.contains("class_name")
+        let cases = selectors(m, "durable")
+        assert cases == "case \"durable:\" + \"COUNTER\": return typeof env[\"COUNTER\"]?.idFromName === \"function\" ? env[\"COUNTER\"] : undefined;\ncase \"durable:\" + \"room-bind\": return typeof env[\"room-bind\"]?.idFromName === \"function\" ? env[\"room-bind\"] : undefined;\n"
+        assert selectors(m, "durable_objects") == cases
+        assert selectors(m, "service").is_empty()
+        assert selectors(m, "assets").is_empty()
+
+        let stage = manifest(root, "", "stage")?
+        assert stage.valid && stage.warnings.is_empty() && stage.type_error.is_empty()
+        assert durable_class(stage) == "StageRoom"
+        let stage_source = typed_source(stage, "app")
+        assert stage_source.contains("fn STAGE_ROOM(env: Self) -> worker.DurableObjectNamespace { worker.Env.durable_object(env, \"stage-room\") }\n")
+        assert !stage_source.contains("COUNTER")
+        assert !stage_source.contains("room-bind")
+        let stage_cases = selectors(stage, "durable")
+        assert stage_cases.contains("\"stage-room\"")
+        assert !stage_cases.contains("COUNTER")
+
+        let empty = manifest(root, "", "empty")?
+        assert empty.valid && empty.warnings.is_empty() && empty.type_error.is_empty()
+        assert durable_class(empty).is_empty()
+        assert selectors(empty, "durable").is_empty()
+        assert !typed_source(empty, "app").contains("trait Bindings")
+    }
+}
+
+test "durable binding names cannot inject JavaScript into selectors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-durable-js")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": {
+                "bindings": [
+                    { "name": "bad\";\nglobalThis.pwned = true;//", "class_name": "Counter" }
+                ]
+            },
+            "blood_bindings": {
+                "bad\";\nglobalThis.pwned = true;//": "BAD"
+            }
+        }"#)?
+        let m = manifest(dir.path(), "", "")?
+        assert m.valid
+        assert m.type_error.is_empty()
+        assert durable_class(m) == "Counter"
+        let hostile = "bad\";\nglobalThis.pwned = true;//"
+        let encoded = std.json.encode(hostile).replace("/", "\\/")
+        let expected = "case \"durable:\" + $encoded: return typeof env[$encoded]?.idFromName === \"function\" ? env[$encoded] : undefined;\n"
+        assert selectors(m, "durable") == expected
+    }
+}
+
+test "invalid durable class names are rejected and never exposed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-durable-class")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": {
+                "bindings": [
+                    { "name": "ROOM", "class_name": "Counter\";globalThis.pwned = true;//" }
+                ]
+            }
+        }"#)?
+        let injected = manifest(dir.path(), "", "")?
+        assert !injected.valid
+        assert injected.error.contains("class_name")
+        assert injected.error.contains("must be a valid identifier")
+        assert durable_class(injected).is_empty()
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Bad-Class" }] }
+        }"#)?
+        let hyphen = manifest(dir.path(), "", "")?
+        assert !hyphen.valid
+        assert hyphen.error == "durable_objects.bindings class_name Bad-Class must be a valid identifier"
+        assert durable_class(hyphen).is_empty()
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "" }] }
+        }"#)?
+        let empty = manifest(dir.path(), "", "")?
+        assert !empty.valid
+        assert empty.error.contains("must be a valid identifier")
+        assert durable_class(empty).is_empty()
+    }
+}
+
+test "durable declarations reject malformed fields and ambiguous classes" {
+    provide { std.sys.Host } {
+        expect_config_error(r#"{"durable_objects":[]}"#, "durable_objects must be an object")?
+        expect_config_error(r#"{"durable_objects":null}"#, "durable_objects must be an object")?
+        expect_config_error(r#"{"durable_objects":{},"durable_objects":{}}"#, "duplicate configuration key durable_objects")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[]},"durable_objects":{"bindings":[]}}"#, "duplicate configuration key durable_objects")?
+        expect_config_error(r#"{"durable_objects":{"bindings":{}}}"#, "durable_objects.bindings must be an array")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[1]}}"#, "durable_objects.bindings entries must be objects")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"class_name":"Counter"}]}}"#, "durable_objects.bindings entry requires a string name")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":1,"class_name":"Counter"}]}}"#, "durable_objects.bindings name must be a string")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","name":"OTHER","class_name":"Counter"}]}}"#, "durable_objects.bindings entry has duplicate name fields")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM"}]}}"#, "durable_objects.bindings entry requires a string class_name")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":1}]}}"#, "durable_objects.bindings class_name must be a string")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","class_name":"Other"}]}}"#, "durable_objects.bindings entry has duplicate class_name fields")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","script_name":"other"}]}}"#, "durable_objects.bindings does not support script_name")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","remote":true}]}}"#, "durable_objects.bindings does not support remote")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","remote":false}]}}"#, "durable_objects.bindings does not support remote")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","environment":"staging"}]}}"#, "durable_objects.bindings does not support environment")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter","extra":true}]}}"#, "unsupported durable_objects.bindings field extra")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[],"bindings":[]}}"#, "duplicate durable_objects.bindings")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[],"extra":true}}"#, "unsupported durable_objects field extra")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter"}]},"kv_namespaces":[{"binding":"ROOM"}]}"#, "duplicate binding name ROOM")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter"},{"name":"ROOM","class_name":"Counter"}]}}"#, "duplicate binding name ROOM")?
+        expect_config_error(r#"{"durable_objects":{"bindings":[{"name":"ROOM","class_name":"Counter"},{"name":"OTHER","class_name":"Other"}]}}"#, "durable_objects supports a single local class_name; found multiple (Counter and Other)")?
+        expect_config_error(r#"{"blood_bindings":{"ROOM":"durable_object"}}"#, "invalid alias for binding ROOM")?
+    }
+}
+
+test "durable aliases respect Env members and collisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-durable-alias")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": {
+                "bindings": [{ "name": "durable_object", "class_name": "Counter" }]
+            }
+        }"#)?
+        let reserved = manifest(dir.path(), "", "")?
+        assert reserved.valid
+        assert reserved.type_error.contains("durable_object")
+        assert reserved.type_error.contains("requires an explicit stable alias")
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "kv_namespaces": [{ "binding": "STORE" }],
+            "durable_objects": {
+                "bindings": [{ "name": "ROOM", "class_name": "Counter" }]
+            },
+            "blood_bindings": { "ROOM": "STORE" }
+        }"#)?
+        let collision = manifest(dir.path(), "", "")?
+        assert collision.valid
+        assert collision.type_error == "binding method collision in env: STORE"
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "durable_objects": {
+                "bindings": [{ "name": "my-room", "class_name": "Counter" }]
+            }
+        }"#)?
+        write_config(dir.path(), "bindings.aliases.json", r#"{ "my-room": "ROOM" }"#)?
+        let aliased = manifest(dir.path(), "", "")?
+        assert aliased.valid
+        assert aliased.type_error.is_empty()
+        let source = typed_source(aliased, "app")
+        assert source.contains("fn ROOM(env: Self) -> worker.DurableObjectNamespace { worker.Env.durable_object(env, \"my-room\") }\n")
+        assert selectors(aliased, "durable").contains("\"my-room\"")
+    }
+}
+
+test "durable drift includes the local class without churning other targets" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bindings-durable-stamp")?
+        defer dir.close_quiet()
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "vars": { "X": "synthetic" },
+            "env": {
+                "stage": { "compatibility_date": "2026-02-02" }
+            }
+        }"#)?
+        let root = manifest(dir.path(), "", "")?
+        let stage = manifest(dir.path(), "", "stage")?
+        assert root.valid && stage.valid
+        assert root.stamp == durable_expected_stamp("", "2026-01-01", [])
+        assert stage.stamp == durable_expected_stamp("stage", "2026-02-02", [])
+        assert durable_class(root).is_empty()
+        assert durable_class(stage).is_empty()
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "durable_objects": {
+                "bindings": [{ "name": "ROOM", "class_name": "Counter" }]
+            }
+        }"#)?
+        let counter = manifest(dir.path(), "", "")?
+        assert counter.valid
+        assert counter.stamp != root.stamp
+        assert durable_class(counter) == "Counter"
+
+        write_config(dir.path(), "wrangler.jsonc", r#"{
+            "compatibility_date": "2026-01-01",
+            "durable_objects": {
+                "bindings": [{ "name": "ROOM", "class_name": "Mirror" }]
+            }
+        }"#)?
+        let mirror = manifest(dir.path(), "", "")?
+        assert mirror.valid
+        assert durable_class(mirror) == "Mirror"
+        assert counter.stamp != mirror.stamp
+        assert typed_source(counter, "app") != typed_source(mirror, "app")
+    }
+}

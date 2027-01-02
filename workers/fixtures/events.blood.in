@@ -1,0 +1,42 @@
+namespace event_probe
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(std.Json)
+pub struct State {
+    pub id: str,
+}
+
+// Deliberately no Fetch export. Exercise event decisions after an actual wait.
+pub fn run_queue(batch: worker.MessageBatch, env: worker.Env, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, worker.ExecutionContext } {
+    if batch.messages.len() != 2 { return .Fail }
+    if !(try ctx.ack(2)).is_err() || !(try ctx.retry(0, .Some(86401))).is_err() { return .Fail }
+    if !(try ctx.no_retry()).is_err() { return .Fail }
+    let .Ok(_) = try ctx.ack(0) else { return .Fail }
+    if batch.queue == "fail" { return .Fail }
+    if batch.queue == "reply" { return .Reply(worker.Response.error()) }
+    if batch.queue == "pass" {
+        ctx.pass_through_on_exception()
+        return .Done
+    }
+    let id = batch.messages[1].id
+    let op = env.queue("JOBS").send(worker.QueueSend.text(id).delay_seconds(0))
+    .Queue(move op, State { id: id.clone() })
+}
+
+pub fn run_resume(move event: worker.QueueEvent, state: State, ctx: worker.Context)
+    -> worker.Step<State> needs { worker.Delivery, worker.Environment, std.Log } {
+    let .Queue(result) = move event else { return .Fail }
+    if !(result is .Sent) { return .Fail }
+    let .Ok(value) = try ctx.env().text("ID") else { return .Fail }
+    if value != state.id { return .Fail }
+    std.Log.info("resumed")
+    let .Ok(_) = try ctx.retry(1, .Some(86400)) else { return .Fail }
+    .Done
+}
+
+pub fn run_trace(batch: worker.TailBatch, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    if batch.events.is_empty() { .Done } else { .Fail }
+}

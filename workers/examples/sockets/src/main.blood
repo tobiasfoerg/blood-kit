@@ -1,0 +1,219 @@
+namespace sockets_demo
+
+@derive(std.Json)
+pub struct State {
+    pub action: str,
+}
+
+@derive(std.Json)
+pub struct ObjectState {
+    pub id: str,
+}
+
+@derive(std.Json)
+priv struct WorkerHealth {
+    ok: bool,
+    service: str,
+}
+
+@derive(std.Json)
+priv struct ObjectHealth {
+    ok: bool,
+    id: str,
+    state_id: str,
+}
+
+@derive(std.Json)
+priv struct Attachment {
+    id: str,
+    seq: u64,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+priv fn plain(status: u16, message: str) -> worker.Response {
+    worker.Response.new(.Text(message.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+}
+
+priv fn error(status: u16, message: str) -> worker.Step<State> {
+    .Reply(plain(status, message))
+}
+
+priv fn json_reply<T: std.Json>(status: u16, value: T) -> worker.Step<State> {
+    let response = worker.Response.json(value) ?? worker.Response.error()
+    response.inner.status = status
+    .Reply(move response)
+}
+
+priv fn durable_error(err: worker.DurableObjectError) -> worker.Step<State> {
+    match err {
+        .InvalidId => error(400, "Invalid Durable Object ID"),
+        .InvalidName => error(400, "Invalid Durable Object name"),
+        .WrongNamespace => error(409, "Durable Object ID belongs to another namespace"),
+        .MissingBinding => error(500, "Durable Object binding unavailable"),
+        .Unavailable => error(503, "Durable Object namespace unavailable"),
+    }
+}
+
+priv fn initial_attachment(id: str) -> str {
+    std.json.encode(Attachment { id: id.clone(), seq: 0 })
+}
+
+@derive(worker.Fetch)
+pub fn fetch(
+    req: worker.Request,
+    env: worker.Env,
+    ctx: worker.Context,
+) -> worker.Step<State> needs { worker.DurableObjects } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return error(400, "Invalid URL")
+    }
+    if req.inner.method != "GET" { return error(405, "Method not allowed") }
+    match url.pathname() {
+        "/health" => json_reply(200, WorkerHealth { ok: true, service: "sockets_demo" }),
+        "/room" => {
+            let .Some(name) = url.params.get("name") else {
+                return error(400, "Missing name")
+            }
+            if name.is_empty() || name.len > 2048 {
+                return error(400, "Invalid room name")
+            }
+            let ns = env.ROOM()
+            let id = match try ns.id_from_name(name) {
+                .Ok(id) => id,
+                .Err(err) => return durable_error(err),
+            }
+            let stub = match try ns.get(id) {
+                .Ok(stub) => stub,
+                .Err(err) => return durable_error(err),
+            }
+            let .Ok(object_request) = try worker.Request.new(
+                "https://room.invalid/health",
+                web_sys.RequestInit {},
+            ) else {
+                return error(500, "Invalid object request")
+            }
+            stub.fetch(move object_request, State { action: "health" })
+        },
+        "/echo" => .Reply(plain(426, "WebSocket upgrade required")),
+        _ => error(404, "Not found"),
+    }
+}
+
+pub fn fetch_resume(
+    move event: worker.Event,
+    state: State,
+    ctx: worker.Context,
+) -> worker.Step<State> {
+    match move event {
+        .Fetched(response) => .Reply(move response),
+        .Failed(_) => error(502, "Durable Object request failed"),
+        .Cache(_) => error(500, "Unexpected cache event"),
+    }
+}
+
+pub fn fetch_upgrade(
+    req: worker.Request,
+    env: worker.Env,
+    ctx: worker.Context,
+    object_id: str,
+) -> worker.Upgrade needs { worker.DurableObjects } {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return .Reject(400)
+    }
+    match url.pathname() {
+        "/echo" => {
+            let id: str = if object_id.is_empty() { "echo" } else { object_id.clone() }
+            .Pair(initial_attachment(id))
+        },
+        "/room" => {
+            let .Some(name) = url.params.get("name") else {
+                return .Reject(400)
+            }
+            if name.is_empty() || name.len > 2048 {
+                return .Reject(400)
+            }
+            if !object_id.is_empty() {
+                return .Pair(initial_attachment(object_id))
+            }
+            let ns = env.ROOM()
+            let id = match try ns.id_from_name(name) {
+                .Ok(id) => id,
+                .Err(.InvalidName) => return .Reject(400),
+                .Err(_) => return .Reject(503),
+            }
+            let stub = match try ns.get(id) {
+                .Ok(stub) => stub,
+                .Err(_) => return .Reject(503),
+            }
+            .Forward(stub)
+        },
+        _ => .Reject(404),
+    }
+}
+
+pub fn fetch_socket(
+    event: worker.SocketEvent,
+    object_id: str,
+    mut attachment: str,
+) -> worker.SocketAction {
+    let fallback_id: str = if object_id.is_empty() { "echo" } else { object_id.clone() }
+    let state = match try std.json.decode<Attachment>(attachment) {
+        .Ok(value) => value,
+        .Err(_) => Attachment { id: fallback_id.clone(), seq: 0 },
+    }
+    match event {
+        .Text(text) => {
+            if text == "@reset" {
+                state.seq = 0
+                attachment = std.json.encode(Attachment { id: state.id.clone(), seq: 0 })
+                return .Text("reset seq=0 id=${state.id}")
+            }
+            state.seq += 1
+            attachment = std.json.encode(Attachment { id: state.id.clone(), seq: state.seq })
+            if text == "@ping" { return .Text("pong seq=${state.seq} id=${state.id}") }
+            if text == "@id" { return .Text("id=${state.id} seq=${state.seq}") }
+            if text == "@state" {
+                let object_label: str = if object_id.is_empty() { "-" } else { object_id.clone() }
+                return .Text("state id=${state.id} seq=${state.seq} object=${object_label}")
+            }
+            if text == "@quiet" { return .None }
+            if text == "@close" { return .Close(4000, "application close") }
+            if text == "@fail" { return .Fail }
+            if text.starts_with("@") {
+                return .Text("error unknown command seq=${state.seq} id=${state.id}")
+            }
+            .Text(text.clone())
+        },
+        .Binary(bytes) => {
+            state.seq += 1
+            attachment = std.json.encode(Attachment { id: state.id.clone(), seq: state.seq })
+            .Binary(bytes.clone())
+        },
+        .Close(_, _, _) => .None,
+        .Error => .None,
+    }
+}
+
+pub fn fetch_object_init(id: str) -> ObjectState {
+    ObjectState { id: id.clone() }
+}
+
+pub fn fetch_object(
+    req: worker.Request,
+    env: worker.Env,
+    ctx: worker.Context,
+    id: str,
+    mut state: ObjectState,
+) -> worker.Response {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else {
+        return plain(400, "Invalid URL")
+    }
+    if req.inner.method != "GET" { return plain(405, "Method not allowed") }
+    if url.pathname() == "/health" {
+        let health = ObjectHealth { ok: true, id: id.clone(), state_id: state.id.clone() }
+        return worker.Response.json(health) ?? worker.Response.error()
+    }
+    plain(404, "Not found")
+}

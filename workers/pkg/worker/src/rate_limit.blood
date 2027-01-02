@@ -1,0 +1,107 @@
+namespace worker
+
+/// A rate limiting binding scoped to the current invocation. Decisions are
+/// approximate and counted per key, namespace, period and location by the runtime.
+pub struct RateLimit {
+    priv target: BindingRef,
+}
+
+pub fn Env.rate_limit(env: Env, name: str) -> RateLimit {
+    RateLimit { target: BindingRef { invocation: env.invocation, name: name.clone() } }
+}
+
+/// Options for one rate limit check. `delta` is a positive count weight.
+pub struct RateLimitOptions {
+    pub key: str,
+    pub delta: u32 = 1,
+}
+
+pub struct RateLimitOperation {
+    priv invocation: u64,
+    priv binding: str,
+    priv key: str,
+    priv delta: u32,
+}
+
+/// Stage one rate limit check. Return `Step.RateLimit(env.LIMITER().limit(options), state)`
+/// and match `.RateLimit(result)` on `worker.RateLimitEvent`.
+pub fn RateLimit.limit(limit: RateLimit, options: RateLimitOptions) -> RateLimitOperation {
+    RateLimitOperation {
+        invocation: limit.target.invocation,
+        binding: limit.target.name.clone(),
+        key: options.key.clone(),
+        delta: options.delta,
+    }
+}
+
+@derive(Copy)
+pub enum RateLimitError {
+    /// The named binding is absent.
+    MissingBinding,
+    /// The binding is undeclared, of another family, or has no limit method.
+    WrongBinding,
+    /// A binding name, key or delta was invalid.
+    Invalid,
+    /// A key or operation payload exceeded SDK limits.
+    LimitExceeded,
+    /// The handle or operation belongs to a stale invocation.
+    Scope,
+    /// The rate limiter rejected or failed the call.
+    Unavailable,
+}
+
+/// Outcome of one rate limit check. `Allowed` and `Denied` are normal
+/// decisions; `Error` reports binding, validation or host failures.
+@derive(Copy)
+pub enum RateLimitResult {
+    Allowed,
+    Denied,
+    Error(RateLimitError),
+}
+
+/// Opt in to rate limit results without changing exhaustive matches on earlier events.
+pub enum RateLimitEvent {
+    Cache(CacheResult),
+    Fetched(Response),
+    Failed(FetchError),
+    Kv(KvResult),
+    Stream(StreamResult),
+    R2(R2Result),
+    D1(D1Result),
+    Secret(SecretResult),
+    Queue(QueueResult),
+    Email(EmailResult),
+    RateLimit(RateLimitResult),
+}
+
+@derive(std.Json)
+struct RateLimitCommand {
+    binding: str,
+    key: str,
+    delta: u32,
+    error: u32 = 0,
+}
+
+pub fn rate_limit_packet(move op: RateLimitOperation, invocation: u64) -> str {
+    let code: u32 = if op.invocation != invocation { 15 }
+        else if op.binding.is_empty() || op.binding.len > 256 || op.delta == 0 { 8 }
+        else if op.key.len > 65536 { 7 }
+        else { 0 }
+    if code != 0 {
+        return std.json.encode(RateLimitCommand { binding: "", key: "", delta: 0, error: code })
+    }
+    std.json.encode(RateLimitCommand { binding: move op.binding, key: move op.key, delta: op.delta })
+}
+
+pub fn rate_limit_result(code: u32) -> RateLimitResult {
+    match code {
+        0 => .Allowed,
+        1 => .Denied,
+        7 => .Error(.LimitExceeded),
+        8 => .Error(.Invalid),
+        12 => .Error(.MissingBinding),
+        13 => .Error(.WrongBinding),
+        15 => .Error(.Scope),
+        _ => .Error(.Unavailable),
+    }
+}

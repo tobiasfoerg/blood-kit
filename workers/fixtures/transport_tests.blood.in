@@ -1,0 +1,13 @@
+namespace worker
+
+// Run in a disposable worker package, without modifying the dependency.
+test "Worker metadata accepts a validated document that needs no rewrite" {
+    let counts = "[0"
+    for _ in 1..128 { counts.push(",0") }
+    counts.push("]")
+    assert counts.len() == 257
+    assert web_sys.native_json(counts)? == counts
+    assert web_sys.native_json(" $counts ")? == counts
+    assert web_sys.native_json(r#"[1.5,-0,1e2]"#)? == "[1.5,0,100]"
+    assert (try web_sys.native_json("$counts []")).err() is .Some(.InvalidJson)
+}

@@ -1,0 +1,299 @@
+namespace r2_demo
+
+priv const DEMO_PREFIX: str = "demo/"
+priv const CONTENT_TYPE: str = "application/octet-stream"
+
+@derive(std.Json)
+pub struct State {
+    pub ranged: bool = false,
+    pub range_key: Option<str> = .None,
+    pub range_offset: u64 = 0,
+    pub range_verify: u8 = 0,
+}
+
+@derive(std.Json)
+priv struct UploadReply {
+    key: str,
+    upload_id: str,
+}
+
+@derive(worker.Start)
+pub fn start() {}
+
+@derive(Copy)
+priv enum InputError { Invalid }
+
+priv fn reply(status: u16, text: str) -> worker.Step<State> {
+    let response = worker.Response.new(.Text(text.clone()), web_sys.ResponseInit { status }) ?? worker.Response.error()
+    .Reply(move response)
+}
+
+priv fn empty(status: u16) -> worker.Step<State> {
+    .Reply(worker.Response.new(.Empty, web_sys.ResponseInit { status }) ?? worker.Response.error())
+}
+
+priv fn json<T: std.Json>(value: T) -> worker.Step<State> {
+    .Reply(worker.Response.json(value) ?? worker.Response.error())
+}
+
+priv fn key_for(params: web_sys.URLSearchParams) -> str fails { InputError } {
+    let raw: str = params.get("slot") ?? "1"
+    let slot = std.num.parse_u64(raw) catch { _ => fail .Invalid }
+    if slot < 1 || slot > 8 { fail .Invalid }
+    "${DEMO_PREFIX}slot-$slot"
+}
+
+priv fn list_options(params: web_sys.URLSearchParams) -> worker.R2ListOptions fails { InputError } {
+    let prefix: str = params.get("prefix") ?? DEMO_PREFIX.clone()
+    if !prefix.starts_with(DEMO_PREFIX) { fail .Invalid }
+    let raw: str = params.get("limit") ?? "1000"
+    let limit = std.num.parse_u64(raw) catch { _ => fail .Invalid }
+    if limit < 1 || limit > 1000 { fail .Invalid }
+    worker.R2ListOptions { prefix: .Some(move prefix), limit: .Some(limit.to_u32()), cursor: params.get("cursor") }
+}
+
+priv fn condition(params: web_sys.URLSearchParams) -> Option<worker.R2Conditional> {
+    let etag_matches = params.get("etag_matches")
+    let etag_does_not_match = params.get("etag_does_not_match")
+    if etag_matches.is_none() && etag_does_not_match.is_none() { return .None }
+    .Some(worker.R2Conditional { etag_matches: move etag_matches, etag_does_not_match: move etag_does_not_match })
+}
+
+priv fn range_options(params: web_sys.URLSearchParams) -> (worker.R2GetOptions, u64) fails { InputError } {
+    let raw_offset: str = params.get("offset") ?? "0"
+    let raw_length: str = params.get("length") ?? "5"
+    let offset = std.num.parse_u64(raw_offset) catch { _ => fail .Invalid }
+    let length = std.num.parse_u64(raw_length) catch { _ => fail .Invalid }
+    if length == 0 { fail .Invalid }
+    (worker.R2GetOptions {
+        range: .Some(worker.R2Range.offset_length(offset, length)),
+        only_if: condition(params),
+    }, offset)
+}
+
+priv fn payload(req: worker.Request) -> Option<worker.R2Data> {
+    if req.body().is_null() { return .Some(.Bytes([])) }
+    let .Ok(stream) = try req.stream() else { return .None }
+    .Some(.Stream(move stream))
+}
+
+priv fn put_options(params: web_sys.URLSearchParams, conditional: bool, checksum: bool) -> worker.R2PutOptions fails { InputError } {
+    let options = worker.R2PutOptions {
+        http_metadata: .Some(worker.R2HttpMetadata { content_type: .Some(CONTENT_TYPE.clone()) }),
+    }
+    if conditional {
+        options.only_if = condition(params)
+        if options.only_if.is_none() { fail .Invalid }
+    }
+    if checksum {
+        let .Some(raw) = params.get("sha256") else { fail .Invalid }
+        if raw.len() != 64 || !std.enc.is_lower_hex(raw) { fail .Invalid }
+        options.checksum = .Some(.Sha256(move raw))
+    }
+    options
+}
+
+priv fn multipart(req: worker.Request, files: worker.R2, key: str, path: str, params: web_sys.URLSearchParams) -> worker.Step<State> {
+    let method = req.inner.method
+    if path == "/r2/multipart/create" {
+        if method != "POST" { return reply(405, "Method not allowed") }
+        let options = worker.R2MultipartOptions {
+            http_metadata: .Some(worker.R2HttpMetadata { content_type: .Some(CONTENT_TYPE.clone()) }),
+        }
+        return .R2(files.create_multipart_upload(key, options), State {})
+    }
+    let .Some(id) = params.get("upload_id") else { return reply(400, "Provide upload_id") }
+    if id.is_empty() { return reply(400, "Provide upload_id") }
+    let upload = files.resume_multipart_upload(key, id)
+    match path {
+        "/r2/multipart/part" => {
+            if method != "PUT" { return reply(405, "Method not allowed") }
+            let .Some(raw) = params.get("part") else { return reply(400, "Provide part number") }
+            let part = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return reply(400, "Invalid part number"),
+            }
+            if part < 1 || part > 10000 { return reply(400, "Part number must be 1..10000") }
+            let .Some(data) = payload(req) else { return reply(400, "Invalid request body") }
+            .R2(upload.upload_part(part.to_u32(), move data), State {})
+        },
+        "/r2/multipart/complete" => {
+            if method != "POST" { return reply(405, "Method not allowed") }
+            let .Some(etag) = params.get("part1") else { return reply(400, "Provide part1 ETag") }
+            let parts: Vec<worker.R2Part> = [worker.R2Part { part_number: 1, etag: move etag }]
+            let second = params.get("part2")
+            if second is .Some(etag) {
+                parts.push(worker.R2Part { part_number: 2, etag: move etag })
+            }
+            .R2(upload.complete(parts), State {})
+        },
+        "/r2/multipart/abort" => {
+            if method != "DELETE" { return reply(405, "Method not allowed") }
+            .R2(upload.abort(), State {})
+        },
+        _ => reply(404, "Not found"),
+    }
+}
+
+@derive(worker.Fetch)
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Step<State> {
+    let .Ok(url) = try web_sys.URL.new(req.inner.url) else { return reply(400, "Invalid URL") }
+    let files = env.FILES()
+    let method = req.inner.method
+    let path = url.pathname()
+    if path == "/r2/list" {
+        if method != "GET" { return reply(405, "Method not allowed") }
+        let .Ok(options) = try list_options(url.params) else { return reply(400, "Invalid list options") }
+        return .R2(files.list(options), State {})
+    }
+    let .Ok(key) = try key_for(url.params) else { return reply(400, "Slot must be 1..8") }
+    match path {
+        "/r2/object" | "/r2/checksum" | "/r2/conditional" => {
+            let conditional = path == "/r2/conditional"
+            let checksum = path == "/r2/checksum"
+            if method == "PUT" {
+                let .Ok(options) = try put_options(url.params, conditional, checksum) else {
+                    return reply(400, "Invalid condition or SHA-256 checksum")
+                }
+                let .Some(data) = payload(req) else { return reply(400, "Invalid request body") }
+                return .R2(files.put(key, move data, options), State {})
+            }
+            if conditional && method == "GET" {
+                let only_if = condition(url.params)
+                if only_if.is_none() { return reply(400, "Provide an ETag condition") }
+                return .R2(files.get(key, worker.R2GetOptions { only_if: move only_if }), State {})
+            }
+            if !conditional && !checksum {
+                if method == "GET" { return .R2(files.get(key), State {}) }
+                if method == "HEAD" { return .R2(files.head(key), State {}) }
+                if method == "DELETE" { return .R2(files.delete(key), State {}) }
+            }
+            reply(405, "Method not allowed")
+        },
+        "/r2/range" => {
+            if method != "GET" { return reply(405, "Method not allowed") }
+            let .Ok((options, offset)) = try range_options(url.params) else { return reply(400, "Invalid byte range or condition") }
+            let state = State { ranged: true, range_key: .Some(key.clone()), range_offset: offset }
+            .R2(files.get(key, options), move state)
+        },
+        "/r2/multipart/create" | "/r2/multipart/part" | "/r2/multipart/complete" | "/r2/multipart/abort" =>
+            multipart(req, files, key, path, url.params),
+        _ => reply(404, "Not found"),
+    }
+}
+
+priv fn object_init(object: worker.R2Object) -> Option<web_sys.ResponseInit> {
+    let init = web_sys.ResponseInit {}
+    let written: Option<()> = try object.write_http_metadata(mut init.headers)
+    if written.is_none() { return .None }
+    if object.http_metadata.content_type.is_none() {
+        let .Ok(_) = try init.headers.set("Content-Type", CONTENT_TYPE.clone()) else { return .None }
+    }
+    let .Ok(_) = try init.headers.set("ETag", object.http_etag) else { return .None }
+    .Some(move init)
+}
+
+priv fn download(move body: worker.R2Body, ranged: bool) -> worker.Step<State> {
+    let .Some(init) = object_init(body.object) else { return reply(500, "Invalid object headers") }
+    if ranged && body.object.range is .Some(range) {
+        let offset: u64 = range.offset ?? 0
+        let length: u64 = range.length ?? 0
+        if length == 0 { return range_not_satisfiable(body.object.size) }
+        let end = offset + length - 1
+        let .Ok(_) = try init.headers.set("Content-Range", "bytes $offset-$end/${body.object.size}") else {
+            return reply(500, "Invalid range headers")
+        }
+        init.status = 206
+    }
+    let response = worker.Response.new(.Stream(move body.stream), move init) ?? worker.Response.error()
+    response.manual_encoding = body.object.http_metadata.content_encoding.is_some()
+    .Reply(move response)
+}
+
+priv fn head(object: worker.R2Object) -> worker.Step<State> {
+    let .Some(init) = object_init(object) else { return reply(500, "Invalid object headers") }
+    let .Ok(_) = try init.headers.set("Content-Length", "${object.size}") else { return reply(500, "Invalid object size") }
+    let response = worker.Response.new(.Empty, move init) ?? worker.Response.error()
+    response.manual_encoding = object.http_metadata.content_encoding.is_some()
+    .Reply(move response)
+}
+
+priv fn r2_error(error: worker.R2Error) -> worker.Step<State> {
+    match error {
+        .Invalid => reply(400, "Invalid R2 input"),
+        .LimitExceeded => reply(413, "R2 operation exceeds a limit"),
+        .Range => reply(416, "Range not satisfiable"),
+        .Checksum => reply(400, "Checksum does not match the body"),
+        .NotFound => reply(404, "Not found"),
+        .Conflict => reply(409, "R2 object is locked or conflicts"),
+        .Throttled => reply(429, "R2 request throttled"),
+        .Internal => reply(500, "R2 internal error"),
+        .MissingBinding | .WrongBinding | .Scope => reply(500, "R2 binding unavailable"),
+        .Unavailable => reply(503, "R2 operation failed"),
+    }
+}
+
+priv fn range_not_satisfiable(size: u64) -> worker.Step<State> {
+    let init = web_sys.ResponseInit { status: 416 }
+    let .Ok(_) = try init.headers.set("Content-Range", "bytes */${size}") else {
+        return reply(500, "Invalid range headers")
+    }
+    .Reply(worker.Response.new(.Text("Range not satisfiable"), move init) ?? worker.Response.error())
+}
+
+priv fn range_fallback(range_verify: u8) -> worker.Step<State> {
+    if range_verify == 1 { reply(416, "Range not satisfiable") }
+    else { reply(503, "R2 operation failed") }
+}
+
+priv fn range_error(error: worker.R2Error, state: State, ctx: worker.Context) -> worker.Step<State> {
+    let expected: u8 = match error {
+        .Range => 1,
+        .Unavailable => 2,
+        _ => return r2_error(error),
+    }
+    if !state.ranged { return r2_error(error) }
+    let offset = state.range_offset
+    let .Some(key) = state.range_key else { return r2_error(error) }
+    let files = ctx.env().FILES()
+    .R2(files.head(key), State {
+        ranged: true,
+        range_offset: offset,
+        range_verify: expected,
+    })
+}
+
+pub fn fetch_resume(move event: worker.R2Event, state: State, ctx: worker.Context) -> worker.Step<State> {
+    match move event {
+        .R2(result) => match move result {
+            .Body(body) => download(move body, state.ranged),
+            .Found(object) => {
+                if state.range_verify != 0 {
+                    let size = object.size
+                    let offset = state.range_offset
+                    if offset >= size {
+                        range_not_satisfiable(size)
+                    } else {
+                        reply(503, "R2 operation failed")
+                    }
+                } else { head(object) }
+            },
+            .Stored(object) => json(object),
+            .Page(page) => json(page),
+            .Missing => if state.range_verify != 0 {
+                range_fallback(state.range_verify)
+            } else { reply(404, "Not found") },
+            .PreconditionFailed(_) | .NotStored => reply(412, "R2 condition failed"),
+            .Deleted | .Aborted => empty(204),
+            .Upload(upload) => json(UploadReply { key: upload.key(), upload_id: upload.upload_id() }),
+            .Part(part) => json(part),
+            .Error(error) => {
+                if state.range_verify != 0 {
+                    range_fallback(state.range_verify)
+                } else {
+                    range_error(error, state, ctx)
+                }
+            },
+        },
+        _ => reply(500, "Unexpected R2 result"),
+    }
+}

@@ -1,0 +1,13 @@
+namespace worker_build
+
+// Keep this namespace unambiguous for `blood run worker_build` from a member.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        worker_build.bundle.build(std.os.args()) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("worker_build: $kind: $path")
+                1
+            }
+        }
+    }
+}

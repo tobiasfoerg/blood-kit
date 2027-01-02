@@ -1,0 +1,5 @@
+namespace worker.caches
+
+pub fn default() -> worker.Cache { worker.Cache {} }
+
+pub fn open(name: str) -> worker.Cache { worker.Cache { name: .Some(name.clone()) } }
