@@ -6,7 +6,7 @@ From the repository root, stage them in a temporary workspace:
 
 ```sh
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/d1-positional.XXXXXX")
-cp -R workers/pkg/worker pkg/web_sys pkg/router "$scratch/"
+cp -R workers/pkg/worker pkg/web/web_sys pkg/web/router "$scratch/"
 echo 'Workspace { toolchain: "0.0.30", members: ["worker", "web_sys", "router"] }' > "$scratch/workspace.blood"
 {
   head -n 1 workers/pkg/worker_build/d1.blood.in

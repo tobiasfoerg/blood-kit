@@ -46,7 +46,7 @@ The helper supports a standalone, capability-free package with an explicit
 `src: "src"` in its manifest,
 a handler namespace matching its package name, and a direct `worker`
 dependency. Apps using `web_sys` or `router` directly may also declare them
-at the same revision, with paths `pkg/web_sys` and `pkg/router` and empty
+at the same revision, with paths `pkg/web/web_sys` and `pkg/web/router` and empty
 capability lists. Use ordinary files and directories without symlinks.
 The helper reads `wrangler.json[c]`, `bindings.aliases.json[c]` and `rpc.json`
 beside the manifest. Pass build flags such as `--web-host`, `--stream`,

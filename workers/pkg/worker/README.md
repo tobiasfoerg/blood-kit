@@ -1,7 +1,7 @@
 # Workers SDK
 
 `worker` is a workspace package in Bloods under `workers/pkg/worker`. It
-depends on the sibling `web_sys` and `router` packages in the root `pkg/`
+depends on the sibling `web_sys` and `router` packages in the root `pkg/web/`
 directory; the builder stages all three from the checkout with the consumer and
 a generated entry.
 

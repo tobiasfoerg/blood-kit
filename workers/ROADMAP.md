@@ -36,9 +36,9 @@ failed RPC calls. Record any cases the local runtime cannot reproduce.
 checks event dispatch, stalled sinks, cancellation, errors and live stream
 transfers. The [Fetch matrix](OUTBOUND.md) records each option's
 outcome for global Fetch, Service and Assets. See the Bloods
-[portable coverage](../pkg/web_sys/SUPPORT.md),
-[stream limits](../pkg/web_sys/STREAMS.md)
-and [selected WPT results and exclusions](../wpt/README.md).
+[portable coverage](../pkg/web/web_sys/SUPPORT.md),
+[stream limits](../pkg/web/web_sys/STREAMS.md)
+and [selected WPT results and exclusions](../pkg/web/wpt/README.md).
 
 ## Phase 4 — Remaining Cloudflare services
 

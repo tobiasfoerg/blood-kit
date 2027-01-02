@@ -5,9 +5,14 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const skipped = new Set(["node_modules", "build", "out", ".blood", ".wrangler"]);
-const packages = ["pkg/web_sys", "pkg/router", "workers/pkg/worker", "workers/pkg/worker_build"];
+const packages = [
+  "pkg/web/web_sys",
+  "pkg/web/router",
+  "workers/pkg/worker",
+  "workers/pkg/worker_build",
+];
 
-export const webPath = join(root, "pkg/web_sys");
+export const webPath = join(root, "pkg/web/web_sys");
 
 export function dependency(name) {
   return `Dep { name: "${name}", caps: [] }`;
@@ -33,7 +38,7 @@ export function stageWorkspace(destination) {
     `Workspace {
     toolchain: "${pin}"
     members: [
-        "pkg/web_sys", "pkg/router",
+        "pkg/web/web_sys", "pkg/web/router",
         "workers/pkg/worker", "workers/pkg/worker_build",
         "examples/*"
     ]

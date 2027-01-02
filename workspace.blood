@@ -2,8 +2,8 @@ Workspace {
     toolchain: "0.0.30"
     members: [
         "pkg/glass/*", "pkg/glass/examples/*", "pkg/glass/tests/*",
-        "pkg/web_sys", "pkg/router",
         "pkg/updater/*", "pkg/updater/apps/*", "pkg/updater/tests/*",
+        "pkg/web/*",
         "workers/pkg/worker", "workers/pkg/worker_build", "workers/examples/*"
     ]
 }

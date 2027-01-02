@@ -1,0 +1,431 @@
+{
+  "schema": 1,
+  "cases_sha256": "83865d5f6a7c146a25682c23344a37dd8fda7481eed364019cba857ca87a4aeb",
+  "upstream": {
+    "repository": "web-platform-tests/wpt",
+    "repository_url": "https://github.com/web-platform-tests/wpt",
+    "revision": "268d47fe0e5c674060fc32e088cf956d754715b0",
+    "raw_base_url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/",
+    "license": {
+      "spdx": "BSD-3-Clause",
+      "file": "pkg/web/wpt/LICENSE.md",
+      "upstream_path": "LICENSE.md",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/LICENSE.md",
+      "sha256": "5fac07febb0e2a97fb0d7b0def149ec08b642e1ba4b9c345283ab1cbd2af6570"
+    }
+  },
+  "toolchains": {
+    "blood": "0.0.30",
+    "node": "v24.24.0",
+    "note": "The replay harness uses the active Blood 0.0.30 toolchain and Node supplied on PATH; no network access or Cloudflare/runtime dependency is required."
+  },
+  "selection": {
+    "url": "Pinned WPT URL parse data (all non-comment rows) and URL setter data (all non-comment sections), plus selected URLSearchParams script assertions.",
+    "fetch": "Selected offline Headers, Request, Response and Body assertions from the pinned WPT fetch/api files. Values, thrown error classes and post-operation observations are represented as data rows executed through both implementations.",
+    "differential": "Additional differential cases record observable state transitions without a separate upstream row (source.kind = differential).",
+    "replay": "Cases are checked in; replay performs no network access."
+  },
+  "sources": [
+    {
+      "path": "fetch/api/body/cloned-any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/body/cloned-any.js",
+      "sha256": "17746b9f2b82bfe4769291dfab41aa01b4facafe8e35e04e93e55ec060d5c573",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/body/mime-type.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/body/mime-type.any.js",
+      "sha256": "7a619ace938b4321b3ef5dc5c7ec1e7cb97d668eada0d4541723ff0e34d5c2c2",
+      "license": "BSD-3-Clause",
+      "case_count": 8,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/header-values-normalize.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/header-values-normalize.any.js",
+      "sha256": "f980881b68c6cd572b2b7b61970585ca0ca5f6a6b175438357ee1ab5cec86d62",
+      "license": "BSD-3-Clause",
+      "case_count": 31,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-basic.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-basic.any.js",
+      "sha256": "596cd577710773b42a5edf7c6150138fd0502e005a76b383a8331b5fcaf2cfeb",
+      "license": "BSD-3-Clause",
+      "case_count": 4,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-casing.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-casing.any.js",
+      "sha256": "f9034ff6ddc3c23e2aa16419738005d229e19a0b40eb5791af465b16df3ab877",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-combine.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-combine.any.js",
+      "sha256": "8bc26fcc318dc1fb0d0b60f2a4dd6d5fdaa8ac2e148d20856f6186b5d4f4971d",
+      "license": "BSD-3-Clause",
+      "case_count": 4,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-errors.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-errors.any.js",
+      "sha256": "4b4b9c8d9b72a52c5200feaa67f018cc91d05e9ee0c98a2a18ad56f44873047b",
+      "license": "BSD-3-Clause",
+      "case_count": 10,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-forbidden-override.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-forbidden-override.any.js",
+      "sha256": "1e007c7ab7ace17e9f8ffeef50badbdcb3e096629f5f6af6943591e1f6dbd0d8",
+      "license": "BSD-3-Clause",
+      "case_count": 10,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-no-cors.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-no-cors.any.js",
+      "sha256": "4ca3dc516dc745cc0a7073a3cb1e12b20a4938afc63f7f1e849d4de2e2c13b39",
+      "license": "BSD-3-Clause",
+      "case_count": 15,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-normalize.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-normalize.any.js",
+      "sha256": "8f914199d80ed14cd5dec7992464a10981e0b5b74fd26b70768f04f1fd1fb4c1",
+      "license": "BSD-3-Clause",
+      "case_count": 2,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/headers/headers-record.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/headers/headers-record.any.js",
+      "sha256": "79dbf361fd95af103c725c77c20510f8a43ccbeb744b98b2e4a5d62fa6d0a31b",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/request/request-consume-empty.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/request/request-consume-empty.any.js",
+      "sha256": "96ef1b3d05ec60ce75a5481c71fa0809db3c229cf437d1d88a515a432e54b6fd",
+      "license": "BSD-3-Clause",
+      "case_count": 7,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/request/request-init-contenttype.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/request/request-init-contenttype.any.js",
+      "sha256": "c20ccf72681fccffc753213864526bbdea359e7ce170068f22b73815542e5246",
+      "license": "BSD-3-Clause",
+      "case_count": 8,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-clone.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-clone.any.js",
+      "sha256": "43976959100baebcf07a3333ec42ec5c73c15db5f11e061a661b72b8d49289f5",
+      "license": "BSD-3-Clause",
+      "case_count": 4,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-consume-empty.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-consume-empty.any.js",
+      "sha256": "4f17b29d20607de6866450735185508d450ba3e2475bd4c74817cc53852fff3b",
+      "license": "BSD-3-Clause",
+      "case_count": 7,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-init-contenttype.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-init-contenttype.any.js",
+      "sha256": "0812b00fb59a414652e82cea3b9f858204edb4646f6d9cb724a87c375fd3898e",
+      "license": "BSD-3-Clause",
+      "case_count": 8,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-static-error.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-static-error.any.js",
+      "sha256": "d55c1c97d9db34123e02a73b44965e31bb638b75ef38cbaf1fe01b0050c49355",
+      "license": "BSD-3-Clause",
+      "case_count": 2,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-static-json.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-static-json.any.js",
+      "sha256": "467229540cf61c12ee730be8d658d921b9b70afebfc9b8379ca6afe8b6a1b060",
+      "license": "BSD-3-Clause",
+      "case_count": 13,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "fetch/api/response/response-static-redirect.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/fetch/api/response/response-static-redirect.any.js",
+      "sha256": "0ba5cced747dffc81bc08e528aa40014488e9679985f0cc501fa5143d8fef29e",
+      "license": "BSD-3-Clause",
+      "case_count": 11,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/resources/setters_tests.json",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/resources/setters_tests.json",
+      "sha256": "662918385b1998218f8bf3df324662bb61d3efa1d74f65b4777579f410126972",
+      "license": "BSD-3-Clause",
+      "case_count": 284,
+      "selection": "All non-comment rows included verbatim for selected URL data files."
+    },
+    {
+      "path": "url/resources/urltestdata.json",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/resources/urltestdata.json",
+      "sha256": "3a3b289969b327a7801c62cc05001a441bb4b8acd64ef33c4b8b761f04640af3",
+      "license": "BSD-3-Clause",
+      "case_count": 987,
+      "selection": "All non-comment rows included verbatim for selected URL data files."
+    },
+    {
+      "path": "url/urlsearchparams-append.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-append.any.js",
+      "sha256": "b3fdef26237562dee586c7768af5b484b3ff9d372595d8a8e59b7ebd1099c19b",
+      "license": "BSD-3-Clause",
+      "case_count": 3,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-constructor.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-constructor.any.js",
+      "sha256": "0bc48950e56b6ae61e1664ba4a63c13e9810e6ba193c3cbe6c23ef0a5751d825",
+      "license": "BSD-3-Clause",
+      "case_count": 8,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-delete.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-delete.any.js",
+      "sha256": "946cf6e91d89a4d40ca848430ec8298e2de6fbbd3a9d1efd7b47425ce90a55c1",
+      "license": "BSD-3-Clause",
+      "case_count": 6,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-get.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-get.any.js",
+      "sha256": "0bfd999026f963ffc3f021cf509d1e8f3300cddd52c21ebffcd392d8d43bca34",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-getall.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-getall.any.js",
+      "sha256": "f6501e719a9ab88c648d1bff0da30b2efda7aaa16d9e4220e95a952fdc17be8c",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-has.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-has.any.js",
+      "sha256": "568dcc6cb4b4ff7c9fbf59482bcde7b38c1c9da4247dd121894e1fedb8ddf352",
+      "license": "BSD-3-Clause",
+      "case_count": 2,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-set.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-set.any.js",
+      "sha256": "41771dec1616c4715c33a2a77b3125483c4bce24998e344222e9b8d1f49d68de",
+      "license": "BSD-3-Clause",
+      "case_count": 2,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-size.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-size.any.js",
+      "sha256": "cc17292db2bc179bd2629be9867ded0b413de399a6ce1fbf8943d012894cac94",
+      "license": "BSD-3-Clause",
+      "case_count": 1,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-sort.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-sort.any.js",
+      "sha256": "cdfc1ef89cfcefa5fae94ebdeaa2a869c47b47b47d08aba4c7db0b6e44b31fca",
+      "license": "BSD-3-Clause",
+      "case_count": 9,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    },
+    {
+      "path": "url/urlsearchparams-stringifier.any.js",
+      "url": "https://raw.githubusercontent.com/web-platform-tests/wpt/268d47fe0e5c674060fc32e088cf956d754715b0/url/urlsearchparams-stringifier.any.js",
+      "sha256": "e74bc1ea5286424817406c6281ff923adf8e418513f3806ba0c19c76c10ee4b6",
+      "license": "BSD-3-Clause",
+      "case_count": 10,
+      "selection": "Selected offline assertions extracted from this pinned script; network/browser/async-only subtests excluded."
+    }
+  ],
+  "exclusions": [
+    {
+      "scope": "events and streams",
+      "reason": "EventTarget/Event (#101) and WritableStream/TransformStream/pipe/backpressure (#102) belong to separate issues; this suite covers URL and Fetch value APIs."
+    },
+    {
+      "scope": "browser and network Fetch",
+      "reason": "Live fetch(), XHR, CORS enforcement, redirects over network, cache, service workers and browser document base URLs are unavailable in the portable package; cases are not executed."
+    },
+    {
+      "scope": "Web IDL/JS value model",
+      "reason": "Careful conversion of null/undefined/numbers/Symbols, circular objects, custom getters, Proxy/Reflect record ordering, non-callable callbacks, SameObject property identity and live JS Headers iterator mutation have no direct Blood counterpart; typed API behavior is covered by native tests where relevant."
+    },
+    {
+      "scope": "lone UTF-16 surrogates",
+      "reason": "Blood strings hold Unicode scalars; JS strings with unpaired surrogates cannot be represented. IDNA/USVString conversion has its own supplement."
+    },
+    {
+      "scope": "streams and cloning",
+      "reason": "ReadableStream bodies, tee/chunk cloning, trickle network cloning and live streams are covered by the stream phase; this harness tests buffered bodies and value cloning."
+    },
+    {
+      "scope": "FormData",
+      "reason": "Blood chooses a deterministic multipart boundary while native JS chooses a random boundary; multipart/FormData parsing and file metadata use FileClock and are covered by native tests rather than this value differential."
+    },
+    {
+      "scope": "request empty URL",
+      "reason": "WPT request-consume-empty uses new Request('') relying on a document base URL. The harness uses absolute https://example.com/ so Node and Blood execute the same body transition without a base URL."
+    },
+    {
+      "scope": "URL adjacent scripts",
+      "reason": "WPT url-statics, a-element, toascii, percent-encoding scripts, javascript-only URL rows and the separate IdnaTestV2 supplement are outside this selected URL/Fetch set; URL parse and setter data are included."
+    }
+  ],
+  "expected_failures": [
+    {
+      "kind": "excluded-case",
+      "case_ids": ["usp-coercion-skip"],
+      "reason": "Blood takes typed strings instead of Web IDL value coercion; string cases cover append/set/delete behavior"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["headers-errors-for-each-skip"],
+      "reason": "Blood for_each takes a typed callback; JS non-callable values and thrown exception identity are not representable"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["headers-record-proxy-skip"],
+      "reason": "Web IDL record enumeration order through Proxy/Reflect is JavaScript engine behavior; simple record order is checked by headers-basic-record"
+    },
+    {
+      "kind": "native-js-difference",
+      "case_ids": [
+        "headers-forbidden-override-x-http-method-override-\"TRACE\"",
+        "headers-forbidden-override-x-method-override-\"TRACE\"",
+        "headers-forbidden-override-x-http-method-override-\"\\ttrack\"",
+        "headers-forbidden-override-x-method-override-\"\\ttrack\"",
+        "headers-forbidden-override-x-http-method-override-\"GET,track \"",
+        "headers-forbidden-override-x-method-override-\"GET,track \""
+      ],
+      "reason": "Node 24 (undici) does not enforce the Fetch request-header guard for forbidden method-override values; Blood matches WPT"
+    },
+    {
+      "kind": "native-js-difference",
+      "case_ids": [
+        "headers-no-cors-inline-0-accept",
+        "headers-no-cors-inline-0-accept-language",
+        "headers-no-cors-inline-0-content-language",
+        "headers-no-cors-inline-1-accept",
+        "headers-no-cors-inline-1-accept-language",
+        "headers-no-cors-inline-1-content-language",
+        "headers-no-cors-inline-2-content-type",
+        "headers-no-cors-fixed-dpr",
+        "headers-no-cors-fixed-rtt",
+        "headers-no-cors-fixed-downlink",
+        "headers-no-cors-fixed-ect",
+        "headers-no-cors-fixed-save-data",
+        "headers-no-cors-fixed-viewport-width",
+        "headers-no-cors-fixed-width",
+        "headers-no-cors-fixed-unknown",
+        "differential-headers-request-no-cors"
+      ],
+      "reason": "Node 24 (undici) does not enforce the Fetch no-cors request-header guard on Headers; Blood matches WPT"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["response-json-lone-surrogate-skip"],
+      "reason": "Blood strings hold Unicode scalars; lone UTF-16 surrogates require JS string storage"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["response-json-js-errors-skip"],
+      "reason": "Symbol, circular object and custom getter serialization errors are JavaScript value-model behavior; Blood's typed writer rejects invalid JSON separately"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["response-contenttype-formdata-skip"],
+      "reason": "Blood chooses a deterministic multipart boundary; native JS chooses a random boundary, so only boundary consistency can be compared"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["request-contenttype-stream-skip"],
+      "reason": "ReadableStream bodies belong to the stream phase and require live source ownership"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["response-clone-stream-skip"],
+      "reason": "Network trickle and teed ReadableStream cloning are covered by the stream phase, not this value-level harness"
+    },
+    {
+      "kind": "excluded-case",
+      "case_ids": ["body-cloned-js-skip"],
+      "reason": "Blood values own their bytes/FormData/URLSearchParams, so post-construction JS mutation aliasing does not apply; typed ownership is tested natively"
+    }
+  ],
+  "baseline_counts": {
+    "url": {
+      "pass": 1272,
+      "fail": 0,
+      "skip": 0
+    },
+    "urlsearchparams": {
+      "pass": 43,
+      "fail": 0,
+      "skip": 1
+    },
+    "headers": {
+      "pass": 56,
+      "fail": 0,
+      "skip": 24
+    },
+    "response": {
+      "pass": 31,
+      "fail": 0,
+      "skip": 3
+    },
+    "request": {
+      "pass": 9,
+      "fail": 0,
+      "skip": 1
+    },
+    "body": {
+      "pass": 28,
+      "fail": 0,
+      "skip": 2
+    }
+  },
+  "baseline_totals": {
+    "pass": 1439,
+    "fail": 0,
+    "skip": 31
+  },
+  "negative_control": "Tampering one recorded expectation must make the harness report a failure (run.mjs --negative-control)."
+}

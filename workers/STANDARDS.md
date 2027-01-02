@@ -1,9 +1,9 @@
 # Web API coverage and package boundaries
 
-The root `pkg/web_sys` package owns portable values and algorithms.
+The root `pkg/web/web_sys` package owns portable values and algorithms.
 `workers/pkg/worker` carries the invocation, binding and server policy.
 `workers/pkg/worker_build` adds transport code to the disposable build and
-connects it to native host objects. `pkg/router` depends on `web_sys`; neither
+connects it to native host objects. `pkg/web/router` depends on `web_sys`; neither
 package requires a Workers runtime. The worker packages and examples use
 workspace sibling dependencies; the builder stages `web_sys`, `router` and
 `worker` from the checkout.
@@ -42,7 +42,7 @@ node --unhandled-rejections=strict tests/fetchers.mjs
 node --unhandled-rejections=strict tests/outbound.mjs
 ```
 
-The [portable event tests](../pkg/web_sys/src/event_tests.blood)
+The [portable event tests](../pkg/web/web_sys/src/event_tests.blood)
 exercise identity, capture order, removal during dispatch, `once`, linked
 signals and dispatch of a pending abort subscription. The Wrangler GET
 probe compares two runs with Node's native `EventTarget`, including nested
@@ -51,7 +51,7 @@ prevention and reported listener errors. Blood reports listener failures
 as values. Traps are unrecoverable. Dispatch is synchronous and single-target;
 there is no DOM ancestry, browser default action or trusted event.
 
-The [native stream tests](../pkg/web_sys/src/stream_writable_tests.blood)
+The [native stream tests](../pkg/web/web_sys/src/stream_writable_tests.blood)
 check locks and release on close, abort, cancellation in both directions,
 failed transforms and overflow. With a 64-byte sink stalled for 1,000
 retries, queued bytes remain at 64 and extra heap allocation is capped at
@@ -59,7 +59,7 @@ retries, queued bytes remain at 64 and extra heap allocation is capped at
 The Wrangler POST probe stalls a two-byte sink, checks failure and
 cancellation, then transfers a live request through `pipe_through(state)`
 and checks every byte and a single final flush at four sizes. Live transfers
-remain invocation-bound. See [stream limits](../pkg/web_sys/STREAMS.md).
+remain invocation-bound. See [stream limits](../pkg/web/web_sys/STREAMS.md).
 
 For the separate offline differential, run these commands from the Bloods
 root:
@@ -69,12 +69,12 @@ node wpt/run.mjs
 node wpt/run.mjs --negative-control
 ```
 
-The [licensed selection and per-surface results](../wpt/README.md)
+The [licensed selection and per-surface results](../pkg/web/wpt/README.md)
 cover URL, URLSearchParams, Headers, Request, Response and Body values,
 errors and transitions. Of 1,470 cases, 1,439 passed and none failed.
 The 31 skips comprise nine exclusions and 22 Node differences for no-CORS
 headers and method overrides. Blood follows WPT in those differences;
-see the [focused regressions](../pkg/web_sys/src/headers_tests.blood#L645).
+see the [focused regressions](../pkg/web/web_sys/src/headers_tests.blood#L645).
 The negative control must detect a changed `href` at step zero of
 `url-parse-0001`. This selection excludes live networking, events and streams.
 
@@ -119,7 +119,7 @@ without `Location`; `304` passes through. Default cache omits the option, and
   responses are application routing choices. Method registration uses Fetch
   normalization; dispatch preserves extension method case. Query constraints
   use URLSearchParams, including literal `?` after the delimiter. See
-  [router tests](../pkg/router/src/router_tests.blood). Route syntax does not implement URLPattern.
+  [router tests](../pkg/web/router/src/router_tests.blood). Route syntax does not implement URLPattern.
 - `worker.Request` and `worker.Response` wrap portable `.inner` values for
   Cloudflare metadata, manual encoding and invocation-scoped streams. The
   shared `Body` trait handles reads. Effectful form parsing and typed request

@@ -12,11 +12,11 @@ workspace=no
 example=no
 for path do
   case "$path" in
-    pkg/web_sys/examples/native/src/*.blood) example=yes; workspace=yes ;;
+    pkg/web/web_sys/examples/native/src/*.blood) example=yes; workspace=yes ;;
     workspace.blood|package.blood|*/package.blood) workspace=yes ;;
   esac
 done
-if [ "$example" = yes ]; then node pkg/web_sys/scripts/native.mjs --test; fi
+if [ "$example" = yes ]; then node pkg/web/web_sys/scripts/native.mjs --test; fi
 if [ "$workspace" = yes ]; then set --; fi
 blood check "$@"
 blood lint "$@"

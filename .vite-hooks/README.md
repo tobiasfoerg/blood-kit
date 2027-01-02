@@ -15,5 +15,5 @@ Run `blood pkg fetch` before staging Blood changes. The hook runs Blood
 0.0.30 check and lint offline against staged source paths. Manifest changes
 trigger workspace checks. Keep running the [full native checks](../README.md#check-bloods)
 separately. Native packages require neither Node nor pnpm at runtime. Check generated
-Web bindings with `node tools/webidl/generate.mjs --check` and run the
-generator tests with `node tools/webidl/fixtures.mjs` from the checkout root.
+Web bindings with `node pkg/web/tools/webidl/generate.mjs --check` and run the
+generator tests with `node pkg/web/tools/webidl/fixtures.mjs` from the checkout root.

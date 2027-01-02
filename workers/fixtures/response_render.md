@@ -9,7 +9,7 @@ internal document checks as the public constructors. From the repository root:
   set -eu
   stage=$(mktemp -d)
   mkdir -p "$stage/web_sys"
-  cp -R pkg/web_sys/. "$stage/web_sys/"
+  cp -R pkg/web/web_sys/. "$stage/web_sys/"
   echo 'Workspace { toolchain: "0.0.30", members: ["web_sys"] }' > "$stage/workspace.blood"
   cp workers/fixtures/response_render_bench.blood.in "$stage/web_sys/src/response_render_bench.blood"
   cd "$stage"

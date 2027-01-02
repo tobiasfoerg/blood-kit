@@ -9,7 +9,7 @@ with the workspace-pinned Blood toolchain installed:
   set -eu
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/kv-json-scan.XXXXXX")
   trap 'rm -rf "$scratch"' EXIT
-  cp -R workers/pkg/worker pkg/web_sys pkg/router "$scratch/"
+  cp -R workers/pkg/worker pkg/web/web_sys pkg/web/router "$scratch/"
   echo 'Workspace { toolchain: "0.0.30", members: ["worker", "web_sys", "router"] }' > "$scratch/workspace.blood"
   sed '/^\/\/ @statements$/,$d' workers/pkg/worker_build/native.blood.in \
     > "$scratch/worker/src/kv_native_wire.blood"
