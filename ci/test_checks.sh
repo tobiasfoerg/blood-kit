@@ -36,7 +36,9 @@ git() {
     printf '%b' "$diff"
 }
 guide='M\0pkg/glass/README.md\0'
-for path in apps/glass-showcase/{main,interaction_tests}.blood apps/glass-starter/{main,desktop,smoke}.blood pkg/glass/README.md; do
+examples=apps
+if [[ -d pkg/glass/examples ]]; then examples=pkg/glass/examples; fi
+for path in "$examples"/glass-showcase/{main,interaction_tests}.blood "$examples"/glass-starter/{main,desktop,smoke}.blood pkg/glass/README.md; do
     diff="${guide}M\\0$path\\0"
     examples_only
 done
@@ -58,6 +60,13 @@ diff=$guide
     mkdir -p apps/{glass-starter,glass-showcase,settings-mock} updater/apps/update-helper
     examples_only
     mkdir updater/apps/new
+    rejects examples_only
+    mkdir -p pkg/glass/examples/{glass-starter,glass-showcase,settings-mock} pkg/updater/apps/update-helper
+    rejects examples_only
+    rm -r apps updater
+    diff='M\0pkg/glass/examples/glass-starter/main.blood\0'
+    examples_only
+    diff='M\0apps/glass-starter/main.blood\0'
     rejects examples_only
 )
 (git() { return 1; }; rejects examples_only)
@@ -147,21 +156,27 @@ for tier in pull_request push schedule release; do
     [[ $(grep -cx clean "$calls") == 3 ]]
     for cmd in 'bash ci/test_checks.sh' 'bash releases/test_bloods.sh' 'bash releases/bloods.sh preview' \
         'blood pkg fetch' 'blood --frozen pkg lock' 'blood --frozen check' 'blood --frozen lint' \
-        'blood --frozen test --slowest 5' 'blood --frozen test pkg/ updater/pkg/ workers/pkg/ --engine native --release --slowest 5' \
+        'blood --frozen test --slowest 5' 'bash ci/members.sh' 'bash ci/test_members.sh' \
         'sh ci/git-consumers.sh' 'git diff --exit-code HEAD -- package.lock'; do
         grep -Fxq "$cmd" "$calls"
     done
     if [[ $tier == schedule ]]; then rejects grep 'bloods.sh check' "$calls"
     else grep -Fxq "bash releases/bloods.sh check $base" "$calls"; fi
-    apps='apps/ tests/ updater/apps/ updater/tests/ workers/examples/'
+    # Compare both commands to the full inventory, including multiplicity.
+    jq -r '.components[].paths[] + "/"' releases/components.json | sort > "$work/expected"
+    grep '^blood --frozen test .* --engine native --release --slowest 5$' "$calls" |
+        grep -v -- '--seeds' | awk '{for (i=4; i<=NF && $i!="--engine"; i++) print $i}' | sort > "$work/actual"
     if [[ $tier == pull_request ]]; then
-        apps='apps/glass-showcase/ apps/glass-starter/ tests/ updater/apps/ updater/tests/ workers/examples/'
+        grep -v '/settings-mock/$' "$work/expected" > "$work/narrow"
+        cmp "$work/narrow" "$work/actual"
         rejects grep -F -- '--seeds' "$calls"
-    else grep -Fq -- '--seeds 0:100' "$calls"; fi
-    grep -Fxq "blood --frozen test $apps --engine native --release --slowest 5" "$calls"
+    else
+        cmp "$work/expected" "$work/actual"
+        grep -Fq -- '--seeds 0:100' "$calls"
+    fi
     [[ $(grep -c '^blood --frozen build ' "$calls") == 2 && $(grep -c '^blood --frozen run ' "$calls") == 3 ]]
 done
-for token in releases/bloods.sh lock lint pkg/ --seeds ci/git-consumers.sh package.lock; do
+for token in releases/bloods.sh lock lint ci/members.sh --seeds ci/git-consumers.sh package.lock; do
     set +e
     simulate push "$token" > "$work/log"
     code=$?
